@@ -40,5 +40,7 @@ void vmm_map_user_page(uint32_t *pgd, uint32_t virt, uint32_t phys, uint32_t fla
 void vmm_unmap_user_page(uint32_t *pgd, uint32_t virt);
 /* 获取虚拟地址对应的物理地址（在指定页目录中） */
 uint32_t vmm_get_phys(uint32_t *pgd, uint32_t virt);
+/* 统计页目录中当前映射的用户页数（共享映射按每个进程分别计数） */
+uint32_t vmm_count_user_pages(uint32_t *pgd);
 
 #endif

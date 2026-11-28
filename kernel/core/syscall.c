@@ -739,6 +739,26 @@ static int sys_proc_query(uint32_t pid, struct proc_info *user_out) {
     return OK;
 }
 
+static int sys_proc_stats(uint32_t pid, struct proc_stats *user_out) {
+    if (!user_out) return EINVAL;
+    if (check_user_range((uint32_t)user_out, sizeof(struct proc_stats)) < 0)
+        return EFAULT;
+
+    struct task *t = proc_find_by_pid(pid);
+    if (!t || t->zombie) return ENOENT;
+
+    struct proc_stats stats;
+    memset(&stats, 0, sizeof(stats));
+    stats.cpu_ticks = t->cpu_ticks;
+    stats.sample_ticks = get_ticks();
+    stats.resident_pages = vmm_count_user_pages(t->pgd);
+    stats.memory_complete = 1;
+
+    if (copy_to_user((uint32_t)user_out, &stats, sizeof(stats)) < 0)
+        return EFAULT;
+    return OK;
+}
+
 /* 打开一个进程，获得 handle。access 是 PROC_* 掩码。 */
 static int sys_proc_open(uint32_t pid, uint8_t access) {
     struct task *cur = get_current_task();
@@ -1010,6 +1030,9 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_PROC_QUERY:
             ret = sys_proc_query(arg1, (struct proc_info*)arg2);
+            break;
+        case SYS_PROC_STATS:
+            ret = sys_proc_stats(arg1, (struct proc_stats*)arg2);
             break;
         
         case SYS_SIGACTION:
