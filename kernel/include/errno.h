@@ -29,5 +29,6 @@
 #define ETIMEDOUT  -23
 #define ECONNREFUSED -24
 #define EBADF -25
+#define ENODEV -29
 
 #endif

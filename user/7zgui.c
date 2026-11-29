@@ -515,18 +515,29 @@ static void format_size(uint32_t sz, char *out, int cap) {
     else snprintf(out, cap, "%u GB", sz / (1024u * 1024 * 1024));
 }
 
-static int is_archive_name(const char *n) {
-    const char *dot = strrchr(n, '.');
+static int extension_is(const char *path, const char *extension) {
+    if (!path || !extension) return 0;
+    const char *dot = strrchr(path, '.');
     if (!dot) return 0;
-    return strcmp(dot, ".zip") == 0 || strcmp(dot, ".7z") == 0 ||
-           strcmp(dot, ".rar") == 0 || strcmp(dot, ".tar") == 0 ||
-           strcmp(dot, ".gz") == 0 || strcmp(dot, ".tgz") == 0 ||
-           strcmp(dot, ".bz2") == 0 || strcmp(dot, ".xz") == 0;
+    while (*dot && *extension) {
+        char a = *dot++;
+        char b = *extension++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return *dot == '\0' && *extension == '\0';
+}
+
+static int is_archive_name(const char *n) {
+    return extension_is(n, ".zip") || extension_is(n, ".7z") ||
+           extension_is(n, ".rar") || extension_is(n, ".tar") ||
+           extension_is(n, ".gz") || extension_is(n, ".tgz") ||
+           extension_is(n, ".bz2") || extension_is(n, ".xz");
 }
 
 static int is_zip_ext(const char *path) {
-    const char *dot = strrchr(path, '.');
-    return dot && strcmp(dot, ".zip") == 0;
+    return extension_is(path, ".zip");
 }
 
 static int write_all(int fd, const void *buf, uint32_t n) {
@@ -550,6 +561,24 @@ static void make_dirs(char *path) {
         }
     }
     if (path[0]) fs_mkdir(path);
+}
+
+static int safe_archive_path(const char *path) {
+    if (!path || !path[0] || path[0] == '/' || path[0] == '\\')
+        return 0;
+    const char *component = path;
+    for (const char *p = path; ; p++) {
+        if (*p == ':') return 0;
+        if (*p == '/' || *p == '\\' || *p == '\0') {
+            size_t len = (size_t)(p - component);
+            if ((len == 1 && component[0] == '.') ||
+                (len == 2 && component[0] == '.' && component[1] == '.'))
+                return 0;
+            if (*p == '\0') break;
+            component = p + 1;
+        }
+    }
+    return 1;
 }
 
 static uint16_t read_u16(const uint8_t *p) { return p[0] | (p[1] << 8); }
@@ -768,6 +797,12 @@ static int extract_zip(const char *path) {
         int name_len = nlen < 255 ? nlen : 255;
         memcpy(name, cd + pos + 46, name_len);
         name[name_len] = 0;
+        for (int j = 0; j < name_len; j++)
+            if (name[j] == '\\') name[j] = '/';
+        if (!safe_archive_path(name)) {
+            ret = -1;
+            break;
+        }
         
         int is_dir = (usize == 0 && name_len > 0 && name[name_len - 1] == '/');
         
@@ -886,6 +921,10 @@ static int list_7z(const char *path, struct file_entry *out, int *out_n, int cap
         u16_to_utf8(name16, len, name, sizeof(name));
         free(name16);
         for (char *p = name; *p; p++) if (*p == '\\') *p = '/';
+        if (!safe_archive_path(name)) {
+            res = SZ_ERROR_FAIL;
+            break;
+        }
         struct file_entry *e = &out[n++];
         strncpy(e->name, name, sizeof(e->name) - 1);
         e->name[sizeof(e->name) - 1] = 0;
@@ -1710,9 +1749,41 @@ static void handle_event(struct app *a, struct wm_event *ev) {
 
 /* ==================== main ==================== */
 int main(int argc, char **argv) {
-    (void)argc; (void)argv;
     struct app a; memset(&a, 0, sizeof(a));
     a.sel = -1; a.last_click_idx = -1; a.win_w = WIN_W; a.win_h = WIN_H;
+    char target_name[256] = {0};
+    if (argc > 1 && argv[1] && argv[1][0] != '-') {
+        char target_path[256];
+        size_t path_len = strlen(argv[1]);
+        if (path_len == 0 || path_len >= sizeof(target_path)) {
+            fprintf(stderr, "7zgui: invalid target path\n");
+            return 1;
+        }
+        memcpy(target_path, argv[1], path_len + 1);
+        char *sep = strrchr(target_path, '/');
+        char *backslash = strrchr(target_path, '\\');
+        if (backslash && (!sep || backslash > sep)) sep = backslash;
+        if (sep) {
+            size_t dir_len = (size_t)(sep - target_path);
+            if (dir_len == 0) dir_len = 1;
+            else if (dir_len == 4 && target_path[dir_len - 1] == ':')
+                dir_len++;
+            char directory[256];
+            memcpy(directory, target_path, dir_len);
+            directory[dir_len] = '\0';
+            if (fs_chdir(directory) < 0) {
+                fprintf(stderr, "7zgui: cannot open directory %s\n", directory);
+                return 1;
+            }
+            strncpy(target_name, sep + 1, sizeof(target_name) - 1);
+        } else {
+            strncpy(target_name, target_path, sizeof(target_name) - 1);
+        }
+        if (!target_name[0]) {
+            fprintf(stderr, "7zgui: target must be a file\n");
+            return 1;
+        }
+    }
     if (fs_getcwd(a.cwd, sizeof(a.cwd)) < 0) strcpy(a.cwd, "/");
 
     int pid = proc_getpid();
@@ -1751,6 +1822,18 @@ int main(int argc, char **argv) {
     pipe_write(a.wm_fd, &req, sizeof(req));
 
     read_dir(&a);
+    if (target_name[0]) {
+        for (int i = 0; i < a.n_entries; i++) {
+            if (strcmp(a.entries[i].name, target_name) == 0) {
+                a.sel = i;
+                if (is_archive_name(target_name))
+                    do_open_archive(&a, target_name);
+                else
+                    ensure_sel_visible(&a);
+                break;
+            }
+        }
+    }
     set_status(&a, "Ready");
     redraw_all(&a); publish(&a);
 

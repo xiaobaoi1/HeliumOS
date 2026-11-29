@@ -13,6 +13,7 @@
 #define WM_REQ_WIN_ACTION   4
 #define WM_REQ_SET_CURSOR   5
 #define WM_REQ_SET_ALPHA    6
+#define WM_REQ_PREVIEW      7
 
 /* 窗口 kind */
 #define WM_KIND_NORMAL      0
@@ -36,6 +37,7 @@
 #define WM_EV_WHEEL         13  /* code = 滚轮增量，x/y 客户区坐标 */
 #define WM_EV_DROP          14  /* 拖放释放到本窗口：x/y 客户区坐标 */
 #define WM_EV_NEW_TAB       15  /* 新建标签页请求 */
+#define WM_EV_PREVIEW_READY 16  /* code = previewed window id */
 
 #define WM_BTN_LEFT         1
 #define WM_BTN_RIGHT        2
@@ -67,6 +69,7 @@ struct wm_event {
 #define WM_ACTION_RESTORE   2
 #define WM_ACTION_RAISE     3
 #define WM_ACTION_MAXIMIZE  4
+#define WM_ACTION_CLOSE     5
 
 /* 窗口列表项（接在 WM_EV_WINDOW_LIST 事件之后） */
 struct wm_window_entry {
@@ -126,6 +129,16 @@ struct wm_set_alpha_request {
     uint32_t type;
     uint32_t owner_pid;
     uint32_t alpha;
+    char     shm_name[16];
+};
+
+struct wm_preview_request {
+    uint32_t magic;
+    uint32_t type;
+    uint32_t owner_pid;
+    uint32_t win_id;
+    uint32_t width;
+    uint32_t height;
     char     shm_name[16];
 };
 

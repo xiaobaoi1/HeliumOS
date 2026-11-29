@@ -255,7 +255,7 @@ endif
 %_.h : include/%.h c2str.exe
 	$S./c2str.exe $< $@
 
-c2str.exe : conftest.c
+c2str.exe : c2str.c
 	$S$(CC) -DC2STR $< -o $@
 
 # target specific object rule

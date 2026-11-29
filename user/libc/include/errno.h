@@ -29,6 +29,7 @@
 #define ECONNREFUSED -24
 #define EBADF -25
 #define EACCES -28
+#define ENODEV -29
 
 /* 补 E2BIG / EILSEQ（NetSurf parserutils 用到） */
 #ifndef E2BIG

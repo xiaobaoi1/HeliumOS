@@ -145,7 +145,8 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			test_createwin test_ansi\
 			dhcpclient desktop test_raw kilo test_malloc_loop \
 			grep find hexdump test_mui_draw test_mui_button test_mui_form \
-			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui
+			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
+            media logon
 
 # 需要 POSIX 兼容层的应用
 PHOTO_PY ?= /mnt/d/Local/Python314/python.exe

@@ -16,6 +16,17 @@ static struct mui_bitmap g_img_exec = {0};
 static unsigned int g_folder_icon_px[256 * 256];
 static unsigned int g_exec_icon_px[256 * 256];
 
+#define ICON_CUSTOM_BASE 16
+#define ICON_CUSTOM_COUNT 32
+
+struct custom_icon {
+    char source[256];
+    struct mui_bitmap image;
+    int fallback;
+};
+
+static struct custom_icon g_custom_icons[ICON_CUSTOM_COUNT];
+
 static void icons_pin(struct mui_bitmap *img, unsigned int *dst) {
     if (!img->pixels) return;
     if (img->w <= 0 || img->h <= 0 || img->w * img->h > 256 * 256) return;
@@ -96,5 +107,69 @@ static void icon_draw_file_small(unsigned int *pixels, int pw, int ph,
     gfx_fill_rect(pixels, pw, ph, px + 2, py, 12, 16, 0xFFFFFF);
     for (int y = 4; y < 14; y += 4)
         gfx_fill_rect(pixels, pw, ph, px + 4, py + y, 8, 1, 0x9E9E9E);
+}
+
+static int icon_custom_index(const char *source, int fallback) {
+    if (!source || !source[0]) return -1;
+
+    for (int i = 0; i < ICON_CUSTOM_COUNT; i++) {
+        if (g_custom_icons[i].source[0] &&
+            strcmp(g_custom_icons[i].source, source) == 0)
+            return i;
+    }
+
+    char icon_path[256];
+    int n = snprintf(icon_path, sizeof(icon_path), "%s.bmp", source);
+    if (n < 0 || n >= (int)sizeof(icon_path)) return -1;
+
+    for (int i = 0; i < ICON_CUSTOM_COUNT; i++) {
+        if (g_custom_icons[i].source[0]) continue;
+        if (!mui_bmp_load_icon(&g_custom_icons[i].image, icon_path))
+            return -1;
+        strncpy(g_custom_icons[i].source, source,
+                sizeof(g_custom_icons[i].source) - 1);
+        g_custom_icons[i].fallback = fallback;
+        return i;
+    }
+    return -1;
+}
+
+static int icon_for_path(const char *path, int fallback) {
+    int index = icon_custom_index(path, fallback);
+    return index >= 0 ? ICON_CUSTOM_BASE + index : fallback;
+}
+
+static int icon_effective_type(int icon) {
+    if (icon >= ICON_CUSTOM_BASE &&
+        icon < ICON_CUSTOM_BASE + ICON_CUSTOM_COUNT)
+        return g_custom_icons[icon - ICON_CUSTOM_BASE].fallback;
+    return icon;
+}
+
+static void icon_draw_custom(unsigned int *pixels, int pw, int ph,
+                             int px, int py, int size, int icon) {
+    int index = icon - ICON_CUSTOM_BASE;
+    if (index < 0 || index >= ICON_CUSTOM_COUNT ||
+        !g_custom_icons[index].image.pixels) return;
+    icon_blit(&g_custom_icons[index].image, pixels, pw, ph, px, py, size);
+}
+
+static void icon_draw_large_for_path(const char *path, int fallback,
+                                     unsigned int *pixels, int pw, int ph,
+                                     int px, int py, int size) {
+    int icon = icon_for_path(path, fallback);
+    if (icon >= ICON_CUSTOM_BASE)
+        icon_draw_custom(pixels, pw, ph, px, py, size, icon);
+    else if (fallback == 1)
+        icon_draw_folder_large(pixels, pw, ph, px, py, size);
+    else if (fallback == 2)
+        icon_draw_exec_large(pixels, pw, ph, px, py, size);
+    else {
+        gfx_fill_rect(pixels, pw, ph, px + size / 6, py,
+                      size * 2 / 3, size, 0xFFFFFF);
+        for (int y = size / 6; y < size - size / 8; y += size / 6)
+            gfx_fill_rect(pixels, pw, ph, px + size / 4, py + y,
+                          size / 2, 2, 0x9E9E9E);
+    }
 }
 #endif

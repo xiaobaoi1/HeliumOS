@@ -1248,6 +1248,53 @@ static void destroy_window(struct window *w) {
     push_window_list();
 }
 
+static void request_window_close(struct window *w) {
+    if (!w || w->kind != WM_KIND_NORMAL || w->closing) return;
+    send_event(w, WM_EV_CLOSE_REQUEST, 0, 0, 0, 0);
+    w->closing = 1;
+    w->close_tick = g_wm_tick;
+}
+
+static void make_window_preview(const struct wm_preview_request *req) {
+    struct window *dock = find_by_kind(WM_KIND_DOCK);
+    if (!dock || (uint32_t)dock->owner_pid != req->owner_pid ||
+        req->width == 0 || req->height == 0 ||
+        req->width > 320 || req->height > 180)
+        return;
+
+    struct window *source = NULL;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        if (g_wins[i].used && g_wins[i].id == req->win_id &&
+            g_wins[i].kind == WM_KIND_NORMAL) {
+            source = &g_wins[i];
+            break;
+        }
+    }
+    if (!source || !source->pixels || source->cw <= 0 || source->ch <= 0)
+        return;
+
+    uint32_t size = shm_total_size((int)req->width, (int)req->height);
+    int shm_id = sys_shm_open(req->shm_name, size, 0);
+    if (shm_id < 0) return;
+    unsigned int addr = sys_mmap(0, size, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, shm_id, 0);
+    if ((int)addr <= 0) return;
+
+    unsigned int *dst = (unsigned int*)(addr + SHM_HDR_SIZE);
+    for (uint32_t y = 0; y < req->height; y++) {
+        uint32_t sy = y * (uint32_t)source->ch / req->height;
+        if (sy >= (uint32_t)source->ch) sy = (uint32_t)source->ch - 1;
+        for (uint32_t x = 0; x < req->width; x++) {
+            uint32_t sx = x * (uint32_t)source->cw / req->width;
+            if (sx >= (uint32_t)source->cw) sx = (uint32_t)source->cw - 1;
+            dst[y * req->width + x] = source->pixels[sy * source->cw + sx];
+        }
+    }
+    __sync_synchronize();
+    sys_munmap(addr, size);
+    send_event(dock, WM_EV_PREVIEW_READY, source->id, 0, 0, 0);
+}
+
 static void handle_resize_request(struct wm_resize_request *req) {
     struct window *w = find_by_shm(req->old_shm);
     if (!w) return;
@@ -1648,6 +1695,10 @@ static void handle_inbox(void) {
                 }
             }
             if (!w || w->kind != WM_KIND_NORMAL) continue;
+            if (req.action == WM_ACTION_CLOSE) {
+                request_window_close(w);
+                continue;
+            }
 
             /* tab 组内部只有一个 tab 是可见的。任务栏里的 tab 条目
              * 必须走 activate_tab：否则 restore 只显示目标 tab，
@@ -1702,6 +1753,14 @@ static void handle_inbox(void) {
                 redraw_region(x0, y0, x1, y1);
                 mouse_draw();
             }
+        } else if (hdr[1] == WM_REQ_PREVIEW) {
+            struct wm_preview_request req;
+            req.magic = hdr[0];
+            req.type = hdr[1];
+            int rem = sizeof(req) - 8;
+            if (pipe_avail(g_inbox_rd) < rem) break;
+            if (pipe_read(g_inbox_rd, (char*)&req + 8, rem) != rem) break;
+            make_window_preview(&req);
         } else if (hdr[1] == WM_REQ_SET_CURSOR) {
             struct wm_set_cursor_request req;
             req.magic = hdr[0];
