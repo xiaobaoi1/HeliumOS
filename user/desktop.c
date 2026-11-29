@@ -32,6 +32,10 @@ static inline uint64_t tsc_now(void) {
 #define MENU_W      160
 #define CLOCK_W     80
 #define VOL_W       88
+#define PREVIEW_W   176
+#define PREVIEW_H   88
+#define PREVIEW_POPUP_W 192
+#define PREVIEW_POPUP_H 128
 
 #define COL_PANEL      0x2A2A3E
 #define COL_PANEL_FG   0xCCCCCC
@@ -72,6 +76,16 @@ static char g_menu_shm[16];
 static int g_menu_ev = -1;
 static int g_menu_w, g_menu_h, g_menu_visible;
 static int g_volume = 80;
+static struct shm_hdr *g_preview_buffer_hdr;
+static unsigned int *g_preview_buffer_pixels;
+static char g_preview_buffer_shm[16];
+static uint32_t g_preview_win_id;
+static char g_preview_title[32];
+static int g_preview_anchor_x;
+static uint32_t g_taskbar_context_id;
+static uint32_t g_preview_close_deadline;
+static uint32_t g_pending_taskbar_menu_id;
+static int g_pending_taskbar_menu_x;
 
 struct desktop_win {
     uint32_t id;
@@ -105,6 +119,10 @@ static void draw_volume_region(void);
 static void update_volume_display(void);
 static int panel_volume_x(void);
 static void volume_set_from_x(int x);
+static void open_taskbar_preview(uint32_t win_id, int x);
+static void open_taskbar_context(uint32_t win_id, int x);
+static int open_archive_tool(const char *path);
+static int desktop_is_archive_file(const char *path);
 
 static struct fs_entry_info g_files[MAX_DESK_FILES];
 static int g_file_count = 0;
@@ -185,6 +203,25 @@ static int is_c_source(const char *name) {
            (name[len - 1] == 'c' || name[len - 1] == 'C');
 }
 
+static int desktop_extension_is(const char *path, const char *extension) {
+    if (!path || !extension) return 0;
+    const char *dot = strrchr(path, '.');
+    if (!dot) return 0;
+    while (*dot && *extension) {
+        char a = *dot++;
+        char b = *extension++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return *dot == '\0' && *extension == '\0';
+}
+
+static int desktop_is_archive_file(const char *path) {
+    return desktop_extension_is(path, ".zip") ||
+           desktop_extension_is(path, ".7z");
+}
+
 static int is_image_file(const char *name) {
     if (!name) return 0;
     size_t len = strlen(name);
@@ -238,16 +275,12 @@ static void draw_file_icon(int idx) {
             row_p[i] = wall_bg_pixel(ix + i, iy + j);
     }
 
-    if (f->is_dir) {
-        icon_draw_folder_large(g_wall_pixels, g_W, g_H, ix, iy, ICON_SIZE);
-    } else if (f->is_exec) {
-        icon_draw_exec_large(g_wall_pixels, g_W, g_H, ix, iy, ICON_SIZE);
-    } else {
-        gfx_fill_rect(g_wall_pixels, g_W, g_H, ix, iy, ICON_SIZE, ICON_SIZE, 0xFFFFFF);
-        for (int j = 8; j < ICON_SIZE - 4; j += 8) {
-            gfx_fill_rect(g_wall_pixels, g_W, g_H, ix + 8, iy + j, ICON_SIZE - 16, 2, 0x9E9E9E);
-        }
-    }
+    char icon_path[256];
+    snprintf(icon_path, sizeof(icon_path), "SYS:\\%s", f->name);
+    int icon_type = f->is_dir ? MUI_LIST_ICON_DIR :
+                    (f->is_exec ? MUI_LIST_ICON_EXEC : MUI_LIST_ICON_FILE);
+    icon_draw_large_for_path(icon_path, icon_type, g_wall_pixels, g_W, g_H,
+                             ix, iy, ICON_SIZE);
 
     if (selected) {
         unsigned int edge = 0xFFFFFF;
@@ -337,7 +370,7 @@ static void redraw_selection_changed(const uint8_t *old_sel) {
 #define FM_MENU_W       152
 #define FM_MENU_ITEM_H  24
 #define FM_MENU_PAD     4
-#define FM_MENU_MAX_ITEMS 5
+#define FM_MENU_MAX_ITEMS 6
 
 #define FM_INPUT_NONE    0
 #define FM_INPUT_PATH    1
@@ -401,12 +434,15 @@ static struct fm_win g_fm_wins[MAX_FM_WINDOWS];
 static int g_fm_shm_gen = 0;
 
 static void fm_paint_icon(struct mui_surface *s, int x, int y, int icon) {
-    if (icon == MUI_LIST_ICON_DIR)
+    if (icon >= ICON_CUSTOM_BASE) {
+        icon_draw_custom(s->pixels, s->w, s->h, x, y, 16, icon);
+    } else if (icon == MUI_LIST_ICON_DIR) {
         icon_draw_folder_small(s->pixels, s->w, s->h, x, y);
-    else if (icon == MUI_LIST_ICON_EXEC)
+    } else if (icon == MUI_LIST_ICON_EXEC) {
         icon_draw_exec_small(s->pixels, s->w, s->h, x, y);
-    else
+    } else {
         icon_draw_file_small(s->pixels, s->w, s->h, x, y);
+    }
 }
 
 static void draw_fm_menu(struct fm_win *w);
@@ -873,15 +909,22 @@ static int fm_menu_count(struct fm_win *w) {
     if (mui_list_selected_count(&w->list) > 1) return 3;
     int idx = w->menu_target;
     if (idx >= 0 && idx < w->list.count &&
-        w->list.items[idx].icon == MUI_LIST_ICON_FILE &&
-        is_c_source(w->list.items[idx].text))
-        return 5;
+        w->list.items[idx].icon == MUI_LIST_ICON_FILE)
+        return is_c_source(w->list.items[idx].text) ? 6 : 5;
     return 4;
 }
 
 static const char *fm_menu_label(struct fm_win *w, int i) {
     static const char *bg_labels[FM_MENU_MAX_ITEMS]   = { "\xE5\x88\xB7\xE6\x96\xB0", "\xE7\xB2\x98\xE8\xB4\xB4", "\xE6\x96\xB0\xE5\xBB\xBA\xE6\x96\x87\xE4\xBB\xB6\xE5\xA4\xB9", "\xE6\x96\xB0\xE5\xBB\xBA\x20\x43\x20\xE6\xBA\x90\xE6\x96\x87\xE4\xBB\xB6", NULL };
-    static const char *item_labels[FM_MENU_MAX_ITEMS] = { "\xE5\xA4\x8D\xE5\x88\xB6", "\xE5\x89\xAA\xE5\x88\x87", "\xE5\x88\xA0\xE9\x99\xA4", "\xE9\x87\x8D\xE5\x91\xBD\xE5\x90\x8D", "\xE7\xBC\x96\xE8\xAF\x91" };
+    static const char *item_labels[FM_MENU_MAX_ITEMS] = {
+        "\xE5\xA4\x8D\xE5\x88\xB6", "\xE5\x89\xAA\xE5\x88\x87",
+        "\xE5\x88\xA0\xE9\x99\xA4", "\xE9\x87\x8D\xE5\x91\xBD\xE5\x90\x8D",
+        "7-Zip", "\xE7\xBC\x96\xE8\xAF\x91"
+    };
+    if (w->menu_target >= 0 && i == 4 &&
+        w->menu_target < w->list.count)
+        return desktop_is_archive_file(w->list.items[w->menu_target].text)
+            ? "Open in 7-Zip" : "Compress (7-Zip)";
     return (w->menu_target >= 0) ? item_labels[i] : bg_labels[i];
 }
 
@@ -948,8 +991,11 @@ static void fm_load_items(struct fm_win *w) {
     int n = fs_read_dir(w->path, g_fm_tmp, 128);
     mui_list_clear(&w->list);
     for (int i = 0; i < n; i++) {
-        int icon = g_fm_tmp[i].is_dir ? MUI_LIST_ICON_DIR :
-                   (g_fm_tmp[i].is_exec ? MUI_LIST_ICON_EXEC : MUI_LIST_ICON_FILE);
+        int fallback = g_fm_tmp[i].is_dir ? MUI_LIST_ICON_DIR :
+                       (g_fm_tmp[i].is_exec ? MUI_LIST_ICON_EXEC : MUI_LIST_ICON_FILE);
+        char path[256];
+        fm_path_join(w->path, g_fm_tmp[i].name, path, sizeof(path));
+        int icon = icon_for_path(path, fallback);
         mui_list_set_item(&w->list, i, g_fm_tmp[i].name, icon);
     }
     w->list.count = n;
@@ -1130,7 +1176,7 @@ static void fm_open_selected(struct fm_win *w, int new_window) {
 
     char path[256];
     fm_item_path(w, idx, path, sizeof(path));
-    int icon = w->list.items[idx].icon;
+    int icon = icon_effective_type(w->list.items[idx].icon);
 
     if (icon == MUI_LIST_ICON_DIR) {
         if (new_window) open_folder_window(path);
@@ -1139,6 +1185,8 @@ static void fm_open_selected(struct fm_win *w, int new_window) {
         open_source_file(path);
     } else if (is_image_file(w->list.items[idx].text)) {
         open_photo_file(path);
+    } else if (desktop_is_archive_file(w->list.items[idx].text)) {
+        open_archive_tool(path);
     } else if (icon == MUI_LIST_ICON_EXEC) {
         exec_elf(path);
     } else {
@@ -1361,6 +1409,13 @@ static void fm_menu_action(struct fm_win *w, int item) {
                 }
             }
         } else if (item == 4) {
+            char path[256];
+            fm_item_path(w, target, path, sizeof(path));
+            if (open_archive_tool(path) < 0) {
+                fm_set_status(w, "Could not start 7-Zip");
+                fm_redraw(w);
+            }
+        } else if (item == 5) {
             fm_compile_selected(w, target);
         }
         return;
@@ -2581,6 +2636,8 @@ static void handle_wall_event(struct wm_event *ev) {
                 open_source_file(path);
             } else if (is_image_file(g_files[hit].name)) {
                 open_photo_file(path);
+            } else if (desktop_is_archive_file(g_files[hit].name)) {
+                open_archive_tool(path);
             } else if (g_files[hit].is_exec) {
                 exec_elf(path);
             }
@@ -2701,6 +2758,8 @@ static void update_clock(void) {
 #define MENU_STATE_CONTEXT_ITEM 3
 #define MENU_STATE_CONTEXT_MULTI 4
 #define MENU_STATE_VOLUME 5
+#define MENU_STATE_TASKBAR 6
+#define MENU_STATE_TASKBAR_PREVIEW 7
 static int g_menu_state = MENU_STATE_MAIN;
 
 #define MAIN_MENU_ITEMS 4
@@ -2708,19 +2767,19 @@ static const char *g_main_labels[MAIN_MENU_ITEMS] = { "\xE7\x94\xB5\xE6\xBA\x90\
 #define POWER_MENU_ITEMS 2
 static const char *g_power_labels[POWER_MENU_ITEMS] = { "\xE9\x87\x8D\xE5\x90\xAF", "\xE5\x85\xB3\xE6\x9C\xBA" };
 #define CONTEXT_MENU_ITEMS 4
-#define CONTEXT_ITEM_MAX_ITEMS 5
+#define CONTEXT_ITEM_MAX_ITEMS 6
 static const char *g_context_labels[CONTEXT_MENU_ITEMS] =
     { "\xE5\x88\xB7\xE6\x96\xB0", "\xE7\xB2\x98\xE8\xB4\xB4", "\xE6\x96\xB0\xE5\xBB\xBA\xE6\x96\x87\xE4\xBB\xB6\xE5\xA4\xB9", "\xE6\x96\xB0\xE5\xBB\xBA\x20\x43\x20\xE6\xBA\x90\xE6\x96\x87\xE4\xBB\xB6" };
 static const char *g_context_item_labels[CONTEXT_ITEM_MAX_ITEMS] =
-    { "\xE5\xA4\x8D\xE5\x88\xB6", "\xE5\x89\xAA\xE5\x88\x87", "\xE5\x88\xA0\xE9\x99\xA4", "\xE9\x87\x8D\xE5\x91\xBD\xE5\x90\x8D", "\xE7\xBC\x96\xE8\xAF\x91" };
+    { "\xE5\xA4\x8D\xE5\x88\xB6", "\xE5\x89\xAA\xE5\x88\x87", "\xE5\x88\xA0\xE9\x99\xA4", "\xE9\x87\x8D\xE5\x91\xBD\xE5\x90\x8D", "7-Zip", "\xE7\xBC\x96\xE8\xAF\x91" };
+static const char *g_taskbar_labels[] = { "Close window" };
 
 static int g_context_file = -1;
 
 static int context_item_count(void) {
     int idx = g_context_file;
-    if (idx >= 0 && idx < g_file_count && !g_files[idx].is_dir &&
-        is_c_source(g_files[idx].name))
-        return CONTEXT_ITEM_MAX_ITEMS;
+    if (idx >= 0 && idx < g_file_count && !g_files[idx].is_dir)
+        return is_c_source(g_files[idx].name) ? CONTEXT_ITEM_MAX_ITEMS : 5;
     return CONTEXT_MENU_ITEMS;
 }
 #define CONTEXT_MULTI_ITEMS 3
@@ -2729,6 +2788,23 @@ static const char *g_context_multi_labels[CONTEXT_MULTI_ITEMS] =
 
 static void draw_menu(int hover) {
     gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, 0, 0, g_menu_w, g_menu_h, COL_MENU_BG);
+
+    if (g_menu_state == MENU_STATE_TASKBAR_PREVIEW) {
+        gfx_draw_text(g_menu_pixels, g_menu_w, g_menu_h, 8, 7,
+                      g_preview_title, COL_MENU_FG, COL_MENU_BG);
+        gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, 8, 26,
+                      PREVIEW_W, PREVIEW_H, 0x101018);
+        if (g_preview_buffer_pixels) {
+            for (int y = 0; y < PREVIEW_H; y++) {
+                memcpy(g_menu_pixels + (y + 26) * g_menu_w + 8,
+                       g_preview_buffer_pixels + y * PREVIEW_W,
+                       PREVIEW_W * sizeof(unsigned int));
+            }
+        }
+        shm_mark_rect(g_menu_hdr, 0, 0, g_menu_w, g_menu_h);
+        shm_publish(g_menu_hdr);
+        return;
+    }
 
     if (g_menu_state == MENU_STATE_VOLUME) {
         char text[32];
@@ -2764,6 +2840,9 @@ static void draw_menu(int hover) {
     } else if (g_menu_state == MENU_STATE_CONTEXT_MULTI) {
         count = CONTEXT_MULTI_ITEMS;
         labels = g_context_multi_labels;
+    } else if (g_menu_state == MENU_STATE_TASKBAR) {
+        count = 1;
+        labels = g_taskbar_labels;
     } else if (g_menu_state == MENU_STATE_MAIN) {
         count = MAIN_MENU_ITEMS;
         labels = g_main_labels;
@@ -2776,7 +2855,13 @@ static void draw_menu(int hover) {
         int y = MENU_PAD + i * MENU_ITEM_H;
         unsigned int bg = (i == hover) ? COL_MENU_HL : COL_MENU_BG;
         if (i == hover) gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, 0, y, g_menu_w, MENU_ITEM_H, bg);
-        gfx_draw_text(g_menu_pixels, g_menu_w, g_menu_h, 8, y + (MENU_ITEM_H - 16) / 2, labels[i], COL_MENU_FG, bg);
+        const char *label = labels[i];
+        if (g_menu_state == MENU_STATE_CONTEXT_ITEM && i == 4 &&
+            g_context_file >= 0 && g_context_file < g_file_count)
+            label = desktop_is_archive_file(g_files[g_context_file].name)
+                ? "Open in 7-Zip" : "Compress (7-Zip)";
+        gfx_draw_text(g_menu_pixels, g_menu_w, g_menu_h, 8,
+                      y + (MENU_ITEM_H - 16) / 2, label, COL_MENU_FG, bg);
     }
     shm_mark_rect(g_menu_hdr, 0, 0, g_menu_w, g_menu_h);
     shm_publish(g_menu_hdr);
@@ -2896,6 +2981,22 @@ static void open_photo_file(const char *path) {
     proc_spawn("PHOTOS", argv, &sp);
 }
 
+static int open_archive_tool(const char *path) {
+    if (!path || !path[0]) return -1;
+    char *argv[] = { "7ZGUI", (char*)path, NULL };
+    struct spawn_params sp = {
+        .size = sizeof(sp),
+        .in_fd = SPAWN_FD_INHERIT,
+        .out_fd = SPAWN_FD_INHERIT,
+        .err_fd = SPAWN_FD_INHERIT,
+        .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
+        .in_pty = -1, .out_pty = -1, .err_pty = -1,
+        .flags = 0, .envp = 0, .out_pid = 0,
+        .child_class = CLASS_USER, .child_caps = 0,
+    };
+    return proc_spawn("7ZGUI", argv, &sp);
+}
+
 static void open_source_file(const char *path) {
     if (!path || !path[0]) return;
 
@@ -2987,6 +3088,114 @@ static void open_volume_menu(void) {
     g_menu_visible = 1;
 }
 
+static int panel_window_index(int x) {
+    if (x < WIN_ITEM_X0 || x >= panel_volume_x()) return -1;
+    int idx = (x - WIN_ITEM_X0) / WIN_ITEM_W;
+    if (idx < 0 || idx >= g_win_count) return -1;
+    if (WIN_ITEM_X0 + (idx + 1) * WIN_ITEM_W > panel_volume_x())
+        return -1;
+    return idx;
+}
+
+static void send_window_action(uint32_t win_id, uint32_t action) {
+    struct wm_action_request req;
+    memset(&req, 0, sizeof(req));
+    req.magic = WM_MAGIC;
+    req.type = WM_REQ_WIN_ACTION;
+    req.owner_pid = proc_getpid();
+    req.win_id = win_id;
+    req.action = action;
+    pipe_write(g_inbox_w, &req, sizeof(req));
+}
+
+static void request_taskbar_preview(uint32_t win_id) {
+    if (!g_preview_buffer_hdr || !g_preview_buffer_shm[0]) return;
+    struct wm_preview_request req;
+    memset(&req, 0, sizeof(req));
+    req.magic = WM_MAGIC;
+    req.type = WM_REQ_PREVIEW;
+    req.owner_pid = proc_getpid();
+    req.win_id = win_id;
+    req.width = PREVIEW_W;
+    req.height = PREVIEW_H;
+    strncpy(req.shm_name, g_preview_buffer_shm, sizeof(req.shm_name) - 1);
+    if (pipe_write(g_inbox_w, &req, sizeof(req)) != sizeof(req))
+        dprintf(2, "desktop: preview request failed for window %u\n", win_id);
+}
+
+static void open_taskbar_preview(uint32_t win_id, int x) {
+    if (!win_id || !g_preview_buffer_hdr) return;
+    if (g_menu_visible && g_menu_state != MENU_STATE_TASKBAR_PREVIEW) return;
+    g_preview_anchor_x = x;
+
+    int index = -1;
+    for (int i = 0; i < g_win_count; i++)
+        if (g_win_list[i].id == win_id) { index = i; break; }
+    if (index < 0) return;
+
+    if (!g_menu_visible) {
+        g_menu_state = MENU_STATE_TASKBAR_PREVIEW;
+        g_menu_w = PREVIEW_POPUP_W;
+        g_menu_h = PREVIEW_POPUP_H;
+        strcpy(g_menu_shm, "menu-shm");
+        char ev_name[24];
+        strcpy(ev_name, "menu-ev");
+        int popup_x = x - g_menu_w / 2;
+        int popup_y = g_H - PANEL_H - g_menu_h - 2;
+        if (popup_x < 0) popup_x = 0;
+        if (popup_x + g_menu_w > g_W) popup_x = g_W - g_menu_w;
+        if (popup_y < 0) popup_y = 0;
+        if (wm_create_window("", WM_KIND_POPUP, popup_x, popup_y,
+                             g_menu_w, g_menu_h, &g_menu_pixels, &g_menu_hdr,
+                             g_menu_shm, ev_name, &g_menu_ev) < 0)
+            return;
+        g_menu_visible = 1;
+    }
+
+    if (g_preview_win_id != win_id) {
+        g_preview_win_id = win_id;
+        strncpy(g_preview_title, g_win_list[index].title,
+                sizeof(g_preview_title) - 1);
+        g_preview_title[sizeof(g_preview_title) - 1] = '\0';
+        memset(g_preview_buffer_pixels, 0,
+               PREVIEW_W * PREVIEW_H * sizeof(unsigned int));
+        draw_menu(-1);
+        request_taskbar_preview(win_id);
+    }
+    g_preview_close_deadline = 0;
+}
+
+static void open_taskbar_context(uint32_t win_id, int x) {
+    if (!win_id) return;
+    if (g_menu_visible) {
+        if (g_menu_state == MENU_STATE_TASKBAR_PREVIEW) {
+            g_pending_taskbar_menu_id = win_id;
+            g_pending_taskbar_menu_x = x;
+            close_menu_request();
+        }
+        return;
+    }
+
+    g_menu_state = MENU_STATE_TASKBAR;
+    g_taskbar_context_id = win_id;
+    g_menu_w = MENU_W;
+    g_menu_h = MENU_ITEM_H + MENU_PAD * 2;
+    strcpy(g_menu_shm, "menu-shm");
+    char ev_name[24];
+    strcpy(ev_name, "menu-ev");
+    int popup_x = x - g_menu_w / 2;
+    int popup_y = g_H - PANEL_H - g_menu_h - 2;
+    if (popup_x < 0) popup_x = 0;
+    if (popup_x + g_menu_w > g_W) popup_x = g_W - g_menu_w;
+    if (popup_y < 0) popup_y = 0;
+    if (wm_create_window("", WM_KIND_POPUP, popup_x, popup_y,
+                         g_menu_w, g_menu_h, &g_menu_pixels, &g_menu_hdr,
+                         g_menu_shm, ev_name, &g_menu_ev) < 0)
+        return;
+    draw_menu(-1);
+    g_menu_visible = 1;
+}
+
 static void open_context_menu(int x, int y) {
     if (g_menu_visible) return;
     g_menu_state = MENU_STATE_CONTEXT;
@@ -3016,10 +3225,7 @@ static void open_context_item_menu(int file_idx, int x, int y) {
     g_menu_state = multi ? MENU_STATE_CONTEXT_MULTI : MENU_STATE_CONTEXT_ITEM;
     g_context_file = file_idx;
     g_menu_w = MENU_W;
-    int items = multi ? CONTEXT_MULTI_ITEMS :
-                ((file_idx >= 0 && file_idx < g_file_count &&
-                  !g_files[file_idx].is_dir && is_c_source(g_files[file_idx].name))
-                 ? CONTEXT_ITEM_MAX_ITEMS : CONTEXT_MENU_ITEMS);
+    int items = multi ? CONTEXT_MULTI_ITEMS : context_item_count();
     g_menu_h = items * MENU_ITEM_H + MENU_PAD * 2;
     strcpy(g_menu_shm, "menu-shm");
     char ev_name[24];
@@ -3049,6 +3255,7 @@ static int menu_item_count(void) {
     if (g_menu_state == MENU_STATE_CONTEXT) return CONTEXT_MENU_ITEMS;
     if (g_menu_state == MENU_STATE_CONTEXT_ITEM) return context_item_count();
     if (g_menu_state == MENU_STATE_CONTEXT_MULTI) return CONTEXT_MULTI_ITEMS;
+    if (g_menu_state == MENU_STATE_TASKBAR) return 1;
     if (g_menu_state == MENU_STATE_MAIN)    return MAIN_MENU_ITEMS;
     if (g_menu_state == MENU_STATE_VOLUME)  return 0;
     return POWER_MENU_ITEMS;
@@ -3067,12 +3274,69 @@ static void volume_set_from_x(int x) {
     draw_menu(-1);
 }
 
+static int init_preview_buffer(void) {
+    snprintf(g_preview_buffer_shm, sizeof(g_preview_buffer_shm),
+             "thumb-%d", proc_getpid());
+    unsigned int size = shm_total_size(PREVIEW_W, PREVIEW_H);
+    int shm_id = sys_shm_open(g_preview_buffer_shm, size, 0);
+    if (shm_id < 0) return -1;
+    unsigned int addr = sys_mmap(0, size, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, shm_id, 0);
+    if ((int)addr <= 0) {
+        sys_shm_unlink(g_preview_buffer_shm);
+        return -1;
+    }
+
+    g_preview_buffer_hdr = (struct shm_hdr*)addr;
+    g_preview_buffer_pixels =
+        (unsigned int*)(addr + SHM_HDR_SIZE);
+    memset(g_preview_buffer_hdr, 0, SHM_HDR_SIZE);
+    g_preview_buffer_hdr->cur_x0 = SHM_DIRTY_EMPTY;
+    g_preview_buffer_hdr->pub_x0 = SHM_DIRTY_EMPTY;
+    memset(g_preview_buffer_pixels, 0,
+           PREVIEW_W * PREVIEW_H * sizeof(unsigned int));
+    return 0;
+}
+
 static void handle_menu_event(struct wm_event *ev) {
     if (ev->type == WM_EV_CLOSE) {
         if (g_menu_hdr) { sys_munmap((unsigned int)g_menu_hdr, shm_total_size(g_menu_w, g_menu_h)); g_menu_hdr = NULL; g_menu_pixels = NULL; }
         sys_shm_unlink(g_menu_shm); pipe_unlink("menu-ev");
         if (g_menu_ev >= 0) { pipe_close(g_menu_ev); g_menu_ev = -1; }
         g_menu_visible = 0;
+        g_preview_win_id = 0;
+        if (g_pending_taskbar_menu_id) {
+            uint32_t win_id = g_pending_taskbar_menu_id;
+            int x = g_pending_taskbar_menu_x;
+            g_pending_taskbar_menu_id = 0;
+            open_taskbar_context(win_id, x);
+        }
+        return;
+    }
+    if (g_menu_state == MENU_STATE_TASKBAR_PREVIEW) {
+        if (ev->type == WM_EV_MOUSE_ENTER) {
+            g_preview_close_deadline = 0;
+            return;
+        }
+        if (ev->type == WM_EV_MOUSE_LEAVE) {
+            g_preview_close_deadline = g_tick + 100;
+            return;
+        }
+        if (ev->type == WM_EV_MOUSE_DOWN) {
+            if (ev->code & WM_BTN_RIGHT) {
+                uint32_t win_id = g_preview_win_id;
+                open_taskbar_context(win_id, g_preview_anchor_x);
+            } else if (ev->code & WM_BTN_LEFT) {
+                uint32_t action = WM_ACTION_RAISE;
+                for (int i = 0; i < g_win_count; i++)
+                    if (g_win_list[i].id == g_preview_win_id &&
+                        g_win_list[i].minimized)
+                        action = WM_ACTION_RESTORE;
+                send_window_action(g_preview_win_id, action);
+                close_menu_request();
+            }
+            return;
+        }
         return;
     }
     if (ev->type == WM_EV_MOUSE_MOVE) {
@@ -3123,8 +3387,19 @@ static void handle_menu_event(struct wm_event *ev) {
                                            g_files[idx].name);
                     draw_wallpaper();
                 } else if (item == 4) {
+                    if (idx >= 0 && idx < g_file_count && !g_files[idx].is_dir) {
+                        char path[256];
+                        snprintf(path, sizeof(path), "SYS:\\%s",
+                                 g_files[idx].name);
+                        if (open_archive_tool(path) < 0)
+                            dprintf(2, "desktop: could not start 7-Zip for %s\n",
+                                    path);
+                    }
+                } else if (item == 5) {
                     desk_compile_file(idx);
                 }
+            } else if (g_menu_state == MENU_STATE_TASKBAR) {
+                send_window_action(g_taskbar_context_id, WM_ACTION_CLOSE);
             } else if (g_menu_state == MENU_STATE_MAIN) {
                 if (item == 0) { g_menu_state = MENU_STATE_POWER; draw_menu(-1); return; }
                 else if (item == 1) spawn_term(600, 400, 200, 100);
@@ -3140,6 +3415,12 @@ static void handle_menu_event(struct wm_event *ev) {
 }
 
 static void handle_panel_event(struct wm_event *ev) {
+    if (ev->type == WM_EV_PREVIEW_READY) {
+        if (ev->code == g_preview_win_id && g_menu_visible &&
+            g_menu_state == MENU_STATE_TASKBAR_PREVIEW)
+            draw_menu(-1);
+        return;
+    }
     if (ev->type == WM_EV_WINDOW_LIST) {
         int n = (int)ev->code; if (n > 8) n = 8;
         g_win_count = n;
@@ -3151,25 +3432,53 @@ static void handle_panel_event(struct wm_event *ev) {
             g_win_list[i].title[31] = '\0';
         }
         draw_panel();
+        if (g_preview_win_id) {
+            int found = 0;
+            for (int i = 0; i < g_win_count; i++)
+                if (g_win_list[i].id == g_preview_win_id) found = 1;
+            if (!found) close_menu_request();
+        }
         return;
     }
-    if (ev->type == WM_EV_MOUSE_DOWN && ev->code == 1) {
+    if (ev->type == WM_EV_MOUSE_ENTER) {
+        g_preview_close_deadline = 0;
+        return;
+    }
+    if (ev->type == WM_EV_MOUSE_LEAVE) {
+        if (g_menu_visible && g_menu_state == MENU_STATE_TASKBAR_PREVIEW)
+            g_preview_close_deadline = g_tick + 100;
+        return;
+    }
+    if (ev->type == WM_EV_MOUSE_MOVE) {
+        int idx = panel_window_index(ev->x);
+        if (idx >= 0) {
+            open_taskbar_preview(g_win_list[idx].id,
+                                 WIN_ITEM_X0 + idx * WIN_ITEM_W + WIN_ITEM_W / 2);
+        } else if (g_menu_visible && g_menu_state == MENU_STATE_TASKBAR_PREVIEW) {
+            g_preview_close_deadline = g_tick + 100;
+        }
+        return;
+    }
+    if (ev->type == WM_EV_MOUSE_DOWN && (ev->code & WM_BTN_RIGHT)) {
+        int idx = panel_window_index(ev->x);
+        if (idx >= 0) {
+            open_taskbar_context(g_win_list[idx].id, ev->x);
+            return;
+        }
+    }
+    if (ev->type == WM_EV_MOUSE_DOWN && (ev->code & WM_BTN_LEFT)) {
         if (ev->x >= panel_volume_x() &&
             ev->x < g_W - CLOCK_W) {
             open_volume_menu();
             return;
         }
         if (ev->x < WIN_ITEM_X0) { open_start_menu(); return; }
-        if (ev->x >= WIN_ITEM_X0 && ev->x < WIN_ITEM_X0 + WIN_ITEM_W * g_win_count) {
-            int idx = (ev->x - WIN_ITEM_X0) / WIN_ITEM_W;
-            if (idx >= 0 && idx < g_win_count) {
-                struct wm_action_request req;
-                memset(&req, 0, sizeof(req));
-                req.magic = WM_MAGIC; req.type = WM_REQ_WIN_ACTION; req.owner_pid = proc_getpid();
-                req.win_id = g_win_list[idx].id;
-                req.action = g_win_list[idx].minimized ? WM_ACTION_RESTORE : WM_ACTION_MINIMIZE;
-                pipe_write(g_inbox_w, &req, sizeof(req));
-            }
+        int idx = panel_window_index(ev->x);
+        if (idx >= 0) {
+            if (g_menu_visible && g_menu_state == MENU_STATE_TASKBAR_PREVIEW)
+                close_menu_request();
+            send_window_action(g_win_list[idx].id,
+                g_win_list[idx].minimized ? WM_ACTION_RESTORE : WM_ACTION_MINIMIZE);
         }
     }
 }
@@ -3203,6 +3512,8 @@ int main(int argc, char **argv) {
 
     icons_load();
     dprintf(2, "[MARK] desk_icons: %llu\n", tsc_now() - t0);
+    if (init_preview_buffer() < 0)
+        dprintf(2, "desktop: taskbar previews unavailable\n");
 
     strcpy(g_wall_shm, "wall-shm");
     char ev_wall[24]; strcpy(ev_wall, "wall-ev");
@@ -3247,6 +3558,12 @@ int main(int argc, char **argv) {
         while (g_menu_ev >= 0 && pipe_avail(g_menu_ev) >= (int)sizeof(ev)) {
             if (pipe_read(g_menu_ev, &ev, sizeof(ev)) != sizeof(ev)) break;
             handle_menu_event(&ev);
+        }
+        if (g_menu_visible && g_menu_state == MENU_STATE_TASKBAR_PREVIEW &&
+            g_preview_close_deadline &&
+            (int32_t)(g_tick - g_preview_close_deadline) >= 0) {
+            g_preview_close_deadline = 0;
+            close_menu_request();
         }
         for (int i = 0; i < MAX_FM_WINDOWS; i++) {
             struct fm_win *w = &g_fm_wins[i];

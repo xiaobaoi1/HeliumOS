@@ -1042,6 +1042,9 @@ void syscall_handler(struct registers *regs) {
         case SYS_AUDIO_GET_VOLUME:
             ret = audio_get_volume();
             break;
+        case SYS_AUDIO_PLAY_WAV:
+            ret = audio_play_wav(arg1, arg2);
+            break;
         
         case SYS_SIGACTION:
             ret = sys_sigaction((int)arg1, (void*)arg2, (void*)arg3);

@@ -114,6 +114,7 @@
 #define SYS_AUDIO_SET_VOLUME 156
 #define SYS_AUDIO_GET_VOLUME 157
 #define SYS_PROC_STATS 158
+#define SYS_AUDIO_PLAY_WAV 159
 
 struct proc_info {
     unsigned int pid;
@@ -453,6 +454,10 @@ static inline int audio_set_volume(int percent) {
 
 static inline int audio_get_volume(void) {
     return __syscall(SYS_AUDIO_GET_VOLUME, 0, 0, 0);
+}
+
+static inline int audio_play_wav(const void *wav_data, unsigned int length) {
+    return __syscall(SYS_AUDIO_PLAY_WAV, (int)wav_data, (int)length, 0);
 }
 
 static inline int sys_uname(struct uname_buf *u) {

@@ -1068,6 +1068,15 @@ int main(int argc, char **argv) {
             } else if (ev.type == WM_EV_NEW_TAB) {
                 term_spawn_tab();
             } else if (ev.type == WM_EV_CLOSE_REQUEST) {
+                if (argc >= 6 && strcmp(argv[5], "SYS:/LOGON") == 0) {
+                    int status = 0;
+                    proc_kill(sh, SIGTERM);
+                    if (proc_wait(sh, &status, 100) != 0) {
+                        proc_kill(sh, SIGKILL);
+                        proc_wait(sh, &status, 1000);
+                    }
+                    proc_close(sh);
+                }
                 struct wm_destroy_request dr;
                 dr.magic = WM_MAGIC;
                 dr.type = WM_REQ_DESTROY;
