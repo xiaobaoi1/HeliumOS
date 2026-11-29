@@ -164,6 +164,10 @@ static uint32_t g_mods = 0;
 static struct window *g_focus = NULL;
 static uint32_t g_wm_tick = 0;
 
+static int window_can_focus(const struct window *w) {
+    return w && (w->kind == WM_KIND_NORMAL || w->kind == WM_KIND_LOGIN);
+}
+
 /* ---------- 窗口坐标 ---------- */
 
 static int cli_x(struct window *w) {
@@ -198,12 +202,12 @@ static void send_event(struct window *w, uint32_t type, uint32_t code,
 /* ---------- 焦点 ---------- */
 
 static void set_focus(struct window *w) {
-    if (w && w->kind != WM_KIND_NORMAL) w = NULL;
+    if (w && !window_can_focus(w)) w = NULL;
     if (g_focus == w) return;
-    if (g_focus && g_focus->kind == WM_KIND_NORMAL)
+    if (window_can_focus(g_focus))
         send_event(g_focus, WM_EV_FOCUS_OUT, 0, 0, 0, 0);
     g_focus = w;
-    if (w && w->kind == WM_KIND_NORMAL)
+    if (window_can_focus(w))
         send_event(w, WM_EV_FOCUS_IN, 0, 0, 0, 0);
 }
 
@@ -508,6 +512,7 @@ static int layer_of(struct window *w) {
         case WM_KIND_NORMAL:    return 1;
         case WM_KIND_DOCK:      return 2;
         case WM_KIND_POPUP:     return 3;
+        case WM_KIND_LOGIN:     return 4;
         default: return 1;
     }
 }
@@ -539,7 +544,7 @@ static void redraw_region(int x0, int y0, int x1, int y1) {
         fill_rect_buf(g_back, x0, y0, x1 - x0, y1 - y0, COL_BG);
     }
 
-    for (int layer = 1; layer <= 3; layer++) {
+    for (int layer = 1; layer <= 4; layer++) {
         for (int z = 0; z <= g_next_z; z++) {
             for (int i = 0; i < MAX_WINDOWS; i++) {
                 struct window *w = &g_wins[i];
@@ -785,7 +790,7 @@ static void wm_state_restore(void) {
     g_focus = NULL;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &g_wins[i];
-        if (!w->used || w->kind != WM_KIND_NORMAL || w->minimized) continue;
+        if (!w->used || !window_can_focus(w) || w->minimized) continue;
         if (!g_focus || w->z > g_focus->z) g_focus = w;
     }
 }
@@ -851,6 +856,11 @@ static void push_window_list(void) {
         e->minimized = (uint32_t)w->minimized;
         memset(e->title, 0, 32);
         strncpy(e->title, w->title, 31);
+        memset(e->image, 0, sizeof(e->image));
+        struct proc_info pi;
+        memset(&pi, 0, sizeof(pi));
+        if (proc_query((unsigned int)w->owner_pid, &pi) == OK)
+            strncpy(e->image, pi.image, sizeof(e->image) - 1);
         off += sizeof(struct wm_window_entry);
     }
 
@@ -988,8 +998,12 @@ static int tab_hit_test(struct window *w, int mx, int my,
 
 static struct window *make_app_window(struct wm_request *req) {
     if (req->w == 0 || req->h == 0) return NULL;
-    if (req->w > 2048 || req->h > 1536) return NULL;
-    if (req->kind > WM_KIND_WALLPAPER) return NULL;
+    if (req->kind == WM_KIND_LOGIN) {
+        if (req->w != g_W || req->h != g_H) return NULL;
+    } else if (req->w > 2048 || req->h > 1536) {
+        return NULL;
+    }
+    if (req->kind > WM_KIND_LOGIN) return NULL;
 
     int slot = -1;
     for (int i = 0; i < MAX_WINDOWS; i++)
@@ -1078,7 +1092,7 @@ static struct window *make_app_window(struct wm_request *req) {
         blit_back_to_fb(bx0, by0, bx1, by1);
     }
     mouse_draw();
-    if (w->kind == WM_KIND_NORMAL) set_focus(w);
+    if (window_can_focus(w)) set_focus(w);
     push_window_list();
     return w;
 }
@@ -1390,8 +1404,13 @@ static void cleanup_dead_windows(void) {
 static void route_mouse_move(int mx, int my) {
     struct window *target = NULL;
 
+    struct window *login = find_by_kind(WM_KIND_LOGIN);
+    if (login && mx >= login->x && mx < login->x + login->w &&
+        my >= login->y && my < login->y + login->h)
+        target = login;
+
     struct window *popup = find_by_kind(WM_KIND_POPUP);
-    if (popup && mx >= popup->x && mx < popup->x + popup->w &&
+    if (!target && popup && mx >= popup->x && mx < popup->x + popup->w &&
         my >= popup->y && my < popup->y + popup->h) {
         target = popup;
     }
@@ -1433,6 +1452,16 @@ static void route_mouse_move(int mx, int my) {
 static void handle_mouse_press(int mx, int my,
                                 struct window **drag_win,
                                 int *drag_dx, int *drag_dy) {
+    struct window *login = find_by_kind(WM_KIND_LOGIN);
+    if (login && mx >= login->x && mx < login->x + login->w &&
+        my >= login->y && my < login->y + login->h) {
+        set_focus(login);
+        g_mouse_down_win[0] = login;
+        send_event(login, WM_EV_MOUSE_DOWN, WM_BTN_LEFT,
+                   mx - cli_x(login), my - cli_y(login), g_mods);
+        return;
+    }
+
     struct window *popup = find_by_kind(WM_KIND_POPUP);
     if (popup) {
         if (mx >= popup->x && mx < popup->x + popup->w &&
@@ -1560,7 +1589,7 @@ static struct window *find_top_normal_window(int mx, int my) {
     int best_z = -1;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &g_wins[i];
-        if (!w->used || w->minimized || w->kind != WM_KIND_NORMAL) continue;
+        if (!w->used || w->minimized || !window_can_focus(w)) continue;
         if (mx >= w->x && mx < w->x + w->w &&
             my >= w->y && my < w->y + w->h) {
             if (w->z > best_z) { best_z = w->z; hit = w; }
@@ -1570,6 +1599,11 @@ static struct window *find_top_normal_window(int mx, int my) {
 }
 
 static struct window *window_at(int mx, int my) {
+    struct window *login = find_by_kind(WM_KIND_LOGIN);
+    if (login && mx >= login->x && mx < login->x + login->w &&
+        my >= login->y && my < login->y + login->h)
+        return login;
+
     struct window *popup = find_by_kind(WM_KIND_POPUP);
     if (popup && mx >= popup->x && mx < popup->x + popup->w &&
         my >= popup->y && my < popup->y + popup->h)
@@ -1588,6 +1622,16 @@ static struct window *window_at(int mx, int my) {
 
 static void handle_other_button_press(int mx, int my,
                                        uint32_t btn_mask, int btn_idx) {
+    struct window *login = find_by_kind(WM_KIND_LOGIN);
+    if (login && mx >= login->x && mx < login->x + login->w &&
+        my >= login->y && my < login->y + login->h) {
+        set_focus(login);
+        g_mouse_down_win[btn_idx] = login;
+        send_event(login, WM_EV_MOUSE_DOWN, btn_mask,
+                   mx - cli_x(login), my - cli_y(login), g_mods);
+        return;
+    }
+
     struct window *popup = find_by_kind(WM_KIND_POPUP);
     if (popup) {
         if (mx >= popup->x && mx < popup->x + popup->w &&
@@ -1678,7 +1722,7 @@ static void handle_inbox(void) {
             if (pipe_avail(g_inbox_rd) < rem) break;
             if (pipe_read(g_inbox_rd, (char*)&req + 8, rem) != rem) break;
             struct window *w = find_by_shm(req.shm_name);
-            if (w) destroy_window(w);
+            if (w && w->kind != WM_KIND_LOGIN) destroy_window(w);
         } else if (hdr[1] == WM_REQ_WIN_ACTION) {
             struct wm_action_request req;
             req.magic = hdr[0];

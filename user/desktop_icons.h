@@ -17,7 +17,7 @@ static unsigned int g_folder_icon_px[256 * 256];
 static unsigned int g_exec_icon_px[256 * 256];
 
 #define ICON_CUSTOM_BASE 16
-#define ICON_CUSTOM_COUNT 32
+#define ICON_CUSTOM_COUNT 128
 
 struct custom_icon {
     char source[256];
@@ -134,6 +134,19 @@ static int icon_custom_index(const char *source, int fallback) {
     return -1;
 }
 
+static int icon_reload_path(const char *source, int fallback) {
+    if (!source || !source[0]) return -1;
+    for (int i = 0; i < ICON_CUSTOM_COUNT; i++) {
+        if (g_custom_icons[i].source[0] &&
+            strcmp(g_custom_icons[i].source, source) == 0) {
+            mui_bmp_free(&g_custom_icons[i].image);
+            memset(&g_custom_icons[i], 0, sizeof(g_custom_icons[i]));
+            break;
+        }
+    }
+    return icon_custom_index(source, fallback);
+}
+
 static int icon_for_path(const char *path, int fallback) {
     int index = icon_custom_index(path, fallback);
     return index >= 0 ? ICON_CUSTOM_BASE + index : fallback;
@@ -152,6 +165,20 @@ static void icon_draw_custom(unsigned int *pixels, int pw, int ph,
     if (index < 0 || index >= ICON_CUSTOM_COUNT ||
         !g_custom_icons[index].image.pixels) return;
     icon_blit(&g_custom_icons[index].image, pixels, pw, ph, px, py, size);
+}
+
+static void icon_draw_small_for_path(const char *path, int fallback,
+                                     unsigned int *pixels, int pw, int ph,
+                                     int px, int py) {
+    int icon = icon_for_path(path, fallback);
+    if (icon >= ICON_CUSTOM_BASE)
+        icon_draw_custom(pixels, pw, ph, px, py, 16, icon);
+    else if (fallback == 1)
+        icon_draw_folder_small(pixels, pw, ph, px, py);
+    else if (fallback == 2)
+        icon_draw_exec_small(pixels, pw, ph, px, py);
+    else
+        icon_draw_file_small(pixels, pw, ph, px, py);
 }
 
 static void icon_draw_large_for_path(const char *path, int fallback,

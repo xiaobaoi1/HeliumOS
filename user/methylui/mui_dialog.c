@@ -51,6 +51,7 @@ void mui_dialog_init(struct mui_dialog *d) {
 void mui_dialog_open_rename(struct mui_dialog *d, const char *dir,
                             const char *old_name) {
     if (!d) return;
+    d->text_only = 0;
     strncpy(d->dir, dir ? dir : "", sizeof(d->dir) - 1);
     d->dir[sizeof(d->dir) - 1] = '\0';
     strncpy(d->old_name, old_name ? old_name : "", sizeof(d->old_name) - 1);
@@ -64,6 +65,28 @@ void mui_dialog_open_rename(struct mui_dialog *d, const char *dir,
     d->esc_tick = 0;
 
     mui_textbox_set_text(&d->input, d->old_name);
+    d->input.base.w = 320;
+    d->input.base.h = MUI_FONT_H + 8;
+    d->input.base.focused = 1;
+    d->input.base.dirty = 1;
+}
+
+void mui_dialog_open_text(struct mui_dialog *d, const char *title,
+                          const char *initial_text) {
+    if (!d) return;
+    d->text_only = 1;
+    d->dir[0] = '\0';
+    d->old_name[0] = '\0';
+    if (title && title[0]) {
+        strncpy(d->title, title, sizeof(d->title) - 1);
+        d->title[sizeof(d->title) - 1] = '\0';
+    }
+    d->error[0] = '\0';
+    d->result = 0;
+    d->active = 1;
+    d->esc_state = 0;
+    d->esc_tick = 0;
+    mui_textbox_set_text(&d->input, initial_text ? initial_text : "");
     d->input.base.w = 320;
     d->input.base.h = MUI_FONT_H + 8;
     d->input.base.focused = 1;
@@ -99,6 +122,18 @@ static int dialog_commit(struct mui_dialog *d) {
     if (n > (int)sizeof(name) - 1) n = sizeof(name) - 1;
     memcpy(name, text + start, n);
     name[n] = '\0';
+
+    if (d->text_only) {
+        if (!name[0]) {
+            strcpy(d->error, "A value is required");
+            return 0;
+        }
+        mui_textbox_set_text(&d->input, name);
+        d->error[0] = '\0';
+        d->result = 1;
+        mui_dialog_close(d);
+        return 1;
+    }
 
     if (!dialog_name_valid(name)) {
         strcpy(d->error, "Invalid file name");
@@ -215,7 +250,9 @@ int mui_dialog_paint(struct mui_dialog *d, struct mui_surface *s,
         mui_text(s, d->x + 8, d->y + 60, d->error, DIALOG_ERROR, DIALOG_BG);
 
     mui_text(s, d->x + 8, d->y + h - 22,
-             "Enter = Rename    Esc = Cancel", DIALOG_DIM, DIALOG_BG);
+             d->text_only ? "Enter = Apply    Esc = Cancel" :
+                            "Enter = Rename    Esc = Cancel",
+             DIALOG_DIM, DIALOG_BG);
 
     mui_clip_reset(s);
     return 1;

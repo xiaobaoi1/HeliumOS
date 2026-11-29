@@ -10,12 +10,16 @@
 #include <math.h>
 
 #define CW 400
-#define CH 416
+#define CH 540
 #define ROWS 6
 #define COLS 5
 #define BTN_H 48
 #define BTN_GAP 4
-#define TOP 92
+#define TOP 204
+#define PLOT_X 16
+#define PLOT_Y 82
+#define PLOT_W 368
+#define PLOT_H 108
 
 static const char *btns[ROWS][COLS] = {
     { "C", "(", ")", "^", "<" },
@@ -23,7 +27,7 @@ static const char *btns[ROWS][COLS] = {
     { "sqrt", "7", "8", "9", "/" },
     { "pi", "4", "5", "6", "*" },
     { "e", "1", "2", "3", "-" },
-    { "0", ".", "=", "+", "" }
+    { "0", ".", "=", "+", "x" }
 };
 
 static unsigned int *g_pixels;
@@ -32,6 +36,7 @@ static char g_shm[20], g_ev[24];
 static int g_evfd = -1, g_inbox = -1;
 static char g_expr[128] = "";
 static char g_display[128] = "0";
+static void draw_plot(void);
 
 static void fill_rect(int x, int y, int w, int h, unsigned int c) {
     for (int j = 0; j < h; j++) {
@@ -89,6 +94,7 @@ static void render(void) {
     int maxw = CW - 32;
     while (text_width(show) > maxw && *show) show++;
     draw_text(16, 44, show, 0xFFFFFF, 0x0C0C14);
+    draw_plot();
 
     int bw = (CW - 20 - (COLS - 1) * BTN_GAP) / COLS;
     for (int r = 0; r < ROWS; r++) {
@@ -149,7 +155,7 @@ static void format_float(float v, char *out, int size) {
     out[p] = '\0';
 }
 
-struct parser { const char *p; int err; };
+struct parser { const char *p; int err; float x; };
 static void ps(struct parser *p) { while (*p->p == ' ' || *p->p == '\t') p->p++; }
 static float pexpr(struct parser *p);
 static float pnumber(struct parser *p) {
@@ -166,6 +172,7 @@ static float pnumber(struct parser *p) {
 }
 static float pprimary(struct parser *p) {
     ps(p);
+    if (*p->p == 'x') { p->p++; return p->x; }
     if (*p->p == '(') {
         p->p++; float v = pexpr(p); ps(p);
         if (*p->p == ')') p->p++; else p->err = 1;
@@ -228,7 +235,7 @@ static float pexpr(struct parser *p) {
 }
 
 static void evaluate(void) {
-    struct parser p = { g_expr, 0 };
+    struct parser p = { g_expr, 0, 0.0f };
     ps(&p);
     if (!*p.p) { strcpy(g_display, "0"); return; }
     float v = pexpr(&p);
@@ -238,11 +245,76 @@ static void evaluate(void) {
     snprintf(g_expr, sizeof(g_expr), "%s", g_display);
 }
 
+static int expression_has_x(void) {
+    for (const char *p = g_expr; *p; p++)
+        if (*p == 'x') return 1;
+    return 0;
+}
+
+static void draw_plot(void) {
+    int x0 = PLOT_X, y0 = PLOT_Y;
+    int x1 = x0 + PLOT_W - 1, y1 = y0 + PLOT_H - 1;
+    fill_rect(x0, y0, PLOT_W, PLOT_H, 0x10101B);
+
+    for (int i = 0; i <= 20; i++) {
+        int x = x0 + i * (PLOT_W - 1) / 20;
+        fill_rect(x, y0, 1, PLOT_H, 0x252538);
+    }
+    for (int i = 0; i <= 10; i++) {
+        int y = y0 + i * (PLOT_H - 1) / 10;
+        fill_rect(x0, y, PLOT_W, 1, 0x252538);
+    }
+
+    int axis_x = x0 + (PLOT_W - 1) / 2;
+    int axis_y = y0 + (PLOT_H - 1) / 2;
+    fill_rect(axis_x, y0, 1, PLOT_H, 0x687080);
+    fill_rect(x0, axis_y, PLOT_W, 1, 0x687080);
+    if (!expression_has_x()) return;
+
+    int have_prev = 0, prev_y = 0;
+    for (int px = 0; px < PLOT_W; px++) {
+        float x = ((float)px / (float)(PLOT_W - 1)) * 20.0f - 10.0f;
+        struct parser p = { g_expr, 0, x };
+        float value = pexpr(&p);
+        ps(&p);
+        if (p.err || *p.p || value != value ||
+            math_abs(value) > 10000.0f) {
+            have_prev = 0;
+            continue;
+        }
+        int py = axis_y - (int)(value * (float)(PLOT_H - 1) / 10.0f);
+        if (py < y0 || py > y1) {
+            have_prev = 0;
+            continue;
+        }
+        if (have_prev) {
+            int from = prev_y < py ? prev_y : py;
+            int to = prev_y > py ? prev_y : py;
+            if (to - from > PLOT_H / 2) {
+                have_prev = 0;
+                continue;
+            }
+            for (int y = from; y <= to; y++)
+                fill_rect(x0 + px, y, 1, 1, 0x4FC3F7);
+        } else {
+            fill_rect(x0 + px, py, 1, 1, 0x4FC3F7);
+        }
+        prev_y = py;
+        have_prev = 1;
+    }
+}
+
 static void press(const char *t) {
     if (!t || !t[0]) return;
     if (strcmp(t, "C") == 0) { g_expr[0] = '\0'; strcpy(g_display, "0"); }
     else if (strcmp(t, "<") == 0) backspace();
-    else if (strcmp(t, "=") == 0) evaluate();
+    else if (strcmp(t, "=") == 0) {
+        if (expression_has_x()) {
+            snprintf(g_display, sizeof(g_display), "f(x) = %s", g_expr);
+        } else {
+            evaluate();
+        }
+    }
     else if (strcmp(t, "sin") == 0 || strcmp(t, "cos") == 0 ||
              strcmp(t, "tan") == 0 || strcmp(t, "sqrt") == 0 ||
              strcmp(t, "ln") == 0 || strcmp(t, "exp") == 0) {
@@ -316,7 +388,7 @@ int main(void) {
                 char s[2] = { (char)k, 0 };
                 if (k == '\r' || k == '\n') press("=");
                 else if (k == '\b' || k == 127) press("<");
-                else if (strchr("0123456789.+-*/^()", k)) press(s);
+                else                 if (strchr("0123456789.+-*/^()x", k)) press(s);
             }
         }
         sys_sleep_ms(1);

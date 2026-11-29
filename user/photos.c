@@ -18,6 +18,7 @@ static int g_anim_ok = 0;
 static int g_frame = 0;
 static int g_next_ms = 0;
 static int g_elapsed = 0;
+static float g_zoom = 1.0f;
 
 static void publish_all(void) {
     if (!g_hdr) return;
@@ -71,21 +72,34 @@ static void render_frame(int idx) {
         if (src && iw > 0 && ih > 0) {
             int dw = g_cw, dh = ih * g_cw / iw;
             if (dh > g_ch) { dh = g_ch; dw = iw * g_ch / ih; }
+            dw = (int)((float)dw * g_zoom);
+            dh = (int)((float)dh * g_zoom);
             if (dw < 1) dw = 1;
             if (dh < 1) dh = 1;
             int dx = (g_cw - dw) / 2, dy = (g_ch - dh) / 2;
-            for (int y = 0; y < dh; y++) {
-                int sy = y * ih / dh;
-                for (int x = 0; x < dw; x++) {
-                    int sx = x * iw / dw;
+            int y_start = dy < 0 ? 0 : dy;
+            int y_end = dy + dh > g_ch ? g_ch : dy + dh;
+            int x_start = dx < 0 ? 0 : dx;
+            int x_end = dx + dw > g_cw ? g_cw : dx + dw;
+            for (int y = y_start; y < y_end; y++) {
+                int sy = (y - dy) * ih / dh;
+                for (int x = x_start; x < x_end; x++) {
+                    int sx = (x - dx) * iw / dw;
                     unsigned int c = src[(size_t)sy * iw + sx];
                     if ((c >> 24) == 0) continue;     /* 透明：保留背景 */
-                    g_pixels[(dy + y) * g_cw + dx + x] = c & 0xFFFFFFu;
+                    g_pixels[y * g_cw + x] = c & 0xFFFFFFu;
                 }
             }
         }
     }
     publish_all();
+}
+
+static void adjust_zoom(float factor) {
+    g_zoom *= factor;
+    if (g_zoom < 0.1f) g_zoom = 0.1f;
+    if (g_zoom > 8.0f) g_zoom = 8.0f;
+    render_frame(g_frame);
 }
 
 int main(int argc, char **argv) {
@@ -155,6 +169,17 @@ int main(int argc, char **argv) {
                 (ev.type == WM_EV_KEY && ev.code == 27)) {
                 done = 1;
                 break;
+            }
+            if (ev.type == WM_EV_WHEEL) {
+                if (ev.code > 0) adjust_zoom(1.1f);
+                else if (ev.code < 0) adjust_zoom(0.9f);
+            } else if (ev.type == WM_EV_KEY) {
+                if (ev.code == '+' || ev.code == '=') adjust_zoom(1.2f);
+                else if (ev.code == '-') adjust_zoom(0.8f);
+                else if (ev.code == '0') {
+                    g_zoom = 1.0f;
+                    render_frame(g_frame);
+                }
             }
         }
         if (done) break;

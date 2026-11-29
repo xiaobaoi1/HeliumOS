@@ -20,6 +20,7 @@
 #define WM_KIND_DOCK        1
 #define WM_KIND_POPUP       2
 #define WM_KIND_WALLPAPER   3
+#define WM_KIND_LOGIN       4
 
 /* 事件类型（WM → client） */
 #define WM_EV_KEY           1   /* code = ASCII */
@@ -76,6 +77,7 @@ struct wm_window_entry {
     uint32_t id;
     uint32_t minimized;
     char     title[32];
+    char     image[32];
 };
 
 /* 创建请求 */

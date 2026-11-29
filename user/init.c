@@ -8,8 +8,10 @@
 #include "shm_layout.h"
 #include "signal.h"
 
-#define LOGIN_W 640
-#define LOGIN_H 360
+struct login_success_message {
+    char token;
+    char username[32];
+};
 
 static int spawn_login_window(unsigned int screen_w, unsigned int screen_h,
                               unsigned int generation, int *success_fd,
@@ -26,7 +28,7 @@ static int spawn_login_window(unsigned int screen_w, unsigned int screen_h,
     snprintf(shm_out, shm_out_size, "%s", shm_name);
     snprintf(ev_out, ev_out_size, "%s", ev_name);
 
-    int shm_size = (int)shm_total_size(LOGIN_W, LOGIN_H);
+    int shm_size = (int)shm_total_size((int)screen_w, (int)screen_h);
     int shm_id = sys_shm_open(shm_name, (unsigned int)shm_size, 0);
     if (shm_id < 0) return shm_id;
 
@@ -49,8 +51,8 @@ static int spawn_login_window(unsigned int screen_w, unsigned int screen_h,
     pipe_close(success_fds[1]);
     *success_fd = success_fds[0];
 
-    snprintf(width, sizeof(width), "%d", LOGIN_W);
-    snprintf(height, sizeof(height), "%d", LOGIN_H);
+    snprintf(width, sizeof(width), "%u", screen_w);
+    snprintf(height, sizeof(height), "%u", screen_h);
     char *term_argv[] = {
         "TERM", shm_name, width, height, ev_name, "SYS:/LOGON",
         success_name, NULL
@@ -92,11 +94,11 @@ static int spawn_login_window(unsigned int screen_w, unsigned int screen_h,
     memset(&request, 0, sizeof(request));
     request.magic = WM_MAGIC;
     request.type = WM_REQ_CREATE;
-    request.kind = WM_KIND_NORMAL;
-    request.w = LOGIN_W;
-    request.h = LOGIN_H;
-    request.x = screen_w > LOGIN_W ? (screen_w - LOGIN_W) / 2 : 0;
-    request.y = screen_h > LOGIN_H ? (screen_h - LOGIN_H) / 2 : 0;
+    request.kind = WM_KIND_LOGIN;
+    request.w = screen_w;
+    request.h = screen_h;
+    request.x = 0;
+    request.y = 0;
     request.owner_pid = sp.out_pid ? sp.out_pid : (unsigned int)proc_getpid();
     strncpy(request.shm_name, shm_name, sizeof(request.shm_name) - 1);
     strncpy(request.ev_name, ev_name, sizeof(request.ev_name) - 1);
@@ -148,11 +150,15 @@ int main(int argc, char **argv) {
 
     char desk_screen_w[32] = "SCREEN_W=1024";
     char desk_screen_h[32] = "SCREEN_H=768";
+    char desk_user[48] = "USER=";
+    char desk_home[128] = "HOME=SYS:/USERS/";
+    char desk_path[160] = "DESKTOP=SYS:/USERS/UNKNOWN/desktop";
     const char *w = getenv("SCREEN_W");
     const char *h = getenv("SCREEN_H");
     if (w) snprintf(desk_screen_w, sizeof(desk_screen_w), "SCREEN_W=%s", w);
     if (h) snprintf(desk_screen_h, sizeof(desk_screen_h), "SCREEN_H=%s", h);
-    char *desk_env[] = { desk_screen_w, desk_screen_h, NULL };
+    char *desk_env[] = { desk_screen_w, desk_screen_h, desk_user,
+                         desk_home, desk_path, NULL };
 
     char *wm_argv[] = { "WM", NULL };
     char *desk_argv[] = { "DESKTOP", NULL };
@@ -174,6 +180,7 @@ int main(int argc, char **argv) {
     char login_success_name[16] = {0};
     char login_shm_name[16] = {0};
     char login_event_name[16] = {0};
+    char login_username[32] = {0};
     int authenticated = 0;
 
     /* WM 必须先启动并 claim fb/input。 */
@@ -223,10 +230,33 @@ int main(int argc, char **argv) {
             dprintf(2, "init: login terminal handle=%d\n", login_h);
         }
 
-        if (login_success_fd >= 0 && pipe_avail(login_success_fd) > 0) {
-            char token;
-            if (pipe_read(login_success_fd, &token, 1) == 1 && token == 'L')
-                authenticated = 1;
+        if (login_success_fd >= 0 &&
+            pipe_avail(login_success_fd) >=
+                (int)sizeof(struct login_success_message)) {
+            struct login_success_message message;
+            if (pipe_read(login_success_fd, &message, sizeof(message)) ==
+                    sizeof(message) &&
+                message.token == 'L' && message.username[0] &&
+                message.username[31] == '\0') {
+                int valid = 1;
+                for (int i = 0; message.username[i]; i++) {
+                    char c = message.username[i];
+                    if (!((c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') ||
+                          c == '_' || c == '-' || c == '.')) {
+                        valid = 0;
+                        break;
+                    }
+                }
+                if (valid) {
+                    memcpy(login_username, message.username,
+                           sizeof(login_username));
+                    authenticated = 1;
+                } else {
+                    dprintf(2, "init: invalid username in login message\n");
+                }
+            }
         }
         if (authenticated) break;
 
@@ -278,6 +308,11 @@ int main(int argc, char **argv) {
     if (login_shm_name[0]) sys_shm_unlink(login_shm_name);
     if (login_event_name[0]) pipe_unlink(login_event_name);
     dprintf(2, "init: authentication succeeded\n");
+    snprintf(desk_user, sizeof(desk_user), "USER=%s", login_username);
+    snprintf(desk_home, sizeof(desk_home), "HOME=SYS:/USERS/%s",
+             login_username);
+    snprintf(desk_path, sizeof(desk_path),
+             "DESKTOP=SYS:/USERS/%s/desktop", login_username);
     desk_h = spawn_service("SYS:/DESKTOP", desk_argv, desk_env,
                            CLASS_SERVICE, 0);
     dprintf(2, "init: DESKTOP handle=%d\n", desk_h);

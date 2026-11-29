@@ -431,6 +431,41 @@ failed:
     return -1;
 }
 
+static int ensure_directory(const char *path) {
+    int dd = fs_opendir(path);
+    if (dd >= 0) {
+        fs_closedir(dd);
+        return 0;
+    }
+    if (fs_mkdir(path) >= 0) return 0;
+    dd = fs_opendir(path);
+    if (dd >= 0) {
+        fs_closedir(dd);
+        return 0;
+    }
+    return -1;
+}
+
+static int ensure_user_profile(const char *username) {
+    static const char *const folders[] = {
+        "desktop", "downloads", "photos", "documents", "music"
+    };
+    char path[128];
+    if (ensure_directory("SYS:/USERS") < 0) return -1;
+    int n = snprintf(path, sizeof(path), "SYS:/USERS/%s", username);
+    if (n < 0 || n >= (int)sizeof(path) || ensure_directory(path) < 0)
+        return -1;
+
+    char home[128];
+    memcpy(home, path, strlen(path) + 1);
+    for (int i = 0; i < (int)(sizeof(folders) / sizeof(folders[0])); i++) {
+        n = snprintf(path, sizeof(path), "%s/%s", home, folders[i]);
+        if (n < 0 || n >= (int)sizeof(path) || ensure_directory(path) < 0)
+            return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     struct credential_record record;
     int success_fd = -1;
@@ -454,11 +489,26 @@ int main(int argc, char **argv) {
         if (setup_account(&record) < 0) return 1;
     }
     if (authenticate(&record) < 0) return 1;
+    if (ensure_user_profile(record.username) < 0) {
+        write_text("Could not create the user profile directories.\r\n");
+        wipe(&record, sizeof(record));
+        return 1;
+    }
 
     write_text("Login successful.\r\n");
     if (success_fd >= 0) {
-        char ok = 'L';
-        pipe_write(success_fd, &ok, 1);
+        struct {
+            char token;
+            char username[32];
+        } success = { 'L', {0} };
+        memcpy(success.username, record.username, sizeof(success.username));
+        if (pipe_write(success_fd, &success, sizeof(success)) !=
+            sizeof(success)) {
+            write_text("Could not notify the system about login.\r\n");
+            pipe_close(success_fd);
+            wipe(&record, sizeof(record));
+            return 1;
+        }
         pipe_close(success_fd);
     }
     wipe(&record, sizeof(record));
