@@ -93,6 +93,7 @@ static int g_icon_edit_fallbacks[ICON_EDIT_MAX];
 static int g_icon_edit_count;
 static char g_icon_edit_base[256];
 static struct mui_dialog *g_icon_edit_dialog;
+static int g_run_dialog;
 
 struct desktop_win {
     uint32_t id;
@@ -136,6 +137,10 @@ static void fm_path_join(const char *dir, const char *name, char *out,
                          int out_size);
 static void refresh_all_file_windows(void);
 static int name_has_ext_ci(const char *name, const char *ext);
+static int fm_rename_path(const char *src, const char *dst);
+static void desktop_sync_dialog_rename(struct mui_dialog *dialog);
+static void desktop_open_run_dialog(void);
+static int desktop_run_dialog_command(const char *command);
 static void begin_icon_edit(struct mui_dialog *dialog, const char *base,
                             char paths[][256], const int *fallbacks, int n);
 static int finish_icon_edit(struct mui_dialog *dialog);
@@ -734,12 +739,12 @@ static void fm_redraw_scroll(struct fm_win *w) {
     fm_publish(w);
 }
 
-static void exec_elf(const char *path) {
-    if (!path || !path[0]) return;
+static int exec_elf(const char *path) {
+    if (!path || !path[0]) return -1;
 
     if (strstr(path, "shell") != NULL) {
         spawn_term(600, 400, 200, 100);
-        return;
+        return 0;
     }
 
     char *argv[] = { (char*)path, NULL };
@@ -754,7 +759,7 @@ static void exec_elf(const char *path) {
         .child_class = CLASS_USER,
         .child_caps = 0,
     };
-    proc_spawn(path, argv, &sp);
+    return proc_spawn(path, argv, &sp);
 }
 
 static void fm_path_join(const char *dir, const char *name, char *out, int out_size) {
@@ -763,6 +768,53 @@ static void fm_path_join(const char *dir, const char *name, char *out, int out_s
         snprintf(out, out_size, "%s%s", dir, name);
     else
         snprintf(out, out_size, "%s\\%s", dir, name);
+}
+
+static int fm_rename_path(const char *src, const char *dst) {
+    int result = fs_rename(src, dst);
+    if (result >= 0 && icon_catalog_rebase_path(src, dst) < 0)
+        dprintf(2, "desktop: icon mapping could not be saved after move\n");
+    return result;
+}
+
+static void desktop_sync_dialog_rename(struct mui_dialog *dialog) {
+    if (!dialog || dialog->text_only || dialog->result <= 0) return;
+    const char *new_name = mui_textbox_get_text(&dialog->input);
+    if (!new_name || !new_name[0] || strcmp(dialog->old_name, new_name) == 0)
+        return;
+    char old_path[256], new_path[256];
+    fm_path_join(dialog->dir, dialog->old_name, old_path, sizeof(old_path));
+    fm_path_join(dialog->dir, new_name, new_path, sizeof(new_path));
+    if (icon_catalog_rebase_path(old_path, new_path) < 0)
+        dprintf(2, "desktop: icon mapping could not be saved after rename\n");
+}
+
+static int desktop_run_dialog_command(const char *command) {
+    if (!command) return -1;
+    while (*command == ' ' || *command == '\t') command++;
+    size_t len = strlen(command);
+    while (len && (command[len - 1] == ' ' || command[len - 1] == '\t'))
+        len--;
+    if (!len || len >= 240) return -1;
+
+    char path[256];
+    char input[240];
+    memcpy(input, command, len);
+    input[len] = '\0';
+    if (strchr(input, ':')) {
+        strncpy(path, input, sizeof(path) - 1);
+        path[sizeof(path) - 1] = '\0';
+    } else if (input[0] == '\\' || input[0] == '/') {
+        if (snprintf(path, sizeof(path), "SYS:%s", input) >=
+            (int)sizeof(path))
+            return -1;
+    } else if (snprintf(path, sizeof(path), "SYS:\\%s", input) >=
+               (int)sizeof(path)) {
+        return -1;
+    }
+    for (char *p = path; *p; p++)
+        if (*p == '/') *p = '\\';
+    return exec_elf(path);
 }
 
 static const char *fm_path_base(const char *path) {
@@ -1109,37 +1161,34 @@ static int finish_icon_edit(struct mui_dialog *dialog) {
 
     struct mui_bitmap test = {0};
     if (!mui_bmp_load_icon(&test, source)) goto invalid_path;
+    int valid_size = test.w <= 256 && test.h <= 256;
     mui_bmp_free(&test);
+    if (!valid_size) goto invalid_path;
 
     int updated = 0;
+    int failed = 0;
     for (int i = 0; i < g_icon_edit_count; i++) {
-        char sidecar[256];
-        int n = snprintf(sidecar, sizeof(sidecar), "%s.bmp",
-                         g_icon_edit_targets[i]);
-        if (n < 0 || n >= (int)sizeof(sidecar) ||
-            fm_copy_file(source, sidecar) < 0)
+        if (icon_set_path(g_icon_edit_targets[i], source,
+                          g_icon_edit_fallbacks[i]) < 0) {
+            failed++;
             continue;
-        icon_reload_path(g_icon_edit_targets[i], g_icon_edit_fallbacks[i]);
+        }
         updated++;
 
         if (g_icon_edit_fallbacks[i] == MUI_LIST_ICON_EXEC) {
-            char app_path[256], app_sidecar[256];
+            char app_path[256];
             fm_path_join("SYS:\\", fm_path_base(g_icon_edit_targets[i]),
                          app_path, sizeof(app_path));
-            int app_n;
             if (strcmp(app_path, g_icon_edit_targets[i]) != 0 &&
-                (app_n = snprintf(app_sidecar, sizeof(app_sidecar), "%s.bmp",
-                                  app_path)) >= 0 &&
-                app_n < (int)sizeof(app_sidecar) &&
-                fm_copy_file(source, app_sidecar) >= 0)
-                icon_reload_path(app_path, MUI_LIST_ICON_EXEC);
+                icon_set_path(app_path, source, MUI_LIST_ICON_EXEC) < 0)
+                failed++;
         }
     }
 
-    if (updated != g_icon_edit_count) {
+    if (failed || updated != g_icon_edit_count) {
         char message[64];
-        snprintf(message, sizeof(message), "Updated %d of %d icons",
-                 updated, g_icon_edit_count);
+        snprintf(message, sizeof(message), "Updated %d; %d failed",
+                 updated, failed + g_icon_edit_count - updated);
         mui_dialog_open_text(dialog, "Icon update incomplete", input);
         strncpy(dialog->error, message, sizeof(dialog->error) - 1);
         dialog->error[sizeof(dialog->error) - 1] = '\0';
@@ -1351,7 +1400,10 @@ static void fm_delete_selected(struct fm_win *w) {
 
     int ok = 0;
     for (int i = 0; i < n; i++) {
-        if (fm_remove_recursive(paths[i]) >= 0) ok++;
+        if (fm_remove_recursive(paths[i]) >= 0) {
+            icon_catalog_forget_path(paths[i]);
+            ok++;
+        }
     }
 
     fm_refresh(w);
@@ -1383,7 +1435,7 @@ static void fm_paste(struct fm_win *w) {
         char dst[256];
         fm_unique_path(w->path, base, dst, sizeof(dst));
 
-        int r = cut ? fs_rename(src, dst) : fm_copy_recursive(src, dst);
+        int r = cut ? fm_rename_path(src, dst) : fm_copy_recursive(src, dst);
         if (r >= 0) done++;
     }
 
@@ -1428,7 +1480,7 @@ static int fm_move_into(const char *src, const char *dest_dir) {
     const char *base = fm_path_base(src);
     char dst[256];
     fm_unique_path(dest_dir, base, dst, sizeof(dst));
-    return fs_rename(src, dst);
+    return fm_rename_path(src, dst);
 }
 
 static void fm_drop_to_dir(struct fm_win *w, const char *dest_dir) {
@@ -1759,6 +1811,7 @@ static void fm_handle_key(struct fm_win *w, int key, unsigned int mods) {
                 if (finish_icon_edit(&w->dialog) > 0)
                     fm_set_status(w, "Icon updated");
             } else if (w->dialog.result > 0) {
+                desktop_sync_dialog_rename(&w->dialog);
                 fm_refresh(w);
                 fm_set_status(w, "Renamed");
                 desktop_refresh_icons();
@@ -2524,6 +2577,14 @@ static void desk_dialog_redraw(void) {
     shm_publish(g_wall_hdr);
 }
 
+static void desktop_open_run_dialog(void) {
+    if (g_menu_visible) close_menu_request();
+    g_run_dialog = 1;
+    g_icon_edit_dialog = NULL;
+    mui_dialog_open_text(&g_desk_dialog, "Run program", "");
+    desk_dialog_redraw();
+}
+
 /* ============================================================
  *             Safeguard：桌面上隐藏编译产物（Ctrl+H 切换）
  * ============================================================ */
@@ -2616,7 +2677,8 @@ static void wall_delete_selected(void) {
         if (!g_sel_mask[i]) continue;
         char path[256];
         fm_path_join(g_desktop_path, g_files[i].name, path, sizeof(path));
-        fm_remove_recursive(path);
+        if (fm_remove_recursive(path) >= 0)
+            icon_catalog_forget_path(path);
     }
 
     desk_sel_clear();
@@ -2667,6 +2729,15 @@ static void handle_wall_event(struct wm_event *ev) {
     if (ev->type == WM_EV_KEY) {
         int key = (int)ev->code;
 
+        if (!g_desk_dialog.active && (ev->extra & WM_MOD_WIN)) {
+            if (key == 'r' || key == 'R') {
+                desktop_open_run_dialog();
+            } else if (key == 'e' || key == 'E') {
+                open_folder_window(g_desktop_path);
+            }
+            return;
+        }
+
         if (g_desk_dialog.active) {
             /* 优先处理桌面重命名对话框的输入法 */
             if (ime_process_key(&g_desk_ime, key, ev->extra, &g_desk_dialog.input, NULL, NULL)) {
@@ -2682,7 +2753,24 @@ static void handle_wall_event(struct wm_event *ev) {
                 if (g_icon_edit_dialog == &g_desk_dialog) {
                     finish_icon_edit(&g_desk_dialog);
                     if (g_desk_dialog.active) desk_dialog_redraw();
+                } else if (g_run_dialog) {
+                    char command[MUI_TEXTBOX_MAX_LEN + 1];
+                    strncpy(command, mui_textbox_get_text(&g_desk_dialog.input),
+                            sizeof(command) - 1);
+                    command[sizeof(command) - 1] = '\0';
+                    g_run_dialog = 0;
+                    if (g_desk_dialog.result > 0 &&
+                        desktop_run_dialog_command(command) < 0) {
+                        mui_dialog_open_text(&g_desk_dialog, "Run program",
+                                             command);
+                        strcpy(g_desk_dialog.error, "Could not run program");
+                        g_run_dialog = 1;
+                        desk_dialog_redraw();
+                    } else {
+                        draw_wallpaper();
+                    }
                 } else if (g_desk_dialog.result > 0) {
+                    desktop_sync_dialog_rename(&g_desk_dialog);
                     desktop_refresh_icons();
                 } else {
                     draw_wallpaper();
@@ -3256,7 +3344,7 @@ static void desktop_paste(void) {
         char dst[256];
         fm_unique_path(g_desktop_path, base, dst, sizeof(dst));
 
-        int r = cut ? fs_rename(src, dst) : fm_copy_recursive(src, dst);
+        int r = cut ? fm_rename_path(src, dst) : fm_copy_recursive(src, dst);
         if (r >= 0) done++;
     }
 
@@ -3738,6 +3826,9 @@ int main(int argc, char **argv) {
         dprintf(2, "desktop: cannot open user desktop directory %s\n",
                 g_desktop_path);
     }
+    const char *home = getenv("HOME");
+    if (!home || icon_catalog_configure(home) < 0)
+        dprintf(2, "desktop: custom icon catalog is unavailable\n");
 
     for (int i = 0; i < 1000; i++) {
         g_inbox_w = pipe_open(WM_INBOX_NAME, 1);
@@ -3797,6 +3888,7 @@ int main(int argc, char **argv) {
         }
         if (g_desk_dialog.active &&
             mui_dialog_tick(&g_desk_dialog, g_tick)) {
+            if (g_run_dialog) g_run_dialog = 0;
             draw_wallpaper();
         }
         while (g_menu_ev >= 0 && pipe_avail(g_menu_ev) >= (int)sizeof(ev)) {

@@ -325,6 +325,7 @@ struct input_event {
 #define INPUT_MOD_SHIFT  0x01
 #define INPUT_MOD_CTRL   0x02
 #define INPUT_MOD_ALT    0x04
+#define INPUT_MOD_WIN    0x08
 
 
 

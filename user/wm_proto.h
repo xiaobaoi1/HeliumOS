@@ -48,6 +48,7 @@
 #define WM_MOD_SHIFT        0x01
 #define WM_MOD_CTRL         0x02
 #define WM_MOD_ALT          0x04
+#define WM_MOD_WIN          0x08
 #define WM_MOD_DROP_OUTSIDE 0x100   /* MOUSE_UP：释放点不在接收窗口内 */
 
 struct wm_event {

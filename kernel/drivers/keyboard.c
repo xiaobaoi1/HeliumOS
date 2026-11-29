@@ -16,12 +16,15 @@ static int shift_pressed = 0;
 static int caps_lock = 0;
 static int ctrl_pressed = 0;
 static int alt_pressed = 0;
+static int win_pressed = 0;
+static int extended_prefix = 0;
 
 static void update_mods(void) {
     uint32_t m = 0;
     if (shift_pressed) m |= INPUT_MOD_SHIFT;
     if (ctrl_pressed)  m |= INPUT_MOD_CTRL;
     if (alt_pressed)   m |= INPUT_MOD_ALT;
+    if (win_pressed)   m |= INPUT_MOD_WIN;
     input_set_mods(m);
 }
 
@@ -134,6 +137,22 @@ void keyboard_handle_irq(void) {
     if (status & 0x20) {
         /* 鼠标数据错发到 IRQ 1：转交鼠标状态机 */
         mouse_handle_byte(data);
+        return;
+    }
+
+    if (data == 0xE0) {
+        extended_prefix = 1;
+        return;
+    }
+    if (extended_prefix) {
+        extended_prefix = 0;
+        if (data == 0x5B || data == 0x5C) {
+            win_pressed = 1;
+            update_mods();
+        } else if (data == 0xDB || data == 0xDC) {
+            win_pressed = 0;
+            update_mods();
+        }
         return;
     }
 

@@ -1894,7 +1894,13 @@ int main(int argc, char **argv) {
             g_mods = ev.mods;
 
             if (ev.type == INPUT_KEY) {
-                struct window *kt = g_focus;
+                struct window *kt = NULL;
+                if (g_mods & WM_MOD_WIN) {
+                    if (ev.code == 'r' || ev.code == 'R' ||
+                        ev.code == 'e' || ev.code == 'E')
+                        kt = find_by_kind(WM_KIND_WALLPAPER);
+                }
+                if (!kt) kt = g_focus;
                 if (!kt) kt = find_by_kind(WM_KIND_WALLPAPER);
                 if (kt && kt->event_w >= 0) {
                     send_event(kt, WM_EV_KEY, ev.code, 0, 0, g_mods);
