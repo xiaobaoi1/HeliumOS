@@ -138,7 +138,7 @@ SEVENZ_NAMES := 7zAlloc 7zArcIn 7zBuf 7zBuf2 7zCrc 7zCrcOpt 7zDec 7zFile 7zStrea
                 LzmaEnc LzFind
 SEVENZ_OBJS := $(addprefix $(BUILD_DIR)/7zip/,$(addsuffix .o,$(SEVENZ_NAMES)))
 
-USER_APPS = init shell idle test testkill sleeper argtest test_write \
+USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
             test_fault test_env count methylate cat echo head tail wc \
             test_mmap test_stack ping test_dns nc tcpserver \
             test_input test_pty wm term test_namedpipe test_perm \
@@ -383,6 +383,7 @@ $(BUILD_DIR)/lib%.so: user/lib/lib%.c
 EXTRA_OBJS_wm      := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
 EXTRA_OBJS_about   := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
 EXTRA_OBJS_photos  := $(BUILD_DIR)/image.o
+EXTRA_OBJS_taskmgr := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
 EXTRA_OBJS_calc    := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/math_lib.o
 EXTRA_OBJS_netsurf := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/bearssl/libbearssl.a
 EXTRA_OBJS_desktop := $(BUILD_DIR)/wm_font.o $(METHYLUI_OBJS) $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o

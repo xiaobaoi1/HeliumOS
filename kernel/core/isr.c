@@ -156,6 +156,8 @@ void irq_handler(struct registers *regs) {
 
         struct task *current = get_current_task();
         if (current) {
+            if (current->state == TASK_STATE_RUNNING)
+                current->cpu_ticks++;
             current->time_slice--;
             if (current->time_slice == 0) {
                 schedule();

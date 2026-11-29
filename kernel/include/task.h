@@ -130,6 +130,7 @@ struct task {
     uint32_t heap_limit;
 
     uint32_t sleep_ticks;
+    uint64_t cpu_ticks;
     struct task *wait_target;
     uint64_t wait_deadline;          /* WAITING_CHILD 的超时时刻（tick） */
 

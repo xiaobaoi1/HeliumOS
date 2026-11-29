@@ -109,6 +109,7 @@
 #define SYS_NET_SET_DNS  152
 #define SYS_NET_GET_DNS  153
 #define SYS_PROC_QUERY 154
+#define SYS_PROC_STATS  158
 
 
 
@@ -132,6 +133,14 @@ struct proc_info {
     uint8_t  reserved[2];
     uint32_t caps;
     char     image[32];
+};
+
+struct proc_stats {
+    uint64_t cpu_ticks;
+    uint64_t sample_ticks;
+    uint32_t resident_pages;
+    uint8_t  memory_complete;
+    uint8_t  reserved[3];
 };
 
 #endif

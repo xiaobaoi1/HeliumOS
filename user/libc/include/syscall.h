@@ -111,6 +111,7 @@
 
 
 #define SYS_PROC_QUERY 154
+#define SYS_PROC_STATS 158
 
 struct proc_info {
     unsigned int pid;
@@ -123,6 +124,13 @@ struct proc_info {
     char     image[32];
 };
 
+struct proc_stats {
+    unsigned long long cpu_ticks;
+    unsigned long long sample_ticks;
+    unsigned int resident_pages;
+    unsigned char memory_complete;
+    unsigned char reserved[3];
+};
 
 
 
@@ -431,6 +439,10 @@ static inline int proc_list(unsigned int *pids, int max) {
 
 static inline int proc_query(unsigned int pid, struct proc_info *out) {
     return __syscall(SYS_PROC_QUERY, (int)pid, (int)out, 0);
+}
+
+static inline int proc_stats_query(unsigned int pid, struct proc_stats *out) {
+    return __syscall(SYS_PROC_STATS, (int)pid, (int)out, 0);
 }
 
 static inline int sys_uname(struct uname_buf *u) {

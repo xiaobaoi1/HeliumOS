@@ -137,6 +137,24 @@ uint32_t vmm_get_phys(uint32_t *pgd, uint32_t virt) {
     return (pte & 0xFFFFF000) + (virt & 0xFFF);
 }
 
+uint32_t vmm_count_user_pages(uint32_t *pgd) {
+    if (!pgd) return 0;
+
+    uint32_t count = 0;
+    uint32_t pde_limit = pgd == page_directory ? 1023 : 1024;
+    for (uint32_t i = KERNEL_PDE_COUNT; i < pde_limit; i++) {
+        if (!(pgd[i] & PTE_PRESENT)) continue;
+
+        uint32_t *ptable = (uint32_t*)(pgd[i] & 0xFFFFF000);
+        for (uint32_t j = 0; j < 1024; j++) {
+            if ((ptable[j] & (PTE_PRESENT | PTE_USER)) ==
+                (PTE_PRESENT | PTE_USER))
+                count++;
+        }
+    }
+    return count;
+}
+
 
 static int page_is_shared(struct vma *vma_list, uint32_t page) {
     for (struct vma *v = vma_list; v; v = v->next) {
