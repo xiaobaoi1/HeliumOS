@@ -111,6 +111,8 @@
 
 
 #define SYS_PROC_QUERY 154
+#define SYS_AUDIO_SET_VOLUME 156
+#define SYS_AUDIO_GET_VOLUME 157
 #define SYS_PROC_STATS 158
 
 struct proc_info {
@@ -443,6 +445,14 @@ static inline int proc_query(unsigned int pid, struct proc_info *out) {
 
 static inline int proc_stats_query(unsigned int pid, struct proc_stats *out) {
     return __syscall(SYS_PROC_STATS, (int)pid, (int)out, 0);
+}
+
+static inline int audio_set_volume(int percent) {
+    return __syscall(SYS_AUDIO_SET_VOLUME, percent, 0, 0);
+}
+
+static inline int audio_get_volume(void) {
+    return __syscall(SYS_AUDIO_GET_VOLUME, 0, 0, 0);
 }
 
 static inline int sys_uname(struct uname_buf *u) {
