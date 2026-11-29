@@ -31,6 +31,7 @@
 #include <heap.h>
 #include <scheduler.h>
 #include <file_map.h>
+#include <audio.h>
 
 #define PROT_READ   0x01
 #define PROT_WRITE  0x02
@@ -1033,6 +1034,13 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_PROC_STATS:
             ret = sys_proc_stats(arg1, (struct proc_stats*)arg2);
+            break;
+        case SYS_AUDIO_SET_VOLUME:
+            audio_set_volume((int)arg1);
+            ret = 0;
+            break;
+        case SYS_AUDIO_GET_VOLUME:
+            ret = audio_get_volume();
             break;
         
         case SYS_SIGACTION:

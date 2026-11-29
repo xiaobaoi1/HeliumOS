@@ -10,6 +10,9 @@
 #define AC97_REG_MASTER_VOL  0x02
 #define AC97_REG_PCM_VOL     0x18
 
+static uint16_t g_ac97_nam;
+static int g_volume = 80;
+
 static uint16_t ac97_read(uint16_t base, uint8_t reg) {
     return inw((uint16_t)(base + reg));
 }
@@ -17,6 +20,26 @@ static uint16_t ac97_read(uint16_t base, uint8_t reg) {
 static void ac97_write(uint16_t base, uint8_t reg, uint16_t val) {
     outw((uint16_t)(base + reg), val);
     (void)inb(0x80);
+}
+
+static uint16_t volume_reg(int percent) {
+    if (percent <= 0) return 0x8000;
+    if (percent > 100) percent = 100;
+
+    uint32_t attenuation = (uint32_t)(100 - percent) * 31u / 100u;
+    return (uint16_t)((attenuation << 8) | attenuation);
+}
+
+void audio_set_volume(int percent) {
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    g_volume = percent;
+    if (g_ac97_nam)
+        ac97_write(g_ac97_nam, AC97_REG_MASTER_VOL, volume_reg(percent));
+}
+
+int audio_get_volume(void) {
+    return g_volume;
 }
 
 int audio_init(void) {
@@ -48,6 +71,7 @@ int audio_init(void) {
         return -1;
     }
     uint16_t io = (uint16_t)PCI_BAR_IO_ADDR(bar0);
+    g_ac97_nam = io;
 
     uint32_t cmd = pci_read_config(dev->bus, dev->slot, dev->func,
                                    PCI_COMMAND);
@@ -63,7 +87,8 @@ int audio_init(void) {
         return -1;
     }
 
-    ac97_write(io, AC97_REG_MASTER_VOL, 0x0000);
+    audio_set_volume(g_volume);
+    /* Keep PCM at unity gain; master volume is the single attenuation stage. */
     ac97_write(io, AC97_REG_PCM_VOL, 0x0000);
     kprintf("[AUDIO] AC97 loaded successfully: vendor=%04x device=%04x "
             "io=0x%x ext_id=%04x\n",

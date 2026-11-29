@@ -30,6 +30,8 @@ static inline uint64_t tsc_now(void) {
 #define MENU_ITEM_H 24
 #define MENU_PAD    4
 #define MENU_W      160
+#define CLOCK_W     80
+#define VOL_W       88
 
 #define COL_PANEL      0x2A2A3E
 #define COL_PANEL_FG   0xCCCCCC
@@ -69,6 +71,7 @@ static struct shm_hdr *g_menu_hdr;
 static char g_menu_shm[16];
 static int g_menu_ev = -1;
 static int g_menu_w, g_menu_h, g_menu_visible;
+static int g_volume = 80;
 
 struct desktop_win {
     uint32_t id;
@@ -97,6 +100,11 @@ static void shm_publish(struct shm_hdr *h);
 static void shm_mark_rect(struct shm_hdr *h, int x0, int y0, int x1, int y1);
 static void open_context_menu(int x, int y);
 static void open_context_item_menu(int file_idx, int x, int y);
+static void open_volume_menu(void);
+static void draw_volume_region(void);
+static void update_volume_display(void);
+static int panel_volume_x(void);
+static void volume_set_from_x(int x);
 
 static struct fs_entry_info g_files[MAX_DESK_FILES];
 static int g_file_count = 0;
@@ -2596,7 +2604,7 @@ static void handle_wall_event(struct wm_event *ev) {
 static void draw_window_items(void) {
     int x = WIN_ITEM_X0;
     for (int i = 0; i < g_win_count; i++) {
-        if (x + WIN_ITEM_W > g_W - 80) break;
+        if (x + WIN_ITEM_W > panel_volume_x()) break;
         unsigned int bg = g_win_list[i].minimized ? 0x1A1A2E : 0x3A4A5E;
         gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x, 0, WIN_ITEM_W - 4, PANEL_H, bg);
 
@@ -2633,8 +2641,33 @@ static void draw_window_items(void) {
     }
 }
 
+static int panel_volume_x(void) {
+    int x = g_W - CLOCK_W - VOL_W;
+    return x > 0 ? x : 0;
+}
+
+static void draw_volume_region(void) {
+    int x0 = panel_volume_x();
+    int width = g_W - CLOCK_W - x0;
+    if (width <= 0) return;
+    gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x0, 0,
+                  width, PANEL_H, COL_PANEL);
+    char text[24];
+    snprintf(text, sizeof(text), "VOL %d%%", g_volume);
+    gfx_draw_text(g_panel_pixels, g_W, PANEL_H, x0 + 4,
+                  (PANEL_H - 16) / 2, text, COL_PANEL_FG, COL_PANEL);
+}
+
+static void update_volume_display(void) {
+    if (!g_panel_hdr) return;
+    int x0 = panel_volume_x();
+    draw_volume_region();
+    shm_mark_rect(g_panel_hdr, x0, 0, g_W - CLOCK_W, PANEL_H);
+    shm_publish(g_panel_hdr);
+}
+
 static void draw_clock_region(void) {
-    int x0 = g_W - 80; if (x0 < 0) x0 = 0;
+    int x0 = g_W - CLOCK_W; if (x0 < 0) x0 = 0;
     gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x0, 0, g_W - x0, PANEL_H, COL_PANEL);
 
     struct rtc_time t;
@@ -2649,6 +2682,7 @@ static void draw_panel(void) {
     gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, 0, 0, g_W, PANEL_H, COL_PANEL);
     gfx_draw_text(g_panel_pixels, g_W, PANEL_H, 8, (PANEL_H - 16) / 2, "\xE5\xBC\x80\xE5\xA7\x8B", COL_PANEL_FG, COL_PANEL);
     draw_window_items();
+    draw_volume_region();
     draw_clock_region();
     shm_mark_rect(g_panel_hdr, 0, 0, g_W, PANEL_H);
     shm_publish(g_panel_hdr);
@@ -2656,7 +2690,7 @@ static void draw_panel(void) {
 
 static void update_clock(void) {
     draw_clock_region();
-    int x0 = g_W - 80; if (x0 < 0) x0 = 0;
+    int x0 = g_W - CLOCK_W; if (x0 < 0) x0 = 0;
     shm_mark_rect(g_panel_hdr, x0, 0, g_W, PANEL_H);
     shm_publish(g_panel_hdr);
 }
@@ -2666,6 +2700,7 @@ static void update_clock(void) {
 #define MENU_STATE_CONTEXT 2
 #define MENU_STATE_CONTEXT_ITEM 3
 #define MENU_STATE_CONTEXT_MULTI 4
+#define MENU_STATE_VOLUME 5
 static int g_menu_state = MENU_STATE_MAIN;
 
 #define MAIN_MENU_ITEMS 4
@@ -2694,6 +2729,29 @@ static const char *g_context_multi_labels[CONTEXT_MULTI_ITEMS] =
 
 static void draw_menu(int hover) {
     gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, 0, 0, g_menu_w, g_menu_h, COL_MENU_BG);
+
+    if (g_menu_state == MENU_STATE_VOLUME) {
+        char text[32];
+        snprintf(text, sizeof(text), "Volume: %d%%", g_volume);
+        gfx_draw_text(g_menu_pixels, g_menu_w, g_menu_h, 8, 8,
+                      text, COL_MENU_FG, COL_MENU_BG);
+
+        int tx = 8, ty = 42, tw = g_menu_w - 16;
+        int fill = tw * g_volume / 100;
+        gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h,
+                      tx, ty, tw, 8, 0x3A3A4E);
+        if (fill > 0)
+            gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h,
+                          tx, ty, fill, 8, 0x3A6EA5);
+        int handle_x = tx + fill - 2;
+        if (handle_x < tx) handle_x = tx;
+        if (handle_x > tx + tw - 4) handle_x = tx + tw - 4;
+        gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h,
+                      handle_x, ty - 3, 4, 14, 0xFFFFFF);
+        shm_mark_rect(g_menu_hdr, 0, 0, g_menu_w, g_menu_h);
+        shm_publish(g_menu_hdr);
+        return;
+    }
 
     int count;
     const char **labels;
@@ -2907,6 +2965,28 @@ static void open_start_menu(void) {
     g_menu_visible = 1;
 }
 
+static void open_volume_menu(void) {
+    if (g_menu_visible) return;
+    g_menu_state = MENU_STATE_VOLUME;
+    g_menu_w = 180;
+    g_menu_h = 78;
+    strcpy(g_menu_shm, "menu-shm");
+    char ev_name[24];
+    strcpy(ev_name, "menu-ev");
+
+    int x = g_W - CLOCK_W - VOL_W - g_menu_w / 2;
+    int y = g_H - PANEL_H - g_menu_h - 2;
+    if (x + g_menu_w > g_W) x = g_W - g_menu_w;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (wm_create_window("", WM_KIND_POPUP, x, y, g_menu_w, g_menu_h,
+                         &g_menu_pixels, &g_menu_hdr, g_menu_shm, ev_name,
+                         &g_menu_ev) < 0)
+        return;
+    draw_menu(-1);
+    g_menu_visible = 1;
+}
+
 static void open_context_menu(int x, int y) {
     if (g_menu_visible) return;
     g_menu_state = MENU_STATE_CONTEXT;
@@ -2970,7 +3050,21 @@ static int menu_item_count(void) {
     if (g_menu_state == MENU_STATE_CONTEXT_ITEM) return context_item_count();
     if (g_menu_state == MENU_STATE_CONTEXT_MULTI) return CONTEXT_MULTI_ITEMS;
     if (g_menu_state == MENU_STATE_MAIN)    return MAIN_MENU_ITEMS;
+    if (g_menu_state == MENU_STATE_VOLUME)  return 0;
     return POWER_MENU_ITEMS;
+}
+
+static void volume_set_from_x(int x) {
+    int track_width = g_menu_w - 16;
+    if (track_width < 1) return;
+    int position = x - 8;
+    if (position < 0) position = 0;
+    if (position > track_width) position = track_width;
+    int volume = position * 100 / track_width;
+    if (audio_set_volume(volume) < 0) return;
+    g_volume = volume;
+    update_volume_display();
+    draw_menu(-1);
 }
 
 static void handle_menu_event(struct wm_event *ev) {
@@ -2982,6 +3076,10 @@ static void handle_menu_event(struct wm_event *ev) {
         return;
     }
     if (ev->type == WM_EV_MOUSE_MOVE) {
+        if (g_menu_state == MENU_STATE_VOLUME) {
+            if (ev->code & WM_BTN_LEFT) volume_set_from_x(ev->x);
+            return;
+        }
         int rel = ev->y - MENU_PAD;
         int item = (rel >= 0) ? rel / MENU_ITEM_H : -1;
         int count = menu_item_count();
@@ -2989,6 +3087,10 @@ static void handle_menu_event(struct wm_event *ev) {
         return;
     }
     if (ev->type == WM_EV_MOUSE_DOWN && (ev->code & WM_BTN_LEFT)) {
+        if (g_menu_state == MENU_STATE_VOLUME) {
+            volume_set_from_x(ev->x);
+            return;
+        }
         int rel = ev->y - MENU_PAD;
         int item = (rel >= 0) ? rel / MENU_ITEM_H : -1;
         int count = menu_item_count();
@@ -3052,6 +3154,11 @@ static void handle_panel_event(struct wm_event *ev) {
         return;
     }
     if (ev->type == WM_EV_MOUSE_DOWN && ev->code == 1) {
+        if (ev->x >= panel_volume_x() &&
+            ev->x < g_W - CLOCK_W) {
+            open_volume_menu();
+            return;
+        }
         if (ev->x < WIN_ITEM_X0) { open_start_menu(); return; }
         if (ev->x >= WIN_ITEM_X0 && ev->x < WIN_ITEM_X0 + WIN_ITEM_W * g_win_count) {
             int idx = (ev->x - WIN_ITEM_X0) / WIN_ITEM_W;
@@ -3115,6 +3222,9 @@ int main(int argc, char **argv) {
                          &g_panel_pixels, &g_panel_hdr, g_panel_shm, ev_panel, &g_panel_ev) < 0) {
         printf("desktop: panel create failed\n"); return 1;
     }
+    int current_volume = audio_get_volume();
+    if (current_volume >= 0 && current_volume <= 100)
+        g_volume = current_volume;
     draw_panel(); update_clock();
     dprintf(2, "[MARK] desk_panel: %llu\n", tsc_now() - t0);
 
@@ -3156,7 +3266,16 @@ int main(int argc, char **argv) {
         shm_publish(g_panel_hdr);
         shm_publish(g_menu_hdr);
 
-        if (++clock_tick >= 500) { clock_tick = 0; update_clock(); }
+        if (++clock_tick >= 500) {
+            clock_tick = 0;
+            update_clock();
+            int current_volume = audio_get_volume();
+            if (current_volume >= 0 && current_volume <= 100 &&
+                current_volume != g_volume) {
+                g_volume = current_volume;
+                update_volume_display();
+            }
+        }
         g_tick++;
         sys_sleep_ms(1);
     }
