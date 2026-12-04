@@ -60,6 +60,17 @@ static int read_line(const char *prompt, char *out, uint32_t capacity,
             return (int)len;
         }
         if (overflow) continue;
+        /* 方向键/Home/End 等以 ESC 序列到达。登录输入框不做光标移动，
+         * 直接消费掉整个序列，避免把 "[A" 之类写进用户名/密码。 */
+        if ((unsigned char)ch == 0x1b) {
+            char x;
+            for (int i = 0; i < 3; i++) {
+                if (sys_read(STDIN_FILENO, &x, 1) != 1) break;
+                if (i == 0 && x != '[' && x != 'O') break;
+                if (i >= 1 && ((x >= 'A' && x <= 'Z') || x == '~')) break;
+            }
+            continue;
+        }
         if (ch == '\b' || (unsigned char)ch == 0x7f) {
             if (len) {
                 len--;
