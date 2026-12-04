@@ -32,6 +32,8 @@
 #include <scheduler.h>
 #include <file_map.h>
 #include <audio.h>
+#include <random.h>
+#include <vfs.h>
 
 #define PROT_READ   0x01
 #define PROT_WRITE  0x02
@@ -47,6 +49,7 @@
 #define MMAP_END   0x70000000u
 
 #define PROC_LIST_MAX 64
+#define SPAWN_INHERIT_MAX 4
 
 /* 用户态结构体镜像。字段顺序和 user/libc/include/syscall.h 保持一致。
  * size 用于版本兼容：内核只读 min(size, 本结构体大小) 字节。 */
@@ -66,7 +69,19 @@ struct spawn_params {
     uint32_t out_pid;
     uint32_t child_class;
     uint32_t child_caps;
+    /* 凭证覆盖：0xFFFFFFFF = 继承父进程；仅 euid==0 的父进程可指定 */
+    uint32_t child_uid;
+    uint32_t child_gid;
+    uint32_t child_groups;      /* u16 数组用户指针 */
+    uint32_t child_ngroups;     /* 最多 TASK_GROUPS_MAX */
+    /* 精确句柄继承：把父进程的 inherit_from[i] 句柄复制到子进程的
+     * 固定槽位 inherit_to[i]。用于把认证服务通道交给 TERM/LOGON。 */
+    uint32_t inherit_count;
+    int32_t  inherit_from[SPAWN_INHERIT_MAX];
+    int32_t  inherit_to[SPAWN_INHERIT_MAX];
 };
+
+#define SPAWN_CRED_INHERIT 0xFFFFFFFFu
 
 /* 写标准流。stream = 1 (stdout) / 2 (stderr)。
  *
@@ -86,12 +101,14 @@ static int sys_write(int stream, const char *buf, uint32_t count) {
     struct task *cur = get_current_task();
     if (!cur) return EINVAL;
 
-    if(stream == STREAM_STDERR){ // test code
-        serial_write_nstring(buf, count);
-    }
-
     struct io_slot *slot = (stream == STREAM_STDOUT)
                            ? &cur->stdout_slot : &cur->stderr_slot;
+
+    /* stderr 镜像到串口便于调试；管道 stderr 可能是二进制协议帧
+     * （例如登录成功信号），不能当作文本输出。 */
+    if (stream == STREAM_STDERR && slot->type != IO_SLOT_PIPE_WRITE) {
+        serial_write_nstring(buf, count);
+    }
 
     switch (slot->type) {
         case IO_SLOT_DEFAULT:
@@ -495,6 +512,17 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
     uint32_t envp_user = 0;
     uint32_t child_class = 0;
     uint32_t child_caps  = 0;
+    uint32_t req_uid = SPAWN_CRED_INHERIT;
+    uint32_t req_gid = SPAWN_CRED_INHERIT;
+    uint32_t req_groups = 0;
+    uint32_t req_ngroups = 0;
+    uint32_t inherit_count = 0;
+    int32_t  inherit_from[SPAWN_INHERIT_MAX];
+    int32_t  inherit_to[SPAWN_INHERIT_MAX];
+    for (int i = 0; i < SPAWN_INHERIT_MAX; i++) {
+        inherit_from[i] = -1;
+        inherit_to[i] = -1;
+    }
 
     if (params_user) {
         struct spawn_params p;
@@ -506,6 +534,8 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
         p.err_fd = SPAWN_FD_INHERIT;
         p.in_pipe = p.out_pipe = p.err_pipe = -1;
         p.in_pty = p.out_pty = p.err_pty = -1;
+        p.child_uid = SPAWN_CRED_INHERIT;
+        p.child_gid = SPAWN_CRED_INHERIT;
         if (check_user_range((uint32_t)params_user, sizeof(uint32_t)) < 0)
             return EFAULT;
         uint32_t user_size;
@@ -534,6 +564,31 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
         }
         if (child_class > CLASS_SERVICE) child_class = CLASS_USER;
         if (child_class == CLASS_KERNEL) child_class = CLASS_USER;   /* 用户不能创建 KERNEL */
+
+        if (to_copy >= (uint32_t)(offsetof(struct spawn_params, child_ngroups) + 4)) {
+            req_uid = p.child_uid;
+            req_gid = p.child_gid;
+            req_groups = p.child_groups;
+            req_ngroups = p.child_ngroups;
+            /* 兼容旧调用方：结构体被 memset 0 时不应被理解为“切换到 root”，
+             * 0 与 0xFFFFFFFF 都表示继承父进程凭证。 */
+            if (req_uid == 0) req_uid = SPAWN_CRED_INHERIT;
+            if (req_gid == 0) req_gid = SPAWN_CRED_INHERIT;
+        }
+
+        /* 精确句柄继承：结构体尾部，旧调用方不会覆盖到这里。 */
+        if (to_copy >= (uint32_t)(offsetof(struct spawn_params, inherit_from) + 4)) {
+            uint32_t cnt = p.inherit_count;
+            if (cnt > SPAWN_INHERIT_MAX) cnt = SPAWN_INHERIT_MAX;
+            for (uint32_t i = 0; i < cnt; i++) {
+                uint32_t need = (uint32_t)(offsetof(struct spawn_params,
+                                                    inherit_to) + (i + 1) * 4);
+                if (to_copy < need) { cnt = i; break; }
+                inherit_from[i] = p.inherit_from[i];
+                inherit_to[i] = p.inherit_to[i];
+            }
+            inherit_count = cnt;
+        }
     }
 
     /* 权限检查：特权子进程需要 CAP_SPAWN_SYS */
@@ -541,6 +596,66 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
         !(parent->caps & CAP_SPAWN_SYS)) {
         return EPERM;
     }
+
+    /* 凭证覆盖只能由 root 发起 */
+    if ((req_uid != SPAWN_CRED_INHERIT || req_gid != SPAWN_CRED_INHERIT ||
+         req_ngroups != 0) && parent->euid != 0) {
+        return EPERM;
+    }
+
+    /* 执行权限（VFS 层检查）；同时取文件属主与 setuid/setgid 位 */
+    uint16_t file_uid = 0, file_gid = 0, file_mode = 0;
+    int exec_rc = vfs_check_exec(path_buf, &file_uid, &file_gid, &file_mode);
+    if (exec_rc != OK) return exec_rc;
+
+    /* 计算子进程凭证：有登录令牌时从令牌派生，否则继承父进程；
+     * 再应用 spawn 覆盖与文件 setuid/setgid 位。 */
+    struct task_cred tc;
+    memset(&tc, 0, sizeof(tc));
+    struct login_token *inherit_token = NULL;
+    if (parent->token_handles[0].used)
+        inherit_token = parent->token_handles[0].token;
+    if (inherit_token) {
+        tc.uid  = inherit_token->uid;
+        tc.gid  = inherit_token->gid;
+        tc.euid = inherit_token->uid;
+        tc.egid = inherit_token->gid;
+        tc.ngroups = inherit_token->ngroups;
+        if (tc.ngroups > TASK_GROUPS_MAX) tc.ngroups = TASK_GROUPS_MAX;
+        for (int i = 0; i < TASK_GROUPS_MAX; i++)
+            tc.groups[i] = inherit_token->groups[i];
+    } else {
+        tc.uid  = parent->uid;
+        tc.gid  = parent->gid;
+        tc.euid = parent->euid;
+        tc.egid = parent->egid;
+        tc.ngroups = parent->ngroups;
+        if (tc.ngroups > TASK_GROUPS_MAX) tc.ngroups = TASK_GROUPS_MAX;
+        for (int i = 0; i < TASK_GROUPS_MAX; i++) tc.groups[i] = parent->groups[i];
+    }
+
+    if (req_uid != SPAWN_CRED_INHERIT) {
+        tc.uid = tc.euid = (uint16_t)req_uid;
+    }
+    if (req_gid != SPAWN_CRED_INHERIT) {
+        tc.gid = tc.egid = (uint16_t)req_gid;
+        tc.ngroups = 1;
+        tc.groups[0] = (uint16_t)req_gid;
+    }
+    if (req_ngroups) {
+        if (req_ngroups > TASK_GROUPS_MAX) req_ngroups = TASK_GROUPS_MAX;
+        if (check_user_range(req_groups, req_ngroups * sizeof(uint16_t)) < 0)
+            return EFAULT;
+        tc.ngroups = (uint8_t)req_ngroups;
+        for (uint32_t i = 0; i < req_ngroups; i++) {
+            uint16_t g = 0;
+            if (copy_from_user(&g, req_groups + i * 2, sizeof(g)) < 0)
+                return EFAULT;
+            tc.groups[i] = g;
+        }
+    }
+    if (file_mode & VFS_S_ISUID) tc.euid = file_uid;
+    if (file_mode & VFS_S_ISGID) tc.egid = file_gid;
 
     /* 拷贝 argv */
     char *k_argv[ARGV_MAX];
@@ -617,7 +732,8 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
                                      redir_in, redir_out, redir_err,
                                      redir_in_pipe, redir_out_pipe, redir_err_pipe,
                                      redir_in_pty, redir_out_pty, redir_err_pty,
-                                     (uint8_t)child_class, child_caps);
+                                     (uint8_t)child_class, child_caps, &tc,
+                                     inherit_token);
     if (!child) {
         vmm_free_process_address_space(pgd_child, NULL);
         ret = ENOMEM;
@@ -632,9 +748,28 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
         child->image[sizeof(child->image) - 1] = '\0';
     }
 
+    /* 精确句柄继承（认证通道等）。目标槽位必须是空闲的，否则拒绝
+     * 启动而不是覆盖子进程已有的重定向句柄。 */
+    for (uint32_t i = 0; i < inherit_count; i++) {
+        if (ipc_dup_handle_at(parent, inherit_from[i], child,
+                              inherit_to[i]) < 0) {
+            /* 子进程尚未运行过，直接回收：释放已安装的句柄、令牌，
+             * 从就绪队列摘除并释放 PCB。 */
+            remove_task_from_queue(&ready_queue_head, &ready_queue_tail, child);
+            ipc_release_all(child);
+            token_release_all(child);
+            child->zombie = 1;
+            proc_unref(child);
+            ret = EINVAL;
+            goto cleanup;
+        }
+    }
+
     proc_handle_t h = proc_handle_alloc(child, PROC_ALL);
     if (h < 0) {
         remove_task_from_queue(&ready_queue_head, &ready_queue_tail, child);
+        ipc_release_all(child);
+        token_release_all(child);
         child->zombie = 1;
         proc_unref(child);
         ret = ENOMEM;
@@ -732,12 +867,69 @@ static int sys_proc_query(uint32_t pid, struct proc_info *user_out) {
     info.state = (uint8_t)t->state;
     info.class = t->class;
     info.caps = t->caps;
+    info.uid = t->uid;
+    info.euid = t->euid;
+    info.gid = t->gid;
+    info.egid = t->egid;
     strncpy(info.image, t->image, sizeof(info.image) - 1);
     info.image[sizeof(info.image) - 1] = '\0';
 
     if (copy_to_user((uint32_t)user_out, &info, sizeof(info)) < 0)
         return EFAULT;
     return OK;
+}
+
+/* ========== 登录令牌系统调用 ========== */
+
+/* 认证服务签发令牌。仅持有 CAP_AUTH_SERVICE 的进程可调用。
+ * 返回本进程持有的令牌句柄（>= 0）。 */
+static int sys_auth_issue(uint32_t uid, uint32_t gid,
+                          uint32_t groups_user, uint32_t ngroups) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+    if (!(cur->caps & CAP_AUTH_SERVICE)) return EPERM;
+    if (uid > 0xFFFFu || gid > 0xFFFFu) return EINVAL;
+    if (ngroups > TOKEN_GROUPS_MAX) ngroups = TOKEN_GROUPS_MAX;
+
+    uint16_t groups[TOKEN_GROUPS_MAX];
+    for (int i = 0; i < TOKEN_GROUPS_MAX; i++) groups[i] = 0;
+    if (ngroups) {
+        if (check_user_range(groups_user, ngroups * sizeof(uint16_t)) < 0)
+            return EFAULT;
+        if (copy_from_user(groups, groups_user,
+                           ngroups * sizeof(uint16_t)) < 0)
+            return EFAULT;
+    }
+
+    struct login_token *tok = token_create((uint16_t)uid, (uint16_t)gid,
+                                           groups, (uint8_t)ngroups);
+    if (!tok) return ENOSPC;
+
+    int h = token_handle_install(cur, tok);
+    token_unref(tok);              /* 句柄持有唯一引用 */
+    return h < 0 ? ENOSPC : h;
+}
+
+/* 把令牌句柄复制给另一个进程（例如 AUTH -> LOGON，LOGON -> init）。
+ * 返回目标进程中的句柄号。 */
+static int sys_token_grant(int h, uint32_t target_pid) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+
+    struct login_token *tok = token_handle_get(cur, h);
+    if (!tok) return EINVAL;
+
+    struct task *target = proc_find_by_pid(target_pid);
+    if (!target || target->zombie) return ENOENT;
+
+    int slot = token_handle_install(target, tok);
+    return slot < 0 ? ENOSPC : slot;
+}
+
+static int sys_token_close(int h) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+    return token_handle_close(cur, h) < 0 ? EINVAL : OK;
 }
 
 static int sys_proc_stats(uint32_t pid, struct proc_stats *user_out) {
@@ -1029,6 +1221,15 @@ void syscall_handler(struct registers *regs) {
         case SYS_PROC_OPEN:
             ret = sys_proc_open((uint32_t)arg1, (uint8_t)arg2);
             break;
+        case SYS_AUTH_ISSUE:
+            ret = sys_auth_issue(arg1, arg2, arg3, arg4);
+            break;
+        case SYS_TOKEN_GRANT:
+            ret = sys_token_grant((int)arg1, arg2);
+            break;
+        case SYS_TOKEN_CLOSE:
+            ret = sys_token_close((int)arg1);
+            break;
         case SYS_PROC_QUERY:
             ret = sys_proc_query(arg1, (struct proc_info*)arg2);
             break;
@@ -1091,7 +1292,7 @@ void syscall_handler(struct registers *regs) {
             if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0) {
                 ret = EFAULT;
             } else {
-                ret = fs_open(path_buf, arg2);
+                ret = vfs_open(path_buf, arg2);
             }
             break;
         }
@@ -1123,7 +1324,7 @@ void syscall_handler(struct registers *regs) {
             if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0) {
                 ret = EFAULT;
             } else {
-                ret = fs_opendir(path_buf);
+                ret = vfs_opendir(path_buf);
             }
             break;
         }
@@ -1142,7 +1343,7 @@ void syscall_handler(struct registers *regs) {
             if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0)
                 ret = EFAULT;
             else
-                ret = fs_unlink(path_buf);
+                ret = vfs_unlink(path_buf);
             break;
         }
         case SYS_FS_MKDIR: {
@@ -1150,7 +1351,7 @@ void syscall_handler(struct registers *regs) {
             if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0)
                 ret = EFAULT;
             else
-                ret = fs_mkdir(path_buf);
+                ret = vfs_mkdir(path_buf);
             break;
         }
         case SYS_FS_RMDIR: {
@@ -1158,7 +1359,7 @@ void syscall_handler(struct registers *regs) {
             if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0)
                 ret = EFAULT;
             else
-                ret = fs_rmdir(path_buf);
+                ret = vfs_rmdir(path_buf);
             break;
         }
         case SYS_FS_RENAME: {
@@ -1167,7 +1368,7 @@ void syscall_handler(struct registers *regs) {
                 strncpy_from_user(new_buf, (const char*)arg2, sizeof(new_buf)) < 0)
                 ret = EFAULT;
             else
-                ret = fs_rename(old_buf, new_buf);
+                ret = vfs_rename(old_buf, new_buf);
             break;
         }
         case SYS_FS_TRUNCATE:
@@ -1185,7 +1386,7 @@ void syscall_handler(struct registers *regs) {
             if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0) {
                 ret = EFAULT;
             } else {
-                ret = fs_chdir(path_buf);
+                ret = vfs_chdir(path_buf);
             }
             break;
         }
@@ -1240,6 +1441,80 @@ void syscall_handler(struct registers *regs) {
                     ret = OK;
                 }
             }
+            break;
+        }
+        case SYS_GETRANDOM: {
+            /* 由内核 CSPRNG 填充用户缓冲区，用于 salt / 密钥等安全场景。 */
+            uint32_t n = arg2;
+            if (n == 0) { ret = 0; break; }
+            if (n > 4096) n = 4096;
+            if (check_user_range(arg1, n) < 0) {
+                ret = EFAULT;
+            } else {
+                random_bytes((void*)arg1, n);
+                ret = (int)n;
+            }
+            break;
+        }
+
+        /* ---------- VFS 权限 ---------- */
+        case SYS_CHMOD: {
+            char path_buf[PATH_MAX_LEN];
+            if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0)
+                ret = EFAULT;
+            else
+                ret = vfs_chmod(path_buf, (uint16_t)arg2);
+            break;
+        }
+        case SYS_CHOWN: {
+            char path_buf[PATH_MAX_LEN];
+            if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0)
+                ret = EFAULT;
+            else
+                ret = vfs_chown(path_buf, (int)arg2, (int)arg3);
+            break;
+        }
+        case SYS_CHGRP: {
+            char path_buf[PATH_MAX_LEN];
+            if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0)
+                ret = EFAULT;
+            else
+                ret = vfs_chgrp(path_buf, (int)arg2);
+            break;
+        }
+        case SYS_VFS_STAT: {
+            char path_buf[PATH_MAX_LEN];
+            struct vfs_stat st;
+            if (strncpy_from_user(path_buf, (const char*)arg1, sizeof(path_buf)) < 0 ||
+                check_user_range(arg2, sizeof(st)) < 0) {
+                ret = EFAULT;
+            } else {
+                int r = vfs_stat_path(path_buf, &st);
+                if (r != OK) {
+                    ret = r;
+                } else if (copy_to_user(arg2, &st, sizeof(st)) < 0) {
+                    ret = EFAULT;
+                } else {
+                    ret = OK;
+                }
+            }
+            break;
+        }
+        case SYS_GETCRED: {
+            struct task *cur = get_current_task();
+            struct task_cred_info info;
+            if (!cur) { ret = EINVAL; break; }
+            if (check_user_range(arg1, sizeof(info)) < 0) { ret = EFAULT; break; }
+            memset(&info, 0, sizeof(info));
+            info.uid = cur->uid;
+            info.euid = cur->euid;
+            info.gid = cur->gid;
+            info.egid = cur->egid;
+            info.ngroups = cur->ngroups;
+            for (int i = 0; i < TASK_GROUPS_MAX && i < cur->ngroups; i++)
+                info.groups[i] = cur->groups[i];
+            if (copy_to_user(arg1, &info, sizeof(info)) < 0) ret = EFAULT;
+            else ret = OK;
             break;
         }
         case SYS_REBOOT:

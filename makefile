@@ -58,11 +58,14 @@ OBJS = $(BUILD_DIR)/start.o \
 	   $(BUILD_DIR)/fat32.o \
 	   $(BUILD_DIR)/elf_loader.o \
 	   $(BUILD_DIR)/fs.o \
+	   $(BUILD_DIR)/vfs.o \
 	   $(BUILD_DIR)/syscall.o \
 	   $(BUILD_DIR)/scheduler.o \
 	   $(BUILD_DIR)/keyboard.o \
 	   $(BUILD_DIR)/device.o \
 	   $(BUILD_DIR)/ipc.o \
+	   $(BUILD_DIR)/token.o \
+	   $(BUILD_DIR)/random.o \
 	   $(BUILD_DIR)/pci.o \
 	   $(BUILD_DIR)/partition.o \
 	   $(BUILD_DIR)/uaccess.o \
@@ -146,7 +149,7 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			dhcpclient desktop test_raw kilo test_malloc_loop \
 			grep find hexdump test_mui_draw test_mui_button test_mui_form \
 			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
-            media logon
+            media logon authd
 
 # 需要 POSIX 兼容层的应用
 PHOTO_PY ?= /mnt/d/Local/Python314/python.exe
@@ -365,6 +368,11 @@ $(BUILD_DIR)/%.o: user/%.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
+# 内嵌拼音词库二进制（ChsPinyin.lex 反编译产物，12MB）
+$(BUILD_DIR)/ime_dict_blob.o: user/ime_dict_blob.S user/ime_dict.bin
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -m32 -c $< -o $@
+
 # 基础库
 # 每个库依赖的其他库（用 -l 指定）
 EXTRA_LDLIBS_math :=
@@ -387,13 +395,13 @@ EXTRA_OBJS_photos  := $(BUILD_DIR)/image.o
 EXTRA_OBJS_taskmgr := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
 EXTRA_OBJS_calc    := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/math_lib.o
 EXTRA_OBJS_netsurf := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/bearssl/libbearssl.a
-EXTRA_OBJS_desktop := $(BUILD_DIR)/wm_font.o $(METHYLUI_OBJS) $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o
+EXTRA_OBJS_desktop := $(BUILD_DIR)/wm_font.o $(METHYLUI_OBJS) $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime_dict_blob.o $(BUILD_DIR)/ime.o
 EXTRA_OBJS_test_mui_draw := $(METHYLUI_OBJS)
 EXTRA_OBJS_test_mui_button := $(METHYLUI_OBJS)
 EXTRA_OBJS_test_mui_form := $(METHYLUI_OBJS)
 EXTRA_OBJS_kilo :=
 EXTRA_OBJS_methylate := $(METHYLUI_OBJS)
-EXTRA_OBJS_term      := $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o \
+EXTRA_OBJS_term      := $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime_dict_blob.o $(BUILD_DIR)/ime.o \
                         $(BUILD_DIR)/methylui/mui_font.o \
                         $(BUILD_DIR)/methylui/mui_surface.o \
                         $(BUILD_DIR)/methylui/mui_widget.o \

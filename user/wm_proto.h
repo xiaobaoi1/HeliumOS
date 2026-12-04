@@ -20,6 +20,7 @@
 #define WM_KIND_DOCK        1
 #define WM_KIND_POPUP       2
 #define WM_KIND_WALLPAPER   3
+#define WM_KIND_LOGIN       4
 
 /* 事件类型（WM → client） */
 #define WM_EV_KEY           1   /* code = ASCII */
@@ -47,6 +48,7 @@
 #define WM_MOD_SHIFT        0x01
 #define WM_MOD_CTRL         0x02
 #define WM_MOD_ALT          0x04
+#define WM_MOD_WIN          0x08
 #define WM_MOD_DROP_OUTSIDE 0x100   /* MOUSE_UP：释放点不在接收窗口内 */
 
 struct wm_event {
@@ -76,6 +78,7 @@ struct wm_window_entry {
     uint32_t id;
     uint32_t minimized;
     char     title[32];
+    char     image[32];
 };
 
 /* 创建请求 */

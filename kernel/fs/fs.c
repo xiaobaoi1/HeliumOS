@@ -35,10 +35,13 @@ static struct fs_handle *fs_get(fd_t fd) {
 /* ---------- 打开文件 ---------- */
 fd_t fs_open(const char *path, int flags) {
     struct resolved_path rp;
-    if (resolve_path(path, &rp) != OK) return FD_INVALID;
+    int rr = resolve_path(path, &rp);
+    /* 返回真实错误码（如 ENOENT / ENOTDIR），
+     * 调用方需要区分“文件不存在”和“打开失败”。 */
+    if (rr != OK) return rr;
 
     fd_t fd = fs_alloc_handle();
-    if (fd < 0) return FD_INVALID;
+    if (fd < 0) return ENOSPC;
 
     struct fs_handle *h = fs_get(fd);
     h->vol = rp.vol;
@@ -50,7 +53,7 @@ fd_t fs_open(const char *path, int flags) {
     switch (rp.vol->fs_type) {
         case VOL_FS_FAT32: {
             struct fat32_volume *fvol = (struct fat32_volume*)rp.vol->fs_private;
-            if (!fvol) { h->used = 0; return FD_INVALID; }
+            if (!fvol) { h->used = 0; return EINVAL; }
 
             int r;
             if (flags & FS_O_CREAT) {
@@ -69,7 +72,7 @@ fd_t fs_open(const char *path, int flags) {
         }
         default:
             h->used = 0;
-            return FD_INVALID;
+            return ENOSYS;
     }
 }
 
@@ -365,6 +368,11 @@ fd_t fs_dup_handle(struct task *src_task, fd_t src_fd, struct task *dst_task) {
 int fs_truncate(fd_t fd) {
     struct fs_handle *h = fs_get(fd);
     if (!h || h->obj_type != FS_OBJ_FILE) return EINVAL;
+
+    /* 只有以写模式打开的句柄才能截断（VFS 在 open 时已完成权限检查）。 */
+    int mode = h->open_flags & 0x03;
+    if (mode != FS_O_WRONLY && mode != FS_O_RDWR) return EBADF;
+
     switch (h->fs_type) {
         case VOL_FS_FAT32: {
             struct fat32_volume *fvol = (struct fat32_volume*)h->vol->fs_private;

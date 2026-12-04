@@ -1,79 +1,118 @@
 #include "ime_dict.h"
 #include "string.h"
 
-static const struct ime_word g_words[] = {
-    { "ni", { "\xE4\xBD\xA0", "\xE5\xB0\xBC", "\xE6\xB3\xA5", NULL, NULL } },
-    { "hao", { "\xE5\xA5\xBD", "\xE5\x8F\xB7", "\xE6\xAF\xAB", NULL, NULL } },
-    { "wo", { "\xE6\x88\x91", NULL, NULL, NULL, NULL } },
-    { "shi", { "\xE6\x98\xAF", "\xE4\xBA\x8B", "\xE6\x97\xB6", "\xE5\xB8\x82", "\xE8\xAF\x95" } },
-    { "de", { "\xE7\x9A\x84", "\xE5\xBE\x97", "\xE5\x9C\xB0", NULL, NULL } },
-    { "zhong", { "\xE4\xB8\xAD", "\xE7\xA7\x8D", "\xE9\x87\x8D", NULL, NULL } },
-    { "guo", { "\xE5\x9B\xBD", "\xE8\xBF\x87", "\xE6\x9E\x9C", NULL, NULL } },
-    { "ren", { "\xE4\xBA\xBA", "\xE8\xAE\xA4", "\xE4\xBB\x81", NULL, NULL } },
-    { "min", { "\xE6\xB0\x91", NULL, NULL, NULL, NULL } },
-    { "wen", { "\xE6\x96\x87", "\xE9\x97\xAE", "\xE9\x97\xBB", NULL, NULL } },
-    { "zi", { "\xE5\xAD\x97", "\xE8\x87\xAA", "\xE5\xAD\x90", NULL, NULL } },
-    { "shu", { "\xE8\xBE\x93", "\xE4\xB9\xA6", "\xE6\x95\xB0", NULL, NULL } },
-    { "ru", { "\xE5\x85\xA5", NULL, NULL, NULL, NULL } },
-    { "fa", { "\xE6\xB3\x95", "\xE5\x8F\x91", "\xE7\xBD\x9A", NULL, NULL } },
-    { "ce", { "\xE6\xB5\x8B", "\xE7\xAD\x96", NULL, NULL, NULL } },
-    { "da", { "\xE5\xA4\xA7", "\xE8\xBE\xBE", "\xE6\x89\x93", NULL, NULL } },
-    { "xiao", { "\xE5\xB0\x8F", "\xE6\xA0\xA1", "\xE7\xAC\x91", NULL, NULL } },
-    { "xue", { "\xE5\xAD\xA6", "\xE9\x9B\xAA", NULL, NULL, NULL } },
-    { "sheng", { "\xE7\x94\x9F", "\xE5\xA3\xB0", "\xE7\x9C\x81", NULL, NULL } },
-    { "xian", { "\xE5\x85\x88", "\xE7\x8E\xB0", "\xE7\xBA\xBF", NULL, NULL } },
-    { "ji", { "\xE6\x9C\xBA", "\xE5\x87\xA0", "\xE8\xAE\xB0", NULL, NULL } },
-    { "suan", { "\xE7\xAE\x97", NULL, NULL, NULL, NULL } },
-    { "dian", { "\xE7\x94\xB5", "\xE7\x82\xB9", NULL, NULL, NULL } },
-    { "nao", { "\xE8\x84\x91", "\xE9\x97\xB9", NULL, NULL, NULL } },
-    { "kai", { "\xE5\xBC\x80", NULL, NULL, NULL, NULL } },
-    { "guan", { "\xE5\x85\xB3", "\xE5\xAE\x98", NULL, NULL, NULL } },
-    { "jian", { "\xE4\xBB\xB6", "\xE5\xBB\xBA", "\xE7\xAE\x80", NULL, NULL } },
-    { "jia", { "\xE5\xAE\xB6", "\xE5\x8A\xA0", NULL, NULL, NULL } },
-    { "you", { "\xE6\x9C\x89", "\xE5\x8F\x8B", "\xE7\x94\xB1", NULL, NULL } },
-    { "yong", { "\xE7\x94\xA8", "\xE6\xB0\xB8", NULL, NULL, NULL } },
-    { "zhi", { "\xE5\x8F\xAA", "\xE7\x9F\xA5", "\xE6\x94\xAF", NULL, NULL } },
-    { "chi", { "\xE5\x90\x83", "\xE6\x8C\x81", NULL, NULL, NULL } },
-    { "cheng", { "\xE6\x88\x90", "\xE7\xA8\x8B", "\xE5\x9F\x8E", NULL, NULL } },
-    { "xu", { "\xE9\x9C\x80", "\xE8\xAE\xB8", NULL, NULL, NULL } },
-    { "qiu", { "\xE6\xB1\x82", "\xE7\x90\x83", NULL, NULL, NULL } },
-    { "zuo", { "\xE5\x81\x9A", "\xE4\xBD\x9C", NULL, NULL, NULL } },
-    { "ye", { "\xE4\xB9\x9F", "\xE4\xB8\x9A", NULL, NULL, NULL } },
-    { "he", { "\xE5\x92\x8C", "\xE5\x90\x88", NULL, NULL, NULL } },
-    { "wenjian", { "\xE6\x96\x87\xE4\xBB\xB6", NULL, NULL, NULL, NULL } },
-    { "wenjianjia", { "\xE6\x96\x87\xE4\xBB\xB6\xE5\xA4\xB9", NULL, NULL, NULL, NULL } },
-    { "xinjian", { "\xE6\x96\xB0\xE5\xBB\xBA", NULL, NULL, NULL, NULL } },
-    { "ceshi", { "\xE6\xB5\x8B\xE8\xAF\x95", NULL, NULL, NULL, NULL } },
-    { "bianyi", { "\xE7\xBC\x96\xE8\xAF\x91", NULL, NULL, NULL, NULL } },
-    { "chengxu", { "\xE7\xA8\x8B\xE5\xBA\x8F", NULL, NULL, NULL, NULL } },
-    { "daima", { "\xE4\xBB\xA3\xE7\xA0\x81", NULL, NULL, NULL, NULL } },
-    { "shurufa", { "\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95", NULL, NULL, NULL, NULL } },
-    { "zhongwen", { "\xE4\xB8\xAD\xE6\x96\x87", NULL, NULL, NULL, NULL } },
-    { "nihao", { "\xE4\xBD\xA0\xE5\xA5\xBD", NULL, NULL, NULL, NULL } },
-    { "shijie", { "\xE4\xB8\x96\xE7\x95\x8C", NULL, NULL, NULL, NULL } },
-    { "xitong", { "\xE7\xB3\xBB\xE7\xBB\x9F", NULL, NULL, NULL, NULL } },
-    { "shezhi", { "\xE8\xAE\xBE\xE7\xBD\xAE", NULL, NULL, NULL, NULL } },
-    { "baocun", { "\xE4\xBF\x9D\xE5\xAD\x98", NULL, NULL, NULL, NULL } },
-    { "dakai", { "\xE6\x89\x93\xE5\xBC\x80", NULL, NULL, NULL, NULL } },
-    { "guanbi", { "\xE5\x85\xB3\xE9\x97\xAD", NULL, NULL, NULL, NULL } },
-    { "shuchu", { "\xE8\xBE\x93\xE5\x87\xBA", NULL, NULL, NULL, NULL } },
-    { "shuru", { "\xE8\xBE\x93\xE5\x85\xA5", NULL, NULL, NULL, NULL } },
-    { "mingcheng", { "\xE5\x90\x8D\xE7\xA7\xB0", NULL, NULL, NULL, NULL } },
-    { "wenben", { "\xE6\x96\x87\xE6\x9C\xAC", NULL, NULL, NULL, NULL } },
-    { "tuxiang", { "\xE5\x9B\xBE\xE5\x83\x8F", NULL, NULL, NULL, NULL } },
-    { "yanse", { "\xE9\xA2\x9C\xE8\x89\xB2", NULL, NULL, NULL, NULL } },
-    { "shubiao", { "\xE9\xBC\xA0\xE6\xA0\x87", NULL, NULL, NULL, NULL } },
-    { "jianpan", { "\xE9\x94\xAE\xE7\x9B\x98", NULL, NULL, NULL, NULL } },
-    { "chuangkou", { "\xE7\xAA\x97\xE5\x8F\xA3", NULL, NULL, NULL, NULL } },
-    { "mingzi", { "\xE5\x90\x8D\xE5\xAD\x97", NULL, NULL, NULL, NULL } },
-    { "zhongguo", { "\xE4\xB8\xAD\xE5\x9B\xBD", NULL, NULL, NULL, NULL } },
-    { "beijing", { "\xE5\x8C\x97\xE4\xBA\xAC", NULL, NULL, NULL, NULL } },
-    { "xiexie", { "\xE8\xB0\xA2\xE8\xB0\xA2", NULL, NULL, NULL, NULL } },
-    { "zaijian", { "\xE5\x86\x8D\xE8\xA7\x81", NULL, NULL, NULL, NULL } },
-};
+/*
+ * 词库二进制格式（小端）：
+ *   0x00  char magic[8] = "IMEDICT\0"
+ *   0x08  u32 version = 1
+ *   0x0C  u32 record_count
+ *   0x10  u32 sparse_count
+ *   0x14  u32 sparse_off
+ *   0x18  u32 records_off
+ *   0x1C  u32 total_size
+ *   0x20  u32 sparse_step
+ *   0x24  u32 reserved
+ * 稀疏索引：sparse_count 个 u32，记录区中每 sparse_step 条记录的首字节偏移，
+ *           最后一个为记录区末尾偏移。
+ * 记录：  u16 py_len | py[py_len] | u16 w_len | w[w_len] | u16 freq
+ * 记录按 py 升序、同音按 freq 降序排列。
+ */
 
-const struct ime_word *ime_lookup_pinyin(const char *py) {
-    for (size_t i = 0; i < sizeof(g_words)/sizeof(g_words[0]); i++)
-        if (strcmp(g_words[i].py, py) == 0) return &g_words[i];
-    return NULL;
+extern const unsigned char ime_dict_blob[];
+extern const unsigned char ime_dict_blob_end[];
+
+static unsigned int rd16(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+
+static unsigned int rd32(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static unsigned int rec_py_len(const unsigned char *r) { return rd16(r); }
+static const char *rec_py(const unsigned char *r) { return (const char *)(r + 2); }
+static unsigned int rec_w_len(const unsigned char *r) { return rd16(r + 2 + rec_py_len(r)); }
+static const char *rec_w(const unsigned char *r) { return (const char *)(r + 4 + rec_py_len(r)); }
+static unsigned int rec_size(const unsigned char *r) {
+    return 6u + rec_py_len(r) + rec_w_len(r);
+}
+
+/* 比较记录中的拼音与目标拼音：<0 / 0 / >0 */
+static int cmp_py(const unsigned char *r, const char *py, unsigned int py_len) {
+    unsigned int rl = rec_py_len(r);
+    const char *rp = rec_py(r);
+    unsigned int n = rl < py_len ? rl : py_len;
+    unsigned int i;
+    for (i = 0; i < n; i++) {
+        unsigned char a = (unsigned char)rp[i];
+        unsigned char b = (unsigned char)py[i];
+        if (a != b) return a < b ? -1 : 1;
+    }
+    if (rl == py_len) return 0;
+    return rl < py_len ? -1 : 1;
+}
+
+static const unsigned char *dict_base(void) {
+    return ime_dict_blob;
+}
+
+unsigned int ime_dict_count(void) {
+    return rd32(dict_base() + 12);
+}
+
+int ime_lookup_pinyin(const char *py, char *out, unsigned int outsz, int max) {
+    const unsigned char *base = dict_base();
+    unsigned int count, sparse_count, sparse_off, rec_off, total, step;
+    unsigned int py_len, lo, hi, off, pos = 0;
+    int cnt = 0;
+
+    if (!py || !py[0] || !out || outsz == 0 || max <= 0) return 0;
+
+    count = rd32(base + 12);
+    sparse_count = rd32(base + 16);
+    sparse_off = rd32(base + 20);
+    rec_off = rd32(base + 24);
+    total = rd32(base + 28);
+    step = rd32(base + 32);
+    (void)step;
+    if (count == 0 || sparse_count < 2 || rec_off > total) return 0;
+
+    py_len = (unsigned int)strlen(py);
+
+    /* 先在稀疏索引上二分，定位目标可能所在的记录块。
+     * sparse[0..sparse_count-2] 为记录起始偏移，最后一个元素为记录区末尾。
+     * 用 lower_bound 找到第一个起始拼音 >= py 的块，再回退一块，
+     * 以免同音词组跨越块边界时漏掉前半部分。 */
+    lo = 0;
+    hi = sparse_count - 2;
+    while (lo < hi) {
+        unsigned int mid = (lo + hi) / 2;
+        const unsigned char *r = base + rd32(base + sparse_off + mid * 4);
+        if (cmp_py(r, py, py_len) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo > 0) lo--;
+
+    off = rd32(base + sparse_off + lo * 4);
+    if (off < rec_off) off = rec_off;
+
+    /* 顺序扫描该块及其后的同音记录 */
+    while (off < total && cnt < max) {
+        const unsigned char *r = base + off;
+        int c = cmp_py(r, py, py_len);
+        if (c < 0) { off += rec_size(r); continue; }
+        if (c > 0) break;
+        {
+            unsigned int wl = rec_w_len(r);
+            if (pos + wl + 1 > outsz) break;
+            memcpy(out + pos, rec_w(r), wl);
+            pos += wl;
+            out[pos++] = '\0';
+            cnt++;
+        }
+        off += rec_size(r);
+    }
+    if (pos < outsz) out[pos] = '\0';   /* 末尾补充 NUL，便于按 '\0' 遍历 */
+    return cnt;
 }

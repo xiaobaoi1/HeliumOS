@@ -116,6 +116,21 @@
 #define SYS_PROC_STATS 158
 #define SYS_AUDIO_PLAY_WAV 159
 
+/* 安全 / 随机 */
+#define SYS_GETRANDOM 160
+
+/* VFS 权限 */
+#define SYS_CHMOD     161
+#define SYS_CHOWN     162
+#define SYS_CHGRP     163
+#define SYS_VFS_STAT  164
+#define SYS_GETCRED   165
+
+/* 认证令牌（内核对象） */
+#define SYS_AUTH_ISSUE   166
+#define SYS_TOKEN_GRANT  167
+#define SYS_TOKEN_CLOSE  168
+
 struct proc_info {
     unsigned int pid;
     unsigned int creator_pid;
@@ -125,6 +140,10 @@ struct proc_info {
     unsigned char reserved[2];
     unsigned int caps;
     char     image[32];
+    unsigned short uid;
+    unsigned short euid;
+    unsigned short gid;
+    unsigned short egid;
 };
 
 struct proc_stats {
@@ -149,6 +168,7 @@ struct proc_stats {
 #define CAP_MMIO         0x04
 #define CAP_SPAWN_SYS    0x08
 #define CAP_RAW_DEV      0x10
+#define CAP_AUTH_SERVICE 0x20
 #define CAP_ALL  (CAP_KILL_OTHER | CAP_DISPLAY | CAP_MMIO | \
                   CAP_SPAWN_SYS | CAP_RAW_DEV)
 
@@ -203,6 +223,32 @@ struct fstat_buf {
     unsigned char  reserved[3];
 };
 
+/* ---------- VFS 权限元数据（与 kernel/include/vfs.h 一致） ---------- */
+struct vfs_stat {
+    unsigned int   ino;
+    unsigned int   size;
+    unsigned short uid;
+    unsigned short gid;
+    unsigned short mode;
+    unsigned short reserved;
+};
+
+/* 与 kernel/include/syscall.h 一致 */
+struct task_cred_info {
+    unsigned short uid;
+    unsigned short euid;
+    unsigned short gid;
+    unsigned short egid;
+    unsigned short groups[8];
+    unsigned int   ngroups;
+};
+
+#define VFS_R 4
+#define VFS_W 2
+#define VFS_X 1
+#define VFS_S_ISUID 04000
+#define VFS_S_ISGID 02000
+
 /* 传给 spawn 的重定向描述。
  * size 字段必须填为 sizeof(struct spawn_params)。 */
 struct spawn_params {
@@ -221,11 +267,26 @@ struct spawn_params {
     unsigned int out_pid;
     unsigned int child_class;
     unsigned int child_caps;
+    /* 凭证覆盖：0 或 SPAWN_CRED_INHERIT = 继承父进程；仅 root 可指定非继承值 */
+    unsigned int child_uid;
+    unsigned int child_gid;
+    unsigned int child_groups;   /* u16 数组指针 */
+    unsigned int child_ngroups;
+    /* 精确句柄继承：from[i] -> to[i]，目标槽位必须空闲。 */
+    unsigned int inherit_count;
+    int          inherit_from[4];
+    int          inherit_to[4];
 };
+
+#define SPAWN_CRED_INHERIT 0xFFFFFFFFu
 
 #define SPAWN_FD_INHERIT   (-1)
 #define SPAWN_FD_NULL      (-2)
 #define SPAWN_FD_TTY       (-3)
+/* 把父进程 stdout slot 上的 pipe 句柄复制给子进程该 slot。
+ * 用于只应由 init 持有的内核对象（如登录成功信号管道），
+ * 避免命名管道被任意进程按名字打开并伪造。 */
+#define SPAWN_PIPE_FROM_STDOUT (-2)
 
 #define IPC_PIPE_READ   1
 #define IPC_PIPE_WRITE  2
@@ -325,6 +386,7 @@ struct input_event {
 #define INPUT_MOD_SHIFT  0x01
 #define INPUT_MOD_CTRL   0x02
 #define INPUT_MOD_ALT    0x04
+#define INPUT_MOD_WIN    0x08
 
 
 
@@ -413,6 +475,12 @@ static inline int pipe_avail(int h) {
 /* 系统控制 */
 static inline int rtc_get_time(struct rtc_time *out) {
     return __syscall(SYS_RTC_GET_TIME, (int)out, 0, 0);
+}
+
+/* 内核 CSPRNG（ChaCha20 DRBG，优先吸收 RDRAND 与中断 TSC 抖动）。
+ * 返回写入的字节数，失败返回负错误码。 */
+static inline int sys_getrandom(void *buf, unsigned int n) {
+    return __syscall(SYS_GETRANDOM, (int)buf, (int)n, 0);
 }
 
 static inline int sys_halt(void) {
@@ -551,6 +619,45 @@ static inline int fs_getcwd(char *buf, int size) {
 
 static inline int fs_chdir(const char *path) {
     return __syscall(SYS_CHDIR, (int)path, 0, 0);
+}
+
+/* ---------- VFS 权限 ---------- */
+static inline int vfs_chmod(const char *path, unsigned int mode) {
+    return __syscall(SYS_CHMOD, (int)path, (int)mode, 0);
+}
+
+static inline int vfs_chown(const char *path, int uid, int gid) {
+    return __syscall(SYS_CHOWN, (int)path, uid, gid);
+}
+
+static inline int vfs_chgrp(const char *path, int gid) {
+    return __syscall(SYS_CHGRP, (int)path, gid, 0);
+}
+
+static inline int vfs_stat(const char *path, struct vfs_stat *out) {
+    return __syscall(SYS_VFS_STAT, (int)path, (int)out, 0);
+}
+
+static inline int getcred(struct task_cred_info *out) {
+    return __syscall(SYS_GETCRED, (int)out, 0, 0);
+}
+
+/* ---------- 认证令牌 ---------- */
+/* 认证服务签发令牌（需 CAP_AUTH_SERVICE）。返回本进程令牌句柄。 */
+static inline int sys_auth_issue(unsigned int uid, unsigned int gid,
+                                 const unsigned short *groups,
+                                 unsigned int ngroups) {
+    return __syscall5(SYS_AUTH_ISSUE, (int)uid, (int)gid, (int)groups,
+                      (int)ngroups, 0);
+}
+
+/* 把令牌句柄复制到目标进程，返回目标进程中的句柄号。 */
+static inline int sys_token_grant(int handle, unsigned int target_pid) {
+    return __syscall(SYS_TOKEN_GRANT, handle, (int)target_pid, 0);
+}
+
+static inline int sys_token_close(int handle) {
+    return __syscall(SYS_TOKEN_CLOSE, handle, 0, 0);
 }
 
 /* 设备 */

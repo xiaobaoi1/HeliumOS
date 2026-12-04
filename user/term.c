@@ -14,6 +14,7 @@
 #include "methylui/mui_scroll.h"
 #include "ime.h"
 #include "unicode_font.h"
+#include "auth_proto.h"
 #include <stdint.h>
 
 static int g_master = -1;
@@ -1037,6 +1038,26 @@ int main(int argc, char **argv) {
         for (int i = 5; i < argc && cmd_argc < 7; i++)
             cmd_argv[cmd_argc++] = argv[i];
         cmd_argv[cmd_argc] = NULL;
+        /* 登录终端：把 init 通过本进程 stdout 继承下来的匿名管道
+         * 写端句柄再继承给 LOGON 的 stderr（没有名字，无法伪造）。 */
+        if (strcmp(argv[5], "SYS:/LOGON") == 0) {
+            char initpid_arg[32];
+            snprintf(initpid_arg, sizeof(initpid_arg), "INITPID=%u",
+                     (unsigned int)proc_getppid());
+            if (cmd_argc < 7) {
+                cmd_argv[cmd_argc++] = initpid_arg;
+                cmd_argv[cmd_argc] = NULL;
+            }
+            sp.err_pty = -1;
+            sp.err_pipe = SPAWN_PIPE_FROM_STDOUT;
+            /* init 交给 TERM 的认证通道（固定槽位 5/6）转交给
+             * LOGON 的固定槽位 4/5。 */
+            sp.inherit_count = 2;
+            sp.inherit_from[0] = AUTH_TERM_REQ_HANDLE;
+            sp.inherit_to[0]   = AUTH_LOGON_REQ_HANDLE;
+            sp.inherit_from[1] = AUTH_TERM_REP_HANDLE;
+            sp.inherit_to[1]   = AUTH_LOGON_REP_HANDLE;
+        }
         sh = proc_spawn(argv[5], cmd_argv, &sp);
     } else {
         sh = proc_spawn("SHELL", NULL, &sp);

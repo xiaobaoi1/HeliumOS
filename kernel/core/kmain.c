@@ -20,6 +20,8 @@
 #include <keyboard.h>
 #include <ipc.h>
 #include <rtc.h>
+#include <random.h>
+#include <vfs.h>
 #include <acpi.h>
 #include <pci.h>
 #include <partition.h>
@@ -75,7 +77,7 @@ static struct task *create_task_from_elf(struct fat32_volume *vol,
                                     SPAWN_FD_INHERIT,
                                     -1, -1, -1,
                                     -1, -1, -1,
-                                    class_, caps);
+                                    class_, caps, NULL, NULL);
 
     if (!task) {
         kprintf("[KERNEL] Failed to create task for %s\n", path);
@@ -188,11 +190,13 @@ void kmain(uint32_t magic, uint32_t addr) {
     kmap_init();
     idt_init();
     rtc_init();
+    random_init();
     acpi_init(addr);
     fb_init(addr);
 
     volume_init();
     fs_init();
+    vfs_init();
 
     keyboard_init();
     serial_register_dev();

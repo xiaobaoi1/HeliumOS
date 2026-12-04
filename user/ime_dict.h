@@ -1,8 +1,19 @@
 #ifndef USER_IME_DICT_H
 #define USER_IME_DICT_H
 
-struct ime_word { const char *py; const char *cand[5]; };
+/*
+ * 拼音词库（由 Windows 中文输入法 ChsPinyin.lex 反编译生成）
+ *
+ * 词库数据以二进制形式内嵌（user/ime_dict.bin，经 ime_dict_blob.S incbin 链接），
+ * 共 526238 条“拼音 -> 词”记录，按拼音字典序排列，同音词按词频降序排列。
+ *
+ * 查询接口：ime_lookup_pinyin() 把与 py 完全匹配的候选词以 '\0' 分隔写入
+ * 调用方缓冲区 out（最多 max 个，总容量 outsz 字节），返回候选个数。
+ */
 
-const struct ime_word *ime_lookup_pinyin(const char *py);
+int ime_lookup_pinyin(const char *py, char *out, unsigned int outsz, int max);
+
+/* 词库总条数 */
+unsigned int ime_dict_count(void);
 
 #endif

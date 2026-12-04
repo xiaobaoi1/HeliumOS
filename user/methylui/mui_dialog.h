@@ -16,6 +16,7 @@ struct mui_dialog {
     int active;
     int x, y, w, h;
     int result;                 /* 0 打开中；1 成功；-1 取消 */
+    int text_only;
 
     char title[32];
     char dir[256];
@@ -32,6 +33,8 @@ struct mui_dialog {
 void mui_dialog_init(struct mui_dialog *d);
 void mui_dialog_open_rename(struct mui_dialog *d, const char *dir,
                             const char *old_name);
+void mui_dialog_open_text(struct mui_dialog *d, const char *title,
+                          const char *initial_text);
 void mui_dialog_close(struct mui_dialog *d);
 
 /* 返回 1 表示按键被对话框消费。now 为单调毫秒计数（宿主 g_tick）。 */
