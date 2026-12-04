@@ -161,7 +161,26 @@ static void setup_slot(struct io_slot *child_slot,
                        int redir_fd,
                        int redir_pipe,
                        int redir_pty) {
-    
+
+    /* 0a. 继承父进程 stdout 上的 pipe 句柄。
+     * 仅复制句柄本身，子进程无法按名字重新打开，因此可用于
+     * “登录成功”这类不能被无关进程伪造的内核对象传递。 */
+    if (redir_pipe == SPAWN_PIPE_FROM_STDOUT && parent) {
+        const struct io_slot *src = &parent->stdout_slot;
+        if ((src->type == IO_SLOT_PIPE_WRITE ||
+             src->type == IO_SLOT_PIPE_READ) && src->fd >= 0) {
+            int new_h, new_type;
+            if (ipc_dup_handle(parent, src->fd, child,
+                               &new_h, &new_type) == 0) {
+                child_slot->type = (new_type == IPC_PIPE_READ)
+                                   ? IO_SLOT_PIPE_READ : IO_SLOT_PIPE_WRITE;
+                child_slot->fd = new_h;
+                return;
+            }
+        }
+        /* 父进程 stdout 不是 pipe 时退回默认行为 */
+    }
+
     /* 0. pty 优先 */
     if (redir_pty >= 0 && parent) {
         int new_h, new_type;
@@ -267,7 +286,9 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
                          int redir_in_fd, int redir_out_fd, int redir_err_fd,
                          int redir_in_pipe, int redir_out_pipe, int redir_err_pipe,
                          int redir_in_pty, int redir_out_pty, int redir_err_pty,
-                         uint8_t child_class, uint32_t child_caps) {
+                         uint8_t child_class, uint32_t child_caps,
+                         const struct task_cred *cred,
+                         struct login_token *token) {
     /* 1. 分配所有物理资源，任何一步失败都回滚 */
     struct task *task = (struct task*)pmm_alloc_page();
     if (!task) {
@@ -321,6 +342,28 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
     task->caps  = child_caps;
     task->wait_deadline = 0;
 
+    /* 初始凭证：内核创建的进程默认 root；spawn 时由父进程/文件
+     * setuid 位计算后传入。必须在入就绪队列前完成，避免子进程
+     * 以 root 身份先运行一拍。 */
+    if (cred) {
+        task->uid = cred->uid;
+        task->gid = cred->gid;
+        task->euid = cred->euid;
+        task->egid = cred->egid;
+        task->ngroups = cred->ngroups;
+        for (int i = 0; i < TASK_GROUPS_MAX; i++) {
+            task->groups[i] = (i < cred->ngroups) ? cred->groups[i] : 0;
+        }
+    } else {
+        task->uid = 0;
+        task->gid = 0;
+        task->euid = 0;
+        task->egid = 0;
+        task->ngroups = 1;
+        task->groups[0] = 0;
+        for (int i = 1; i < TASK_GROUPS_MAX; i++) task->groups[i] = 0;
+    }
+
     task->refcount = 1;
     task->zombie = 0;
     task->proc_next = NULL;
@@ -355,6 +398,24 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
         task->ipc_handles[i].pipe = NULL;
     }
     task->wait_pipe = NULL;
+
+    /* 登录令牌：在入就绪队列之前安装，保证子进程第一拍就带着令牌。 */
+    for (int i = 0; i < TOKEN_HANDLES_MAX; i++) {
+        task->token_handles[i].used = 0;
+        task->token_handles[i].token = NULL;
+    }
+    if (token) {
+        if (token_handle_install_at(task, 0, token) < 0) {
+            /* 理论不可达（槽位刚清空）。失败时拒绝创建，
+             * 避免出现“有令牌却未绑定”的半初始化进程。 */
+            pmm_free_page(stack_high);
+            pmm_free_page(stack_low);
+            pmm_free_pages(kernel_stack, KERNEL_STACK_PAGES);
+            proc_unregister(task);
+            pmm_free_page((uint32_t)task);
+            return NULL;
+        }
+    }
 
     for (int i = 0; i < PTY_MAX_HANDLES; i++) {
         task->pty_handles[i].used = 0;
@@ -597,6 +658,7 @@ void task_terminate(struct task *t, int status) {
     net_sock_release_all(t);
     proc_release_all_handles(t);
     pty_release_all(t);
+    token_release_all(t);
     /* 释放键盘归属 */
     input_release_keyboard(t->pid);   /* 或 t->pid */
     if (display_get_owner() == t->pid) display_set_owner(0);
@@ -636,6 +698,7 @@ void task_exit(struct task *task, int status) {
     net_sock_release_all(task);
     proc_release_all_handles(task);    
     pty_release_all(task);
+    token_release_all(task);
     /* 释放键盘归属 */
     input_release_keyboard(task->pid);   /* 或 t->pid */
     if (display_get_owner() == task->pid) display_set_owner(0);

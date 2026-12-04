@@ -29,6 +29,9 @@
 #define ETIMEDOUT  -23
 #define ECONNREFUSED -24
 #define EBADF -25
+#define E2BIG -26
+#define EILSEQ -27
+#define EACCES -28   /* 权限不足（与 user/libc/include/errno.h 一致） */
 #define ENODEV -29
 
 #endif

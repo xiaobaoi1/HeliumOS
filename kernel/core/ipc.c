@@ -87,18 +87,28 @@ static int pipe_is_named(struct pipe *p) {
 }
 
 /* ---------- 句柄管理 ---------- */
+/* 在指定槽位安装句柄。spawn 的精确句柄继承需要固定槽位：
+ * 认证服务与 LOGON 之间的请求/应答 pipe 必须落在双方约定好的
+ * handle 号上，不能依赖“第一个空闲槽位”。 */
+int ipc_handle_alloc_at(struct task *t, struct pipe *p, int type, int slot) {
+    if (!t || !p) return -1;
+    if (slot < 0 || slot >= IPC_MAX_HANDLES) return -1;
+    if (t->ipc_handles[slot].used) return -1;
+
+    t->ipc_handles[slot].used = 1;
+    t->ipc_handles[slot].type = type;
+    t->ipc_handles[slot].pipe = p;
+    if (type == IPC_PIPE_READ) p->readers++;
+    else                       p->writers++;
+    p->refcount++;
+    return slot;
+}
+
 int ipc_handle_alloc(struct task *t, struct pipe *p, int type) {
     if (!t || !p) return -1;
     for (int i = 0; i < IPC_MAX_HANDLES; i++) {
-        if (!t->ipc_handles[i].used) {
-            t->ipc_handles[i].used = 1;
-            t->ipc_handles[i].type = type;
-            t->ipc_handles[i].pipe = p;
-            if (type == IPC_PIPE_READ) p->readers++;
-            else                       p->writers++;
-            p->refcount++;
-            return i;
-        }
+        if (!t->ipc_handles[i].used)
+            return ipc_handle_alloc_at(t, p, type, i);
     }
     return -1;
 }
@@ -238,6 +248,19 @@ int ipc_dup_handle(struct task *parent, int parent_h, struct task *child,
     if (out_child_h) *out_child_h = new_h;
     if (out_child_type) *out_child_type = type;
     return 0;
+}
+
+/* 把父进程 parent_h 复制到子进程的指定槽位 child_slot。
+ * 目标槽位必须空闲，避免覆盖子进程的重定向句柄。 */
+int ipc_dup_handle_at(struct task *parent, int parent_h, struct task *child,
+                      int child_slot) {
+    if (!parent || !child) return -1;
+    if (parent_h < 0 || parent_h >= IPC_MAX_HANDLES) return -1;
+    if (!parent->ipc_handles[parent_h].used) return -1;
+
+    struct pipe *p = parent->ipc_handles[parent_h].pipe;
+    int type = parent->ipc_handles[parent_h].type;
+    return ipc_handle_alloc_at(child, p, type, child_slot);
 }
 
 /* ---------- 进程退出清理 ---------- */

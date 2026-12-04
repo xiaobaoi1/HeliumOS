@@ -16,6 +16,7 @@
 #include <pmm.h>
 #include <irq.h>
 #include <file_map.h>
+#include <random.h>
 
 extern void sleep_tick(void);
 
@@ -167,6 +168,12 @@ void irq_handler(struct registers *regs) {
         }
     } else if (regs->int_no >= 33 && regs->int_no <= 47) {
         /* IRQ 1..15：分发到注册表 */
+        /* 中断到达时刻的 TSC 抖动（键盘/鼠标/网络事件时序）汇入熵池。 */
+        {
+            uint32_t lo, hi;
+            __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+            random_mix((((uint64_t)hi << 32) | lo) ^ (uint64_t)regs->int_no);
+        }
         irq_dispatch((uint8_t)(regs->int_no - 32));
     }
 

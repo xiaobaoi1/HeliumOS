@@ -11,6 +11,7 @@
 #include <ipc.h>
 #include <net_sock.h>
 #include <pty.h>
+#include <token.h>
 
 /* ---------- I/O slot（进程的标准流端点） ---------- */
 
@@ -32,6 +33,9 @@ struct io_slot {
 #define SPAWN_FD_INHERIT   (-1)
 #define SPAWN_FD_NULL      (-2)
 #define SPAWN_FD_TTY       (-3)
+/* redir_*_pipe 专用：复制父进程 stdout slot 上的 IPC pipe 句柄。
+ * 登录成功信号等敏感对象只能通过句柄继承传递，不能有可猜测的名字。 */
+#define SPAWN_PIPE_FROM_STDOUT (-2)
 
 /* 进程状态 */
 #define TASK_STATE_READY         0   /* 就绪 */
@@ -72,9 +76,26 @@ struct io_slot {
 #define CAP_MMIO         0x04   /* SYS_FB_MAP */
 #define CAP_SPAWN_SYS    0x08   /* spawn 时给子进程 SERVICE class 或非 0 caps */
 #define CAP_RAW_DEV      0x10   /* SYS_DEV_OPEN（当前不检查，预留） */
+#define CAP_AUTH_SERVICE 0x20   /* 认证服务：签发登录令牌、独占账户库 */
 
+/* CAP_AUTH_SERVICE 故意不包含在 CAP_ALL 中：只有 init 在启动 AUTH
+ * 服务时显式授予，普通服务/用户进程即使拿到 CAP_SPAWN_SYS 也须
+ * 明确写出该位才能传递，避免“能力全家桶”意外扩散。 */
 #define CAP_ALL  (CAP_KILL_OTHER | CAP_DISPLAY | CAP_MMIO | \
                   CAP_SPAWN_SYS | CAP_RAW_DEV)
+
+/* ---------- 进程凭证 ---------- */
+#define TASK_GROUPS_MAX 8
+
+/* spawn 时传给 task_create 的初始凭证；NULL 表示 root（UID/GID 0）。 */
+struct task_cred {
+    uint16_t uid;
+    uint16_t gid;
+    uint16_t euid;
+    uint16_t egid;
+    uint16_t groups[TASK_GROUPS_MAX];
+    uint8_t  ngroups;
+};
 
 
 
@@ -125,6 +146,15 @@ struct task {
     uint8_t  reserved_priv[2];
     uint32_t caps;
 
+    /* 进程凭证（Unix 风格）：真实/有效 UID、GID 与附加组 */
+    uint16_t uid;
+    uint16_t gid;
+    uint16_t euid;
+    uint16_t egid;
+    uint16_t groups[TASK_GROUPS_MAX];
+    uint8_t  ngroups;
+    uint8_t  cred_reserved[3];
+
     uint32_t heap_base;
     uint32_t heap_brk;
     uint32_t heap_limit;
@@ -167,6 +197,9 @@ struct task {
     struct ipc_handle ipc_handles[IPC_MAX_HANDLES];
     struct pty_handle pty_handles[PTY_MAX_HANDLES];
 
+    /* ---------- 登录令牌句柄（内核对象，不可伪造） ---------- */
+    struct token_handle token_handles[TOKEN_HANDLES_MAX];
+
     struct sock_handle sock_handles[SOCK_MAX_HANDLES];
 };
 
@@ -185,7 +218,9 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
                          int redir_in_fd, int redir_out_fd, int redir_err_fd,
                          int redir_in_pipe, int redir_out_pipe, int redir_err_pipe,
                          int redir_in_pty, int redir_out_pty, int redir_err_pty,
-                         uint8_t child_class, uint32_t child_caps);
+                         uint8_t child_class, uint32_t child_caps,
+                         const struct task_cred *cred,
+                         struct login_token *token);
 struct task *get_current_task(void);
 void set_current_task(struct task *task);
 void scheduler_start(void) __attribute__((noreturn));

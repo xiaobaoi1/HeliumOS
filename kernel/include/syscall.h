@@ -114,6 +114,21 @@
 #define SYS_PROC_STATS  158
 #define SYS_AUDIO_PLAY_WAV 159
 
+/* ========== 安全 / 随机 (160~) ========== */
+#define SYS_GETRANDOM   160
+
+/* ========== VFS 权限 (161~) ========== */
+#define SYS_CHMOD       161
+#define SYS_CHOWN       162
+#define SYS_CHGRP       163
+#define SYS_VFS_STAT    164
+#define SYS_GETCRED     165
+
+/* ========== 认证令牌 (166~) ========== */
+#define SYS_AUTH_ISSUE   166   /* (uid,gid,groups_ptr,ngroups) 需 CAP_AUTH_SERVICE */
+#define SYS_TOKEN_GRANT  167   /* (handle,target_pid) 把令牌句柄复制给目标进程 */
+#define SYS_TOKEN_CLOSE  168   /* (handle) */
+
 
 
 
@@ -136,6 +151,11 @@ struct proc_info {
     uint8_t  reserved[2];
     uint32_t caps;
     char     image[32];
+    /* 进程凭证（认证服务用 proc_query 校验请求者权限） */
+    uint16_t uid;
+    uint16_t euid;
+    uint16_t gid;
+    uint16_t egid;
 };
 
 struct proc_stats {
@@ -144,6 +164,16 @@ struct proc_stats {
     uint32_t resident_pages;
     uint8_t  memory_complete;
     uint8_t  reserved[3];
+};
+
+/* 与 user/libc/include/syscall.h 保持一致的进程凭证信息 */
+struct task_cred_info {
+    uint16_t uid;
+    uint16_t euid;
+    uint16_t gid;
+    uint16_t egid;
+    uint16_t groups[8];
+    uint32_t ngroups;
 };
 
 #endif

@@ -50,6 +50,7 @@ void         pipe_free(struct pipe *p);
 
 /* ---------- 句柄分配 ---------- */
 int   ipc_handle_alloc(struct task *t, struct pipe *p, int type);
+int   ipc_handle_alloc_at(struct task *t, struct pipe *p, int type, int slot);
 void  ipc_handle_close(struct task *t, int h);
 
 /* ---------- 读写 ---------- */
@@ -59,6 +60,8 @@ int   pipe_write(struct pipe *p, const uint8_t *buf, uint32_t n);
 /* ---------- spawn 用：复制父进程的 handle 到子进程 ---------- */
 int   ipc_dup_handle(struct task *parent, int parent_h, struct task *child,
                      int *out_child_h, int *out_child_type);
+int   ipc_dup_handle_at(struct task *parent, int parent_h, struct task *child,
+                        int child_slot);
 
 /* ---------- 唤醒 ---------- */
 void  pipe_wakeup_all(struct pipe *p);
