@@ -1805,6 +1805,34 @@ static void handle_inbox(void) {
             if (pipe_avail(g_inbox_rd) < rem) break;
             if (pipe_read(g_inbox_rd, (char*)&req + 8, rem) != rem) break;
             make_window_preview(&req);
+        } else if (hdr[1] == WM_REQ_MOVE) {
+            struct wm_move_request req;
+            req.magic = hdr[0];
+            req.type = hdr[1];
+            int rem = sizeof(req) - 8;
+            if (pipe_avail(g_inbox_rd) < rem) break;
+            if (pipe_read(g_inbox_rd, (char*)&req + 8, rem) != rem) break;
+
+            struct window *w = find_by_shm(req.shm_name);
+            if (w && w->kind == WM_KIND_POPUP &&
+                w->owner_pid == (int)req.owner_pid &&
+                (w->x != req.x || w->y != req.y)) {
+                int ox0, oy0, ox1, oy1;
+                win_bbox(w, &ox0, &oy0, &ox1, &oy1);
+                w->x = req.x;
+                w->y = req.y;
+                int nx0, ny0, nx1, ny1;
+                win_bbox(w, &nx0, &ny0, &nx1, &ny1);
+
+                int x0 = ox0 < nx0 ? ox0 : nx0;
+                int y0 = oy0 < ny0 ? oy0 : ny0;
+                int x1 = ox1 > nx1 ? ox1 : nx1;
+                int y1 = oy1 > ny1 ? oy1 : ny1;
+
+                mouse_restore();
+                redraw_region(x0, y0, x1, y1);
+                mouse_draw();
+            }
         } else if (hdr[1] == WM_REQ_SET_CURSOR) {
             struct wm_set_cursor_request req;
             req.magic = hdr[0];

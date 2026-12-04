@@ -14,6 +14,7 @@
 #define WM_REQ_SET_CURSOR   5
 #define WM_REQ_SET_ALPHA    6
 #define WM_REQ_PREVIEW      7
+#define WM_REQ_MOVE         8
 
 /* 窗口 kind */
 #define WM_KIND_NORMAL      0
@@ -143,6 +144,16 @@ struct wm_preview_request {
     uint32_t width;
     uint32_t height;
     char     shm_name[16];
+};
+
+/* 移动一个已存在的弹出菜单/缩略图窗口。仅允许窗口 owner 移动
+ * POPUP，避免普通窗口通过该请求随意改变自身位置。 */
+struct wm_move_request {
+    uint32_t magic;
+    uint32_t type;
+    uint32_t owner_pid;
+    char     shm_name[16];
+    int32_t  x, y;
 };
 
 #endif
