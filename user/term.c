@@ -670,6 +670,7 @@ static struct ime_ctx g_term_ime;
 static uint32_t g_ime_save[IME_BAR_W * FONT_H];
 static int g_ime_saved_w;
 static int g_ime_visible;
+static int g_esc_state;     /* 1 = ESC, 2 = ESC [ / ESC O */
 static void ime_restore(void);
 static void ime_draw(void);
 static int  g_inbox_w = -1;
@@ -1079,6 +1080,35 @@ int main(int argc, char **argv) {
                     mui_scroll_end(&g_scroll);
                     term_view_update();
                 }
+
+                /* 方向键/Home/End/PageUp 在键盘驱动中是多个独立的
+                 * ESC 序列事件。IME 若处于激活状态，会把序列尾部的
+                 * A/B/C/D 当成拼音字母吞掉，导致 shell 收不到方向键。
+                 * 这里在 TERM 层先识别并原样转发整个 ESC 序列，绕过 IME。 */
+                if (g_esc_state) {
+                    char c = (char)ev.code;
+                    pty_write(g_master, &c, 1);
+                    if (g_esc_state == 1) {
+                        g_esc_state = (c == '[' || c == 'O') ? 2 : 0;
+                    } else if ((c >= 'A' && c <= 'Z') || c == '~') {
+                        g_esc_state = 0;
+                    }
+                    continue;
+                }
+
+                if ((int)ev.code == 27) {
+                    /* 先让 IME 取消未完成的拼音，同时把 ESC 原样交给
+                     * 终端，保证 shell 能继续解析后续的 ESC [ 序列。 */
+                    if (g_term_ime.active &&
+                        (g_term_ime.pinyin_len || g_term_ime.show_hint))
+                        ime_key((int)ev.code, ev.extra);
+
+                    char c = (char)ev.code;
+                    pty_write(g_master, &c, 1);
+                    g_esc_state = 1;
+                    continue;
+                }
+
                 if (!ime_key((int)ev.code, ev.extra)) {
                     char c = (char)ev.code;
                     pty_write(g_master, &c, 1);
