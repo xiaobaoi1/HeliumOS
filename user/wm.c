@@ -2024,32 +2024,18 @@ int main(int argc, char **argv) {
                     int nx0, ny0, nx1, ny1;
                     win_bbox(drag_win, &nx0, &ny0, &nx1, &ny1);
 
-                    int ix0 = ox0 > nx0 ? ox0 : nx0;
-                    int iy0 = oy0 > ny0 ? oy0 : ny0;
-                    int ix1 = ox1 < nx1 ? ox1 : nx1;
-                    int iy1 = oy1 < ny1 ? oy1 : ny1;
-                    int has_intersect = (ix0 < ix1 && iy0 < iy1);
+                    int ux0 = ox0 < nx0 ? ox0 : nx0;
+                    int uy0 = oy0 < ny0 ? oy0 : ny0;
+                    int ux1 = ox1 > nx1 ? ox1 : nx1;
+                    int uy1 = oy1 > ny1 ? oy1 : ny1;
 
                     g_dragging = drag_win;
                     g_no_present = 1;
 
-                    if (has_intersect) {
-                        if (oy0 < iy0) redraw_region(ox0, oy0, ox1, iy0);
-                        if (iy1 < oy1) redraw_region(ox0, iy1, ox1, oy1);
-                        if (ox0 < ix0) redraw_region(ox0, iy0, ix0, iy1);
-                        if (ix1 < ox1) redraw_region(ix1, iy0, ox1, iy1);
-                    } else {
-                        redraw_region(ox0, oy0, ox1, oy1);
-                    }
-
-                    if (has_intersect) {
-                        if (ny0 < iy0) redraw_region(nx0, ny0, nx1, iy0);
-                        if (iy1 < ny1) redraw_region(nx0, iy1, nx1, ny1);
-                        if (nx0 < ix0) redraw_region(nx0, iy0, ix0, iy1);
-                        if (ix1 < nx1) redraw_region(ix1, iy0, nx1, iy1);
-                    } else {
-                        redraw_region(nx0, ny0, nx1, ny1);
-                    }
+                    /* 旧窗口和新窗口的并集必须完整重绘。只重绘
+                     * 非交集条带会保留重叠区里的旧边缘；窗口快速
+                     * 下移时会在新窗口的 4px 阴影/边框处留下细线。 */
+                    redraw_region(ux0, uy0, ux1, uy1);
 
                     set_clip(0, 0, (int)g_W, (int)g_H);
                     render_win_frame(drag_win);
@@ -2058,10 +2044,6 @@ int main(int argc, char **argv) {
                     g_dragging = NULL;
                     g_no_present = 0;
 
-                    int ux0 = ox0 < nx0 ? ox0 : nx0;
-                    int uy0 = oy0 < ny0 ? oy0 : ny0;
-                    int ux1 = ox1 > nx1 ? ox1 : nx1;
-                    int uy1 = oy1 > ny1 ? oy1 : ny1;
                     blit_back_to_fb(ux0, uy0, ux1, uy1);
 
                     mouse_x = last_mx;
