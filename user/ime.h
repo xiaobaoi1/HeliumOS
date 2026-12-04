@@ -10,6 +10,8 @@ struct ime_ctx {
     int pinyin_len;
     char pinyin[32];
     int show_hint;       /* 是否显示候选框 */
+    int page;            /* 候选页码（每页 9 个） */
+    int sel;             /* 当前页内选中项 */
 };
 
 void ime_init(struct ime_ctx *ctx);

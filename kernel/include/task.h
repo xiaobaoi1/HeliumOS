@@ -201,6 +201,9 @@ struct task {
     struct token_handle token_handles[TOKEN_HANDLES_MAX];
 
     struct sock_handle sock_handles[SOCK_MAX_HANDLES];
+
+    /* 登录会话：由 init 在登录成功时创建，子进程默认继承。 */
+    uint32_t session_id;
 };
 
 void enqueue_task(struct task **head, struct task **tail, struct task *task);
@@ -220,7 +223,7 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
                          int redir_in_pty, int redir_out_pty, int redir_err_pty,
                          uint8_t child_class, uint32_t child_caps,
                          const struct task_cred *cred,
-                         struct login_token *token);
+                         uint32_t session_id, struct login_token *token);
 struct task *get_current_task(void);
 void set_current_task(struct task *task);
 void scheduler_start(void) __attribute__((noreturn));

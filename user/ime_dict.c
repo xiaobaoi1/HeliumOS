@@ -61,6 +61,80 @@ unsigned int ime_dict_count(void) {
     return rd32(dict_base() + 12);
 }
 
+/* 记录拼音是否以 prefix 开头 */
+static int py_has_prefix(const unsigned char *r, const char *prefix,
+                         unsigned int plen) {
+    if (rec_py_len(r) < plen) return 0;
+    return memcmp(rec_py(r), prefix, plen) == 0;
+}
+
+/* 定位第一个拼音 >= prefix 的记录偏移（利用稀疏索引二分）。 */
+static unsigned int lower_bound_prefix(const unsigned char *base,
+                                       unsigned int sparse_count,
+                                       unsigned int sparse_off,
+                                       unsigned int rec_off,
+                                       unsigned int total,
+                                       const char *prefix,
+                                       unsigned int plen) {
+    unsigned int lo = 0, hi = sparse_count - 2, off;
+    while (lo < hi) {
+        unsigned int mid = (lo + hi) / 2;
+        const unsigned char *r = base + rd32(base + sparse_off + mid * 4);
+        if (cmp_py(r, prefix, plen) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo > 0) lo--;
+    off = rd32(base + sparse_off + lo * 4);
+    if (off < rec_off) off = rec_off;
+    if (off > total) off = total;
+    return off;
+}
+
+int ime_lookup_prefix(const char *prefix, struct ime_candidate *out,
+                      int max, int skip) {
+    const unsigned char *base = dict_base();
+    unsigned int count, sparse_count, sparse_off, rec_off, total, plen, off;
+    int cnt = 0;
+
+    if (!prefix || !prefix[0] || !out || max <= 0) return 0;
+    if (skip < 0) skip = 0;
+
+    count = rd32(base + 12);
+    sparse_count = rd32(base + 16);
+    sparse_off = rd32(base + 20);
+    rec_off = rd32(base + 24);
+    total = rd32(base + 28);
+    (void)count;
+    if (sparse_count < 2 || rec_off > total) return 0;
+
+    plen = (unsigned int)strlen(prefix);
+    off = lower_bound_prefix(base, sparse_count, sparse_off, rec_off,
+                             total, prefix, plen);
+
+    while (off < total) {
+        const unsigned char *r = base + off;
+        /* 块起点可能早于目标前缀：跳过更小的记录。 */
+        if (cmp_py(r, prefix, plen) < 0) {
+            off += rec_size(r);
+            continue;
+        }
+        if (!py_has_prefix(r, prefix, plen)) break;
+        if (skip > 0) {
+            skip--;
+            off += rec_size(r);
+            continue;
+        }
+        if (cnt >= max) break;
+        out[cnt].pinyin = rec_py(r);
+        out[cnt].pinyin_len = rec_py_len(r);
+        out[cnt].word = rec_w(r);
+        out[cnt].word_len = rec_w_len(r);
+        cnt++;
+        off += rec_size(r);
+    }
+    return cnt;
+}
+
 int ime_lookup_pinyin(const char *py, char *out, unsigned int outsz, int max) {
     const unsigned char *base = dict_base();
     unsigned int count, sparse_count, sparse_off, rec_off, total, step;

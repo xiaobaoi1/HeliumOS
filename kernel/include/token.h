@@ -16,8 +16,10 @@
  */
 
 #define LOGIN_TOKEN_MAGIC 0x4E544B4Cu   /* "LTKN" */
-#define LOGIN_TOKEN_MAX 32
-#define TOKEN_HANDLES_MAX 4
+#define LOGIN_TOKEN_MAX 64
+/* 每个进程的令牌句柄上限。init 需要长期持有每个登录会话的令牌，
+ * 因此留出比最大会话数更多的槽位（会话切换时还会短暂出现新令牌）。 */
+#define TOKEN_HANDLES_MAX 8
 #define TOKEN_GROUPS_MAX 8
 
 struct task;

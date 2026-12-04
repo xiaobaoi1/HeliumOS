@@ -196,6 +196,7 @@ failed:
 
 static int authenticate(unsigned int init_pid,
                         unsigned int *out_uid, unsigned int *out_gid,
+                        int *out_token_handle,
                         char *out_username, unsigned int out_size) {
     char username[USERNAME_MAX + 1] = {0};
     char password[PASSWORD_MAX + 1] = {0};
@@ -233,6 +234,7 @@ static int authenticate(unsigned int init_pid,
             }
             *out_uid = rep.uid;
             *out_gid = rep.gid;
+            *out_token_handle = got;
             uint32_t n = (uint32_t)strlen(username);
             if (n >= out_size) n = out_size - 1;
             memcpy(out_username, username, n);
@@ -313,8 +315,10 @@ int main(int argc, char **argv) {
     }
 
     unsigned int uid = 0, gid = 0;
+    int token_handle = -1;
     char username[32] = {0};
-    if (authenticate(init_pid, &uid, &gid, username, sizeof(username)) < 0)
+    if (authenticate(init_pid, &uid, &gid, &token_handle,
+                     username, sizeof(username)) < 0)
         return 1;
 
     write_text("Login successful.\r\n");
@@ -326,6 +330,7 @@ int main(int argc, char **argv) {
         message.username_len = (uint32_t)strlen(username);
         message.uid = uid;
         message.gid = gid;
+        message.token_handle = token_handle;
         memcpy(message.username, username, sizeof(message.username));
         if (write_all_fd(auth_fd, &message, sizeof(message)) < 0) {
             write_text("Could not notify the system about login.\r\n");

@@ -5,6 +5,7 @@
 #include "stdlib.h"
 #include <stdint.h>
 #include "wm_proto.h"
+#include "session_proto.h"
 #include "wm_font.h"
 #include "shm_layout.h"
 #include "desktop_gfx.h"
@@ -3042,8 +3043,15 @@ static int g_menu_state = MENU_STATE_MAIN;
 
 #define MAIN_MENU_ITEMS 4
 static const char *g_main_labels[MAIN_MENU_ITEMS] = { "\xE7\x94\xB5\xE6\xBA\x90\xE9\x80\x89\xE9\xA1\xB9", "\xE7\xBB\x88\xE7\xAB\xAF", "\xE6\xB5\x8F\xE8\xA7\x88\xE5\x99\xA8", "\xE5\x85\xB3\xE4\xBA\x8E" };
-#define POWER_MENU_ITEMS 2
-static const char *g_power_labels[POWER_MENU_ITEMS] = { "\xE9\x87\x8D\xE5\x90\xAF", "\xE5\x85\xB3\xE6\x9C\xBA" };
+#define POWER_MENU_ITEMS 5
+/* 锁定 / 注销 / 切换用户 / 重启 / 关机 */
+static const char *g_power_labels[POWER_MENU_ITEMS] = {
+    "\xE9\x94\x81\xE5\xAE\x9A",
+    "\xE6\xB3\xA8\xE9\x94\x80",
+    "\xE5\x88\x87\xE6\x8D\xA2\xE7\x94\xA8\xE6\x88\xB7",
+    "\xE9\x87\x8D\xE5\x90\xAF",
+    "\xE5\x85\xB3\xE6\x9C\xBA"
+};
 #define CONTEXT_MENU_ITEMS 4
 #define CONTEXT_ITEM_MAX_ITEMS 7
 static const char *g_context_labels[CONTEXT_MENU_ITEMS] =
@@ -3363,7 +3371,10 @@ static void desktop_open_fm_input(int mode) {
 static void open_start_menu(void) {
     if (g_menu_visible) return;
     g_menu_state = MENU_STATE_MAIN;
-    g_menu_w = MENU_W; g_menu_h = MAIN_MENU_ITEMS * MENU_ITEM_H + MENU_PAD * 2;
+    /* 子菜单（电源/会话）比主菜单多一项，弹窗高度按较大者分配。 */
+    int rows = MAIN_MENU_ITEMS > POWER_MENU_ITEMS ? MAIN_MENU_ITEMS
+                                                  : POWER_MENU_ITEMS;
+    g_menu_w = MENU_W; g_menu_h = rows * MENU_ITEM_H + MENU_PAD * 2;
     strcpy(g_menu_shm, "menu-shm");
     char ev_name[24]; strcpy(ev_name, "menu-ev");
 
@@ -3402,6 +3413,15 @@ static int panel_window_index(int x) {
     if (WIN_ITEM_X0 + (idx + 1) * WIN_ITEM_W > panel_volume_x())
         return -1;
     return idx;
+}
+
+/* 向 init 提交会话控制请求（锁定 / 注销 / 切换用户）。
+ * 句柄 6 是 init 在 spawn DESKTOP 时精确继承下来的匿名管道写端。 */
+static void send_session_action(uint32_t action) {
+    struct session_ctl_request req;
+    req.magic = SESSION_CTL_MAGIC;
+    req.action = action;
+    pipe_write(SESSION_CTL_HANDLE, &req, sizeof(req));
 }
 
 static void send_window_action(uint32_t win_id, uint32_t action) {
@@ -3719,8 +3739,12 @@ static void handle_menu_event(struct wm_event *ev) {
                 else if (item == 2) spawn_netsurf();
                 else if (item == 3) spawn_about();
             } else {
-                if (item == 0) sys_reboot();
-                else if (item == 1) sys_halt();
+                /* 会话动作通过 init 继承下来的匿名控制管道提交。 */
+                if (item == 0) send_session_action(SESSION_ACT_LOCK);
+                else if (item == 1) send_session_action(SESSION_ACT_LOGOUT);
+                else if (item == 2) send_session_action(SESSION_ACT_SWITCH);
+                else if (item == 3) sys_reboot();
+                else if (item == 4) sys_halt();
             }
         }
         close_menu_request();
