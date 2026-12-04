@@ -13,6 +13,22 @@
 
 int ime_lookup_pinyin(const char *py, char *out, unsigned int outsz, int max);
 
+/*
+ * 前缀查询（自动补全）：返回所有以 prefix 开头的拼音对应词条，
+ * 按补全后的拼音 A→Z 排序（同一拼音内保持词库顺序）。
+ * skip 用于分页：跳过前 skip 个匹配记录。
+ * 返回填充到 out 的候选个数（最多 max）。
+ */
+struct ime_candidate {
+    const char *pinyin;       /* 指向词库内的补全拼音（非 NUL 结尾） */
+    unsigned int pinyin_len;
+    const char *word;         /* 指向词库内的 UTF-8 词 */
+    unsigned int word_len;
+};
+
+int ime_lookup_prefix(const char *prefix, struct ime_candidate *out,
+                      int max, int skip);
+
 /* 词库总条数 */
 unsigned int ime_dict_count(void);
 

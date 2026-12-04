@@ -130,6 +130,8 @@
 #define SYS_AUTH_ISSUE   166
 #define SYS_TOKEN_GRANT  167
 #define SYS_TOKEN_CLOSE  168
+#define SYS_SESSION_CREATE 169
+#define SYS_SESSION_KILL  170
 
 struct proc_info {
     unsigned int pid;
@@ -144,6 +146,7 @@ struct proc_info {
     unsigned short euid;
     unsigned short gid;
     unsigned short egid;
+    unsigned int   session_id;
 };
 
 struct proc_stats {
@@ -276,6 +279,10 @@ struct spawn_params {
     unsigned int inherit_count;
     int          inherit_from[4];
     int          inherit_to[4];
+    /* 登录会话：0 = 继承父进程（跨会话仅 root 可指定） */
+    unsigned int child_session;
+    /* 令牌选择：-1 = 不继承；0 = 继承 slot 0；>0 = 指定父进程槽位 */
+    int          spawn_token;
 };
 
 #define SPAWN_CRED_INHERIT 0xFFFFFFFFu
@@ -658,6 +665,15 @@ static inline int sys_token_grant(int handle, unsigned int target_pid) {
 
 static inline int sys_token_close(int handle) {
     return __syscall(SYS_TOKEN_CLOSE, handle, 0, 0);
+}
+
+/* ---------- 登录会话 ---------- */
+static inline int sys_session_create(void) {
+    return __syscall(SYS_SESSION_CREATE, 0, 0, 0);
+}
+
+static inline int sys_session_kill(unsigned int session_id) {
+    return __syscall(SYS_SESSION_KILL, (int)session_id, 0, 0);
 }
 
 /* 设备 */
