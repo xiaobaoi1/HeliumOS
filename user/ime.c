@@ -37,6 +37,10 @@ static void ime_format_hint(struct ime_ctx *ctx, char *out, int size) {
     int n = 0;
     int cnt = ime_lookup_pinyin(ctx->pinyin, cands, sizeof(cands), 9);
     n = snprintf(out, size, "IME: %s", ctx->pinyin);
+    if (cnt == 0 && ime_dict_count() == 0) {
+        snprintf(out, size, "IME: 词库不可用");
+        return;
+    }
     for (int i = 0; i < 3 && i < cnt; i++) {
         const char *w = cand_nth(cands, i);
         if (!w) break;
