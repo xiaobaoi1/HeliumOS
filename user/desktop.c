@@ -424,7 +424,7 @@ struct fm_win {
 
     int  input_mode;
     char input_prompt[24];
-    char status[64];
+    char status[160];
 
     int menu_open;
     int menu_target;

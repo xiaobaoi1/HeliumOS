@@ -9,6 +9,7 @@ void ime_init(struct ime_ctx *ctx) {
     ctx->pinyin_len = 0;
     ctx->pinyin[0] = '\0';
     ctx->show_hint = 0;
+    ctx->page = 0;
 }
 
 /* 取候选列表（'\0' 分隔）中第 n 个候选 */
@@ -33,24 +34,35 @@ static void ime_format_hint(struct ime_ctx *ctx, char *out, int size) {
         return;
     }
 
-    char cands[512];
-    int n = 0;
-    int cnt = ime_lookup_pinyin(ctx->pinyin, cands, sizeof(cands), 9);
-    n = snprintf(out, size, "IME: %s", ctx->pinyin);
+    char cands[4096];
+    int cnt = ime_lookup_pinyin(ctx->pinyin, cands, sizeof(cands),
+                                IME_CAND_MAX);
     if (cnt == 0 && ime_dict_count() == 0) {
         snprintf(out, size, "IME: 词库不可用");
         return;
     }
-    for (int i = 0; i < 3 && i < cnt; i++) {
-        const char *w = cand_nth(cands, i);
+
+    int pages = (cnt + IME_PAGE_SIZE - 1) / IME_PAGE_SIZE;
+    if (pages <= 0) pages = 1;
+    if (ctx->page < 0) ctx->page = 0;
+    if (ctx->page >= pages) ctx->page = pages - 1;
+
+    int start = ctx->page * IME_PAGE_SIZE;
+    int n = snprintf(out, size, "IME: %s", ctx->pinyin);
+    int show = cnt - start;
+    if (show > IME_PAGE_SIZE) show = IME_PAGE_SIZE;
+    for (int i = 0; i < show; i++) {
+        const char *w = cand_nth(cands, start + i);
         if (!w) break;
         if (n >= size - 1) break;
         n += snprintf(out + n, size - n, " %d:%s", i + 1, w);
     }
+    if (pages > 1 && n < size - 1)
+        snprintf(out + n, size - n, " [%d/%d]", ctx->page + 1, pages);
 }
 
 const char* ime_get_hint(struct ime_ctx *ctx) {
-    static char hint_buf[128];
+    static char hint_buf[256];
     ime_format_hint(ctx, hint_buf, sizeof(hint_buf));
     return hint_buf;
 }
@@ -79,8 +91,9 @@ static void safe_textbox_insert(struct mui_textbox *tb, const char *s) {
 static int ime_commit(struct ime_ctx *ctx, int pick,
                       struct mui_textbox *target,
                       ime_commit_cb commit_cb, void *userdata) {
-    char cands[1024];
-    int cnt = ime_lookup_pinyin(ctx->pinyin, cands, sizeof(cands), 9);
+    char cands[4096];
+    int cnt = ime_lookup_pinyin(ctx->pinyin, cands, sizeof(cands),
+                                IME_CAND_MAX);
     if (pick < 0 || pick >= cnt) return 0;
     const char *w = cand_nth(cands, pick);
     if (!w) return 0;
@@ -89,6 +102,24 @@ static int ime_commit(struct ime_ctx *ctx, int pick,
     ctx->pinyin_len = 0;
     ctx->pinyin[0] = '\0';
     ctx->show_hint = 0;
+    ctx->page = 0;
+    return 1;
+}
+
+/* 翻页；返回 1 表示按键被 IME 消费。 */
+static int ime_page(struct ime_ctx *ctx, int delta) {
+    char cands[4096];
+    int cnt = ime_lookup_pinyin(ctx->pinyin, cands, sizeof(cands),
+                                IME_CAND_MAX);
+    if (cnt <= 0) return 1;
+
+    int pages = (cnt + IME_PAGE_SIZE - 1) / IME_PAGE_SIZE;
+    if (pages < 1) pages = 1;
+    int page = ctx->page + delta;
+    if (page < 0) page = 0;
+    if (page >= pages) page = pages - 1;
+    ctx->page = page;
+    ctx->show_hint = 1;
     return 1;
 }
 
@@ -101,6 +132,7 @@ int ime_process_key(struct ime_ctx *ctx, int key, unsigned int mods,
         ctx->pinyin_len = 0;
         ctx->pinyin[0] = '\0';
         ctx->show_hint = ctx->active;
+        ctx->page = 0;
         return 1;
     }
 
@@ -114,6 +146,7 @@ int ime_process_key(struct ime_ctx *ctx, int key, unsigned int mods,
             ctx->pinyin[ctx->pinyin_len] = '\0';
         }
         ctx->show_hint = 1;
+        ctx->page = 0;
         return 1;
     }
 
@@ -122,20 +155,33 @@ int ime_process_key(struct ime_ctx *ctx, int key, unsigned int mods,
         if (ctx->pinyin_len == 0) return 0;
         ctx->pinyin[--ctx->pinyin_len] = '\0';
         ctx->show_hint = 1;
+        ctx->page = 0;
         return 1;
     }
 
-    /* 空格或回车：上屏首选词 */
+    /* 翻页：英文逗号/句号，兼用减号/等号；PageUp/PageDown 由 TERM 转换。 */
+    if (key == ',' || key == '-' || key == IME_KEY_PAGE_UP) {
+        if (ctx->pinyin_len == 0) return 0;
+        return ime_page(ctx, -1);
+    }
+    if (key == '.' || key == '=' || key == IME_KEY_PAGE_DOWN) {
+        if (ctx->pinyin_len == 0) return 0;
+        return ime_page(ctx, 1);
+    }
+
+    /* 空格或回车：上屏当前页首选词 */
     if (key == ' ' || key == '\r' || key == '\n') {
         if (ctx->pinyin_len == 0) return 0;
-        ime_commit(ctx, 0, target, commit_cb, userdata);
+        ime_commit(ctx, ctx->page * IME_PAGE_SIZE,
+                   target, commit_cb, userdata);
         return 1;
     }
 
-    /* 数字键选词 */
+    /* 数字键选当前页的词 */
     if (key >= '1' && key <= '9') {
         if (ctx->pinyin_len == 0) return 0;
-        ime_commit(ctx, key - '1', target, commit_cb, userdata);
+        ime_commit(ctx, ctx->page * IME_PAGE_SIZE + (key - '1'),
+                   target, commit_cb, userdata);
         return 1;
     }
 
@@ -144,6 +190,7 @@ int ime_process_key(struct ime_ctx *ctx, int key, unsigned int mods,
         ctx->pinyin_len = 0;
         ctx->pinyin[0] = '\0';
         ctx->show_hint = 0;
+        ctx->page = 0;
         return 1;
     }
 

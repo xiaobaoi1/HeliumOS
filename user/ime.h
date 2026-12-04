@@ -10,7 +10,15 @@ struct ime_ctx {
     int pinyin_len;
     char pinyin[32];
     int show_hint;       /* 是否显示候选框 */
+    int page;            /* 当前候选页，从 0 开始 */
 };
+
+#define IME_PAGE_SIZE 5
+#define IME_CAND_MAX  64
+
+/* 终端把 PageUp/PageDown 的 ESC 序列转换后传入，避免和翻页键冲突。 */
+#define IME_KEY_PAGE_UP   0x1001
+#define IME_KEY_PAGE_DOWN 0x1002
 
 void ime_init(struct ime_ctx *ctx);
 

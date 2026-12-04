@@ -21,7 +21,7 @@ struct mui_dialog {
     char title[32];
     char dir[256];
     char old_name[MUI_TEXTBOX_MAX_LEN + 1];
-    char error[64];
+    char error[256];
 
     /* Esc 与方向键序列（ESC [ A/B/C/D）区分 */
     int esc_state;              /* 0 无；1 已收到 ESC；2 已收到 ESC [ */
