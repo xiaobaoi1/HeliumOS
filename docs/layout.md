@@ -1,5 +1,7 @@
 # 仓库目录分层
 
+权限/凭证相关接口与存储约定见 [permissions.md](permissions.md)。
+
 ```text
 kernel/       内核与驱动
 user/         HeliumOS 用户态：libc、应用、UI、资源

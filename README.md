@@ -13,6 +13,7 @@ sudo apt install -y \
 
 - [技术实现手册](docs/manual_26_11_11.md)：内核/用户态链路、数据结构、已知问题清单
 - [目录结构说明](docs/layout.md)：`kernel/`、`user/`、`third_party/` 分层
+- [权限系统规范](docs/permissions.md)：UID/GID、VFS、token、权限 syscall 与 POSIX/Linux 边界
 - [TODO](TODO.md)：架构演进和 backlog
 
 ## Desktop features
