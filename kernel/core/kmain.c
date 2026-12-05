@@ -353,6 +353,9 @@ void kmain(uint32_t magic, uint32_t addr) {
             kprintf("[SYS] volume_register('%s') failed: %d\n", name, vr);
             continue;
         }
+        struct blockdev *bd = blockdev_get_by_priv((void*)candidates[i].vol->dev);
+        struct volume *rv = volume_lookup(name);
+        if (bd && rv) rv->blockdev_id = bd->id;
         mounted++;
     }
 

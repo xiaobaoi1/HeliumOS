@@ -53,6 +53,7 @@ OBJS = $(BUILD_DIR)/start.o \
 	   $(BUILD_DIR)/idt.o \
 	   $(BUILD_DIR)/isr.o \
 	   $(BUILD_DIR)/volume.o \
+	   $(BUILD_DIR)/volmgr.o \
        $(BUILD_DIR)/path.o \
 	   $(BUILD_DIR)/ata.o \
 	   $(BUILD_DIR)/fat32.o \

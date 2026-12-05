@@ -60,6 +60,7 @@ int volume_register_ex(const char *name, uint8_t fs_type,
             v->fs_type = fs_type;
             v->start_lba = start_lba;
             v->sector_count = sector_count;
+            v->blockdev_id = 0;
             v->fs_private = fs_private;
             if (identity)
                 v->identity = *identity;
@@ -112,4 +113,15 @@ struct volume *volume_get_default(void) {
 
 void volume_set_default(struct volume *vol) {
     default_volume = vol;
+}
+
+int volume_unregister(struct volume *vol) {
+    if (!vol || !vol->used) return ENOENT;
+    if (default_volume == vol) default_volume = NULL;
+    vol->used = 0;
+    vol->name[0] = '\0';
+    vol->blockdev_id = 0;
+    vol->fs_private = NULL;
+    memset(&vol->identity, 0, sizeof(vol->identity));
+    return OK;
 }

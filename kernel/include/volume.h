@@ -34,6 +34,7 @@ struct volume {
     uint8_t  fs_type;             /* VOL_FS_* */
     uint32_t start_lba;           /* 分区起始 LBA */
     uint32_t sector_count;        /* 分区扇区数 */
+    uint32_t blockdev_id;         /* 所属 blockdev，0 = 无 */
     struct volume_identity identity;
     void    *fs_private;          /* 具体文件系统的上下文（FAT32 BPB 等） */
 };
@@ -73,5 +74,8 @@ int volume_list(struct volume **out, int max);
 /* 获取/设置默认卷（SYS:），失败返回 NULL */
 struct volume *volume_get_default(void);
 void volume_set_default(struct volume *vol);
+
+/* 注销一个卷；用于设备移除。 */
+int volume_unregister(struct volume *vol);
 
 #endif

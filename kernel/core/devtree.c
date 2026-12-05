@@ -1,6 +1,7 @@
 #include <devtree.h>
 #include <ahci.h>
 #include <ata.h>
+#include <volmgr.h>
 #include <errno.h>
 #include <printf.h>
 #include <string.h>
@@ -97,8 +98,9 @@ int devtree_poll(void) {
     if (!ahci_ready()) return 0;
     int changed = ahci_rescan();
     if (changed) {
-        /* ATA 设备缓存需要跟随 AHCI 端口变化；具体 blockdev 同步由 ATA 层负责。 */
+        /* ATA 设备缓存需要跟随 AHCI 端口变化；新块设备再交给卷管理器。 */
         ata_rescan();
+        volmgr_poll();
     }
     return changed;
 }

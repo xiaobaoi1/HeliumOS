@@ -28,12 +28,21 @@ DEVMGR 扫描 SYSTEM/DRIVERS/*.INI
 传递 device id / blockdev id / bus / name
 ```
 
+已支持：
+
+```text
+新 blockdev 的 MBR/GPT 分区探测
+新 FAT32 分区自动注册为 A:/B:...
+已有卷通过底层设备指针去重
+SYS 卷不会被当作可移动卷卸载
+```
+
 尚未完成：
 
 ```text
 真实硬件 MMIO/IRQ/DMA 资源授权
 驱动隔离与撤销
-热插拔后自动挂载/卸载卷
+可移动卷卸载和 open-handle 失效处理
 USB 总线
 PCIe hotplug
 内核模块加载器
@@ -176,10 +185,12 @@ AHCI `rescan` 会：
 - 发现已移除端口，停止端口并释放资源；
 - 更新 `devtree` 事件队列。
 
-当前限制：
+当前行为：
 
-- 热插拔只更新 blockdev/devtree；
-- `fat32`/VFS 卷不会自动重新挂载或卸载；
+- 新 blockdev 会被 VOLMGR 扫描分区并自动挂载 FAT32 卷；
+- 已有卷用底层设备指针去重，避免 `ata_rescan` 重建 blockdev id 后重复挂载；
+- SYS 卷不会被当作可移动卷卸载；
+- 可移动卷的卸载和 open-handle 失效处理仍未完成；
 - 移除正在使用的块设备时，上层 IO 可能返回错误，必须由后续 VOLMGR/DEVMGR 处理。
 
 ## 后续接口
