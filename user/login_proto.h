@@ -13,7 +13,7 @@
  * 帧格式固定，init 在字节流中扫描 4 字节魔数以便跳过其它 stderr 噪声。
  */
 #define LOGIN_SUCCESS_MAGIC   0x4C4F4755u   /* "LOGU" */
-#define LOGIN_SUCCESS_VERSION 2u
+#define LOGIN_SUCCESS_VERSION 3u
 
 struct login_success_message {
     uint32_t magic;
@@ -21,6 +21,8 @@ struct login_success_message {
     uint32_t username_len;
     uint32_t uid;
     uint32_t gid;
+    /* LOGON 把令牌转交给 init 后，init 中该令牌的句柄槽位。 */
+    int32_t  token_handle;
     char     username[32];
 };
 

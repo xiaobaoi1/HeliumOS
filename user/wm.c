@@ -90,6 +90,7 @@ struct window {
     int cw, ch;
 
     int owner_pid;
+    uint32_t owner_session;         /* 创建时记录，用于按会话过滤显示 */
     char shm_name[16];
 
     int shm_idx;
@@ -517,6 +518,25 @@ static int layer_of(struct window *w) {
     }
 }
 
+/* ==================== 会话可见性 ====================
+ * 快速用户切换时，非前台会话的窗口不参与合成、命中测试和键盘路由，
+ * 但其进程与窗口对象保留，切回时立即恢复。session 0 为系统会话
+ * （init/AUTH/WM/登录窗口），始终可见。 */
+static uint32_t g_active_session = 0;
+
+static uint32_t query_session(int pid) {
+    struct proc_info pi;
+    memset(&pi, 0, sizeof(pi));
+    if (proc_query((unsigned int)pid, &pi) != OK) return 0;
+    return pi.session_id;
+}
+
+static int window_visible(struct window *w) {
+    if (!w) return 0;
+    if (g_active_session == 0) return 1;
+    return w->owner_session == 0 || w->owner_session == g_active_session;
+}
+
 static void redraw_region(int x0, int y0, int x1, int y1) {
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
@@ -528,7 +548,8 @@ static void redraw_region(int x0, int y0, int x1, int y1) {
 
     struct window *wall = NULL;
     for (int i = 0; i < MAX_WINDOWS; i++) {
-        if (g_wins[i].used && g_wins[i].kind == WM_KIND_WALLPAPER) {
+        if (g_wins[i].used && g_wins[i].kind == WM_KIND_WALLPAPER &&
+            window_visible(&g_wins[i])) {
             wall = &g_wins[i];
             break;
         }
@@ -549,6 +570,9 @@ static void redraw_region(int x0, int y0, int x1, int y1) {
             for (int i = 0; i < MAX_WINDOWS; i++) {
                 struct window *w = &g_wins[i];
                 if (!w->used || w->minimized) continue;
+                /* 非前台会话的窗口不参与合成（session 0 为系统会话）。 */
+                if (g_active_session != 0 && w->owner_session != 0 &&
+                    w->owner_session != g_active_session) continue;
                 if (w == g_dragging) continue;
                 if (layer_of(w) != layer) continue;
                 if (w->z != z) continue;
@@ -674,8 +698,18 @@ static struct window *find_by_kind(int kind) {
     return NULL;
 }
 
+/* 查找当前前台会话可见的窗口（壁纸 / dock 等每个桌面各有一份）。 */
+static struct window *find_by_kind_active(int kind) {
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        if (g_wins[i].used && g_wins[i].kind == kind &&
+            window_visible(&g_wins[i]))
+            return &g_wins[i];
+    }
+    return NULL;
+}
+
 static int dock_height(void) {
-    struct window *dock = find_by_kind(WM_KIND_DOCK);
+    struct window *dock = find_by_kind_active(WM_KIND_DOCK);
     return dock ? dock->h : 0;
 }
 
@@ -759,6 +793,7 @@ static void wm_state_restore(void) {
         w->w         = e->w; w->h = e->h;
         w->cw        = e->cw; w->ch = e->ch;
         w->owner_pid = (int)e->owner_pid;
+        w->owner_session = pi.session_id;
         w->minimized = (int)e->minimized;
         w->maximized = (int)e->maximized;
         w->z         = (int)e->z;
@@ -817,7 +852,7 @@ static void wm_state_init(void) {
 /* ==================== 窗口列表推送 ==================== */
 
 static void push_window_list(void) {
-    struct window *dock = find_by_kind(WM_KIND_DOCK);
+    struct window *dock = find_by_kind_active(WM_KIND_DOCK);
     if (!dock || dock->event_w < 0) return;
 
     /* 按 tab_seq（创建顺序）排序，而不是 g_wins 槽位顺序。
@@ -828,6 +863,8 @@ static void push_window_list(void) {
     for (int i = 0; i < MAX_WINDOWS; i++) {
         if (!g_wins[i].used || g_wins[i].kind != WM_KIND_NORMAL) continue;
         struct window *w = &g_wins[i];
+        /* 任务栏只列出前台会话的窗口。 */
+        if (!window_visible(w)) continue;
         int pos = n;
         while (pos > 0 && ordered[pos - 1]->tab_seq > w->tab_seq) {
             ordered[pos] = ordered[pos - 1];
@@ -1019,6 +1056,7 @@ static struct window *make_app_window(struct wm_request *req) {
     w->cw = req->w;
     w->ch = req->h;
     w->owner_pid = req->owner_pid;
+    w->owner_session = query_session((int)req->owner_pid);
     w->minimized = 0;
     w->maximized = 0;
     w->closing = 0;
@@ -1416,7 +1454,7 @@ static void route_mouse_move(int mx, int my) {
     }
 
     if (!target) {
-        struct window *dock = find_by_kind(WM_KIND_DOCK);
+        struct window *dock = find_by_kind_active(WM_KIND_DOCK);
         if (dock && mx >= dock->x && mx < dock->x + dock->w &&
             my >= dock->y && my < dock->y + dock->h) {
             target = dock;
@@ -1428,6 +1466,7 @@ static void route_mouse_move(int mx, int my) {
         for (int i = 0; i < MAX_WINDOWS; i++) {
             struct window *w = &g_wins[i];
             if (!w->used || w->minimized || w->kind != WM_KIND_NORMAL) continue;
+            if (!window_visible(w)) continue;
             if (mx >= w->x && mx < w->x + w->w &&
                 my >= w->y && my < w->y + w->h) {
                 if (w->z > best_z) { best_z = w->z; target = w; }
@@ -1436,7 +1475,7 @@ static void route_mouse_move(int mx, int my) {
     }
 
     if (!target) {
-        struct window *wall = find_by_kind(WM_KIND_WALLPAPER);
+        struct window *wall = find_by_kind_active(WM_KIND_WALLPAPER);
         if (wall) target = wall;
     }
 
@@ -1475,7 +1514,7 @@ static void handle_mouse_press(int mx, int my,
         destroy_window(popup);
     }
 
-    struct window *dock = find_by_kind(WM_KIND_DOCK);
+    struct window *dock = find_by_kind_active(WM_KIND_DOCK);
     if (dock && mx >= dock->x && mx < dock->x + dock->w &&
         my >= dock->y && my < dock->y + dock->h) {
         int cx = mx - cli_x(dock);
@@ -1490,6 +1529,7 @@ static void handle_mouse_press(int mx, int my,
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &g_wins[i];
         if (!w->used || w->minimized || w->kind != WM_KIND_NORMAL) continue;
+        if (!window_visible(w)) continue;
         if (mx >= w->x && mx < w->x + w->w &&
             my >= w->y && my < w->y + w->h) {
             if (w->z > best_z) { best_z = w->z; hit = w; }
@@ -1574,7 +1614,7 @@ static void handle_mouse_press(int mx, int my,
         return;
     }
 
-    struct window *wall = find_by_kind(WM_KIND_WALLPAPER);
+    struct window *wall = find_by_kind_active(WM_KIND_WALLPAPER);
     if (wall) {
         set_focus(NULL);
         int cx = mx - cli_x(wall);
@@ -1590,6 +1630,7 @@ static struct window *find_top_normal_window(int mx, int my) {
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &g_wins[i];
         if (!w->used || w->minimized || !window_can_focus(w)) continue;
+        if (!window_visible(w)) continue;
         if (mx >= w->x && mx < w->x + w->w &&
             my >= w->y && my < w->y + w->h) {
             if (w->z > best_z) { best_z = w->z; hit = w; }
@@ -1609,7 +1650,7 @@ static struct window *window_at(int mx, int my) {
         my >= popup->y && my < popup->y + popup->h)
         return popup;
 
-    struct window *dock = find_by_kind(WM_KIND_DOCK);
+    struct window *dock = find_by_kind_active(WM_KIND_DOCK);
     if (dock && mx >= dock->x && mx < dock->x + dock->w &&
         my >= dock->y && my < dock->y + dock->h)
         return dock;
@@ -1617,7 +1658,7 @@ static struct window *window_at(int mx, int my) {
     struct window *n = find_top_normal_window(mx, my);
     if (n) return n;
 
-    return find_by_kind(WM_KIND_WALLPAPER);
+    return find_by_kind_active(WM_KIND_WALLPAPER);
 }
 
 static void handle_other_button_press(int mx, int my,
@@ -1645,7 +1686,7 @@ static void handle_other_button_press(int mx, int my,
         destroy_window(popup);
     }
 
-    struct window *dock = find_by_kind(WM_KIND_DOCK);
+    struct window *dock = find_by_kind_active(WM_KIND_DOCK);
     if (dock && mx >= dock->x && mx < dock->x + dock->w &&
         my >= dock->y && my < dock->y + dock->h) {
         int cx = mx - cli_x(dock);
@@ -1675,7 +1716,7 @@ static void handle_other_button_press(int mx, int my,
         return;
     }
 
-    struct window *wall = find_by_kind(WM_KIND_WALLPAPER);
+    struct window *wall = find_by_kind_active(WM_KIND_WALLPAPER);
     if (wall) {
         set_focus(NULL);
         int cx = mx - cli_x(wall);
@@ -1691,6 +1732,7 @@ static void handle_other_button_release(int mx, int my,
     if (!w) return;
     g_mouse_down_win[btn_idx] = NULL;
     if (!w->used) return;
+    if (!window_visible(w)) return;
 
     int cx = mx - cli_x(w);
     int cy = my - cli_y(w);
@@ -1797,6 +1839,33 @@ static void handle_inbox(void) {
                 redraw_region(x0, y0, x1, y1);
                 mouse_draw();
             }
+        } else if (hdr[1] == WM_REQ_SET_SESSION) {
+            struct wm_set_session_request req;
+            req.magic = hdr[0];
+            req.type = hdr[1];
+            int rem = sizeof(req) - 8;
+            if (pipe_avail(g_inbox_rd) < rem) break;
+            if (pipe_read(g_inbox_rd, (char*)&req + 8, rem) != rem) break;
+            /* 只有 init（PID 1）可以切换前台会话。 */
+            if (req.owner_pid != 1) continue;
+            if (g_active_session == req.session_id) continue;
+
+            g_active_session = req.session_id;
+
+            /* 重新选择新会话内最上层的可聚焦窗口。 */
+            g_focus = NULL;
+            for (int i = 0; i < MAX_WINDOWS; i++) {
+                struct window *w = &g_wins[i];
+                if (!w->used || w->minimized || !window_can_focus(w))
+                    continue;
+                if (!window_visible(w)) continue;
+                if (!g_focus || w->z > g_focus->z) g_focus = w;
+            }
+
+            push_window_list();
+            mouse_restore();
+            redraw_region(0, 0, g_W, g_H);
+            mouse_draw();
         } else if (hdr[1] == WM_REQ_PREVIEW) {
             struct wm_preview_request req;
             req.magic = hdr[0];
@@ -1926,10 +1995,12 @@ int main(int argc, char **argv) {
                 if (g_mods & WM_MOD_WIN) {
                     if (ev.code == 'r' || ev.code == 'R' ||
                         ev.code == 'e' || ev.code == 'E')
-                        kt = find_by_kind(WM_KIND_WALLPAPER);
+                        kt = find_by_kind_active(WM_KIND_WALLPAPER);
                 }
                 if (!kt) kt = g_focus;
-                if (!kt) kt = find_by_kind(WM_KIND_WALLPAPER);
+                /* 失去前台会话的窗口不再接收键盘输入。 */
+                if (kt && !window_visible(kt)) kt = NULL;
+                if (!kt) kt = find_by_kind_active(WM_KIND_WALLPAPER);
                 if (kt && kt->event_w >= 0) {
                     send_event(kt, WM_EV_KEY, ev.code, 0, 0, g_mods);
                 }
@@ -2080,6 +2151,12 @@ int main(int argc, char **argv) {
         for (int i = 0; i < MAX_WINDOWS; i++) {
             struct window *w = &g_wins[i];
             if (!w->used) continue;
+            if (!window_visible(w)) {
+                /* 非前台会话的窗口保留内容，但丢弃本拍到合成队列。 */
+                w->last_seen = *w->counter;
+                if (w->shm) shm_clear_pub(w);
+                continue;
+            }
             if (w->minimized) { w->last_seen = *w->counter; shm_clear_pub(w); continue; }
 
             uint32_t c = *w->counter;
@@ -2123,6 +2200,7 @@ int main(int argc, char **argv) {
             for (int j = 0; j < MAX_WINDOWS; j++) {
                 struct window *o = &g_wins[j];
                 if (!o->used || o == w || o->minimized) continue;
+                if (!window_visible(o)) continue;
                 if (layer_of(o) < layer_of(w)) continue;
                 if (layer_of(o) == layer_of(w) && o->z <= w->z) continue;
                 if (o->x >= sx1 || o->x + o->w <= sx0) continue;

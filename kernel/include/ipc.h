@@ -4,8 +4,9 @@
 #include <stdint.h>
 
 /* ---------- 常量 ---------- */
-#define IPC_MAX_PIPES     16
-#define IPC_MAX_HANDLES   8
+#define IPC_MAX_PIPES     24
+/* init 需要同时持有认证通道、登录成功管道以及每个会话的控制管道。 */
+#define IPC_MAX_HANDLES   16
 #define PIPE_BUF_SIZE     4096
 
 /* ---------- handle 类型 ---------- */

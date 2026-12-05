@@ -288,7 +288,7 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
                          int redir_in_pty, int redir_out_pty, int redir_err_pty,
                          uint8_t child_class, uint32_t child_caps,
                          const struct task_cred *cred,
-                         struct login_token *token) {
+                         uint32_t session_id, struct login_token *token) {
     /* 1. 分配所有物理资源，任何一步失败都回滚 */
     struct task *task = (struct task*)pmm_alloc_page();
     if (!task) {
@@ -341,6 +341,7 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
     task->class = child_class;
     task->caps  = child_caps;
     task->wait_deadline = 0;
+    task->session_id = session_id;
 
     /* 初始凭证：内核创建的进程默认 root；spawn 时由父进程/文件
      * setuid 位计算后传入。必须在入就绪队列前完成，避免子进程

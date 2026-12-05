@@ -128,6 +128,8 @@
 #define SYS_AUTH_ISSUE   166   /* (uid,gid,groups_ptr,ngroups) 需 CAP_AUTH_SERVICE */
 #define SYS_TOKEN_GRANT  167   /* (handle,target_pid) 把令牌句柄复制给目标进程 */
 #define SYS_TOKEN_CLOSE  168   /* (handle) */
+#define SYS_SESSION_CREATE 169 /* () 需 root，返回 session_id */
+#define SYS_SESSION_KILL  170  /* (session_id) 需 root，终止会话内所有进程 */
 
 
 
@@ -156,6 +158,7 @@ struct proc_info {
     uint16_t euid;
     uint16_t gid;
     uint16_t egid;
+    uint32_t session_id;
 };
 
 struct proc_stats {

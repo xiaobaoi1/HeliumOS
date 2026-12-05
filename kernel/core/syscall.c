@@ -79,6 +79,10 @@ struct spawn_params {
     uint32_t inherit_count;
     int32_t  inherit_from[SPAWN_INHERIT_MAX];
     int32_t  inherit_to[SPAWN_INHERIT_MAX];
+    /* 登录会话：0 = 继承父进程；仅 root 可指定其他会话 */
+    uint32_t child_session;
+    /* 令牌选择：<0 不继承；0 继承父进程 slot 0；>0 指定父进程槽位 */
+    int32_t  spawn_token;
 };
 
 #define SPAWN_CRED_INHERIT 0xFFFFFFFFu
@@ -519,6 +523,8 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
     uint32_t inherit_count = 0;
     int32_t  inherit_from[SPAWN_INHERIT_MAX];
     int32_t  inherit_to[SPAWN_INHERIT_MAX];
+    uint32_t req_session = 0;
+    int32_t  req_token = 0;      /* 兼容旧调用方：默认继承 slot 0 */
     for (int i = 0; i < SPAWN_INHERIT_MAX; i++) {
         inherit_from[i] = -1;
         inherit_to[i] = -1;
@@ -589,6 +595,10 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
             }
             inherit_count = cnt;
         }
+        if (to_copy >= (uint32_t)(offsetof(struct spawn_params, child_session) + 4))
+            req_session = p.child_session;
+        if (to_copy >= (uint32_t)(offsetof(struct spawn_params, spawn_token) + 4))
+            req_token = p.spawn_token;
     }
 
     /* 权限检查：特权子进程需要 CAP_SPAWN_SYS */
@@ -603,6 +613,14 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
         return EPERM;
     }
 
+    /* 会话归属：跨会话 fork 只允许 root（init）发起，防止进程
+     * 通过伪造 session 字段逃避“注销时清理会话进程”。 */
+    uint32_t child_session = parent->session_id;
+    if (req_session && req_session != parent->session_id) {
+        if (parent->euid != 0) return EPERM;
+        child_session = req_session;
+    }
+
     /* 执行权限（VFS 层检查）；同时取文件属主与 setuid/setgid 位 */
     uint16_t file_uid = 0, file_gid = 0, file_mode = 0;
     int exec_rc = vfs_check_exec(path_buf, &file_uid, &file_gid, &file_mode);
@@ -613,8 +631,16 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
     struct task_cred tc;
     memset(&tc, 0, sizeof(tc));
     struct login_token *inherit_token = NULL;
-    if (parent->token_handles[0].used)
-        inherit_token = parent->token_handles[0].token;
+    if (req_token < 0) {
+        inherit_token = NULL;             /* 显式不继承令牌 */
+    } else if (req_token == 0) {
+        if (parent->token_handles[0].used)
+            inherit_token = parent->token_handles[0].token;
+    } else {
+        if (req_token >= TOKEN_HANDLES_MAX) return EINVAL;
+        inherit_token = token_handle_get(parent, req_token);
+        if (!inherit_token) return EINVAL;
+    }
     if (inherit_token) {
         tc.uid  = inherit_token->uid;
         tc.gid  = inherit_token->gid;
@@ -733,7 +759,7 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
                                      redir_in_pipe, redir_out_pipe, redir_err_pipe,
                                      redir_in_pty, redir_out_pty, redir_err_pty,
                                      (uint8_t)child_class, child_caps, &tc,
-                                     inherit_token);
+                                     child_session, inherit_token);
     if (!child) {
         vmm_free_process_address_space(pgd_child, NULL);
         ret = ENOMEM;
@@ -871,6 +897,7 @@ static int sys_proc_query(uint32_t pid, struct proc_info *user_out) {
     info.euid = t->euid;
     info.gid = t->gid;
     info.egid = t->egid;
+    info.session_id = t->session_id;
     strncpy(info.image, t->image, sizeof(info.image) - 1);
     info.image[sizeof(info.image) - 1] = '\0';
 
@@ -930,6 +957,42 @@ static int sys_token_close(int h) {
     struct task *cur = get_current_task();
     if (!cur) return EINVAL;
     return token_handle_close(cur, h) < 0 ? EINVAL : OK;
+}
+
+/* ========== 登录会话 ========== */
+
+static uint32_t g_next_session_id = 1;
+
+/* 创建会话，返回非 0 session_id。仅 root（init）可调用。 */
+static int sys_session_create(void) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+    if (cur->euid != 0) return EPERM;
+
+    uint32_t id = g_next_session_id++;
+    if (id == 0) id = g_next_session_id++;   /* 0 保留给系统会话 */
+    return (int)id;
+}
+
+/* 结束会话：终止所有属于该会话的进程（含桌面及其子进程）。 */
+static int sys_session_kill(uint32_t sid) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+    if (cur->euid != 0) return EPERM;
+    if (sid == 0) return EINVAL;
+
+    uint32_t pids[128];
+    int n = proc_list(pids, 128);
+    int killed = 0;
+    for (int i = 0; i < n; i++) {
+        struct task *t = proc_find_by_pid(pids[i]);
+        if (!t || t->zombie || t == cur) continue;
+        if (t->session_id != sid) continue;
+        task_terminate(t, 128 + SIGKILL);
+        proc_unref(t);
+        killed++;
+    }
+    return killed;
 }
 
 static int sys_proc_stats(uint32_t pid, struct proc_stats *user_out) {
@@ -1229,6 +1292,12 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_TOKEN_CLOSE:
             ret = sys_token_close((int)arg1);
+            break;
+        case SYS_SESSION_CREATE:
+            ret = sys_session_create();
+            break;
+        case SYS_SESSION_KILL:
+            ret = sys_session_kill(arg1);
             break;
         case SYS_PROC_QUERY:
             ret = sys_proc_query(arg1, (struct proc_info*)arg2);

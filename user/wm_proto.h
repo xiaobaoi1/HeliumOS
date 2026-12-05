@@ -14,7 +14,8 @@
 #define WM_REQ_SET_CURSOR   5
 #define WM_REQ_SET_ALPHA    6
 #define WM_REQ_PREVIEW      7
-#define WM_REQ_MOVE         8
+#define WM_REQ_SET_SESSION  8   /* init 切换前台登录会话 */
+#define WM_REQ_MOVE         9   /* 移动所有者自己的 POPUP */
 
 /* 窗口 kind */
 #define WM_KIND_NORMAL      0
@@ -154,6 +155,15 @@ struct wm_move_request {
     uint32_t owner_pid;
     char     shm_name[16];
     int32_t  x, y;
+};
+
+/* 前台会话切换：只接受 init（pid 1）的请求。session_id=0 表示
+ * 没有前台会话（例如注销后停在登录界面），此时只有系统窗口可见。 */
+struct wm_set_session_request {
+    uint32_t magic;
+    uint32_t type;
+    uint32_t owner_pid;
+    uint32_t session_id;
 };
 
 #endif
