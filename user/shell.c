@@ -1107,6 +1107,43 @@ static int split_by_pipe(char **argv, char ***segs, int max) {
     return n;
 }
 
+/* 外部命令按 PATH 查找。PATH 使用 ';' 分隔（例如
+ * SYS:/SYSTEM/BIN;SYS:/SYSTEM/TOOLS;SYS:/APPS）。 */
+static char g_cmd_path[256];
+
+static const char *resolve_command(const char *cmd) {
+    static const char fallback[] =
+        "SYS:/SYSTEM/BIN;SYS:/SYSTEM/TOOLS;SYS:/APPS;SYS:/SYSTEM/DEV";
+    if (!cmd || !cmd[0]) return cmd;
+    if (strchr(cmd, ':') || cmd[0] == '/' || cmd[0] == '\\')
+        return cmd;
+
+    const char *path = getenv("PATH");
+    if (!path || !path[0]) path = fallback;
+
+    const char *p = path;
+    while (*p) {
+        const char *end = p;
+        while (*end && *end != ';') end++;
+        int dlen = (int)(end - p);
+        while (dlen > 0 && (p[dlen - 1] == '/' || p[dlen - 1] == '\\'))
+            dlen--;
+        if (dlen > 0) {
+            int n = snprintf(g_cmd_path, sizeof(g_cmd_path), "%.*s\\%s",
+                             dlen, p, cmd);
+            if (n > 0 && n < (int)sizeof(g_cmd_path)) {
+                int fd = fs_open(g_cmd_path, FS_O_RDONLY);
+                if (fd >= 0) {
+                    fs_close(fd);
+                    return g_cmd_path;
+                }
+            }
+        }
+        p = (*end == ';') ? end + 1 : end;
+    }
+    return cmd;
+}
+
 /* 执行管道 + 重定向。argv 会被原地修改。 */
 static void run_pipeline(char **argv) {
     char **segs[PIPE_MAX_SEGS];
@@ -1209,7 +1246,7 @@ static void run_pipeline(char **argv) {
             .envp = (uint32_t)environ,
         };
 
-        handles[i] = proc_spawn(segs[i][0], segs[i], &p);
+        handles[i] = proc_spawn(resolve_command(segs[i][0]), segs[i], &p);
         if (handles[i] < 0) {
             set_color(VGA_LIGHT_RED, VGA_BLACK);
             printf("spawn '%s' failed (error %d)\n", segs[i][0], handles[i]);
@@ -1421,7 +1458,7 @@ int main(int _argc, char **_argv) {
             if (argc < 2) {
                 printf("usage: sink <prog>\n");
             } else {
-                int h = proc_spawn(argv[1], argv + 1, &p);
+                int h = proc_spawn(resolve_command(argv[1]), argv + 1, &p);
                 if (h >= 0) {
                     int st; proc_wait(h, &st, 0);
                     proc_close(h);
@@ -1457,7 +1494,7 @@ int main(int _argc, char **_argv) {
                     .flags = 0,
                     .envp = (uint32_t)environ,
                 };
-                int h = proc_spawn(c, argv, &sp);
+                int h = proc_spawn(resolve_command(c), argv, &sp);
                 if (h < 0) {
                     set_color(VGA_LIGHT_RED, VGA_BLACK);
                     printf("spawn '%s' failed (error %d)\n", c, h);

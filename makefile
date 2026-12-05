@@ -151,6 +151,17 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
             media logon authd
 
+# SYS:/ 目录分组。构建镜像时按职责复制，而不是把所有程序摊在根目录。
+SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr
+SYSTEM_TOOLS = cat echo head tail wc grep find hexdump count \
+               ping nc tcpserver http
+SYSTEM_APPS_SOFT = about photos calc netsurf 7zgui media kilo methylate
+SYSTEM_TESTS = test testkill sleeper argtest test_write test_fault test_env \
+               test_mmap test_stack test_dns test_input test_pty \
+               test_namedpipe test_perm test_createwin test_ansi test_raw \
+               test_malloc_loop test_mui_draw test_mui_button test_mui_form \
+               test_dl test_libc test_malloc_big
+
 # 需要 POSIX 兼容层的应用
 PHOTO_PY ?= /mnt/d/Local/Python314/python.exe
 PHOTO_SRCS := $(wildcard user/*.gif user/*.png user/*.jpg user/*.jpeg)
@@ -249,30 +260,42 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	echo "loop 分配: disk=$$DISK_LOOP part=$$PART_LOOP"; \
 	sudo mkfs.vfat -F 32 $$PART_LOOP > /dev/null; \
 	sudo mount $$PART_LOOP /mnt/build; \
-	sudo mkdir -p /mnt/build/boot/grub; \
+	sudo mkdir -p /mnt/build/boot/grub /mnt/build/SYSTEM/BIN /mnt/build/SYSTEM/LIB \
+	    /mnt/build/SYSTEM/FONTS /mnt/build/SYSTEM/CONFIG /mnt/build/SYSTEM/TOOLS \
+	    /mnt/build/SYSTEM/TESTS /mnt/build/SYSTEM/DEV/INCLUDE /mnt/build/SYSTEM/DEV/LIB \
+	    /mnt/build/SYSTEM/DEV/SRC /mnt/build/APPS /mnt/build/SHARE/ICONS \
+	    /mnt/build/SHARE/EXAMPLES /mnt/build/USERS /mnt/build/TMP; \
 	sudo cp $(KERNEL_ELF) /mnt/build/boot/; \
-	sudo cp $(THIRD_PARTY)/fonts/unifont.hex /mnt/build/UNIFONT.HEX; \
-	sudo cp $(THIRD_PARTY)/fonts/unifont-17.0.03.hex /mnt/build/UNIFONT-17.HEX; \
-	for app in $(USER_APPS); do \
-	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/$$app; \
+	sudo cp $(THIRD_PARTY)/fonts/unifont.hex /mnt/build/SYSTEM/FONTS/UNIFONT.HEX; \
+	sudo cp $(THIRD_PARTY)/fonts/unifont-17.0.03.hex /mnt/build/SYSTEM/FONTS/UNIFONT-17.HEX; \
+	for app in $(SYSTEM_APPS); do \
+	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/SYSTEM/BIN/$$app; \
+	done; \
+	for app in $(SYSTEM_TOOLS); do \
+	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/SYSTEM/TOOLS/$$app; \
+	done; \
+	for app in $(SYSTEM_APPS_SOFT); do \
+	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/APPS/$$app; \
+	done; \
+	for app in $(SYSTEM_TESTS); do \
+	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/SYSTEM/TESTS/$$app; \
 	done; \
 	for lib in $(USER_LIBS); do \
-	    sudo cp $(BUILD_DIR)/$$lib.so /mnt/build/$$(echo $$lib | tr a-z A-Z).SO; \
+	    sudo cp $(BUILD_DIR)/$$lib.so /mnt/build/SYSTEM/LIB/$$(echo $$lib | tr a-z A-Z).SO; \
 	done; \
-	sudo cp $(KERNEL_DIR)/kmain.c /mnt/build/kmain.c; \
-	sudo cp user/idle.c /mnt/build/idle.c; \
-	sudo cp user/kilo.c /mnt/build/kilo.c; \
-	sudo cp $(BUILD_DIR)/TCC.ELF /mnt/build/TCC; \
-	sudo mkdir -p /mnt/build/INCLUDE /mnt/build/LIB; \
-	sudo cp -r $(BUILD_DIR)/tcc_sysroot/include/* /mnt/build/INCLUDE/; \
-	sudo cp -r $(BUILD_DIR)/tcc_sysroot/lib/* /mnt/build/LIB/; \
-	sudo cp user/folder.bmp /mnt/build/folder.bmp; \
-	sudo cp user/exec.bmp /mnt/build/exec.bmp; \
-	sudo cp user/background.bmp /mnt/build/background.bmp; \
-        sudo cp user/example.jpg /mnt/build/example.jpg; \
-        sudo cp user/example.gif /mnt/build/example.gif; \
-        sudo cp user/ime_dict.bin /mnt/build/IME.DAT; \
-        sudo sh -c 'echo "int main() { return 42; }" > /mnt/build/test.c'; \
+	sudo cp $(KERNEL_DIR)/kmain.c /mnt/build/SYSTEM/DEV/SRC/KMAIN.C; \
+	sudo cp user/idle.c /mnt/build/SYSTEM/DEV/SRC/IDLE.C; \
+	sudo cp user/kilo.c /mnt/build/SYSTEM/DEV/SRC/KILO.C; \
+	sudo cp $(BUILD_DIR)/TCC.ELF /mnt/build/SYSTEM/DEV/TCC; \
+	sudo cp -r $(BUILD_DIR)/tcc_sysroot/include/* /mnt/build/SYSTEM/DEV/INCLUDE/; \
+	sudo cp -r $(BUILD_DIR)/tcc_sysroot/lib/* /mnt/build/SYSTEM/DEV/LIB/; \
+	sudo cp user/folder.bmp /mnt/build/SHARE/ICONS/FOLDER.BMP; \
+	sudo cp user/exec.bmp /mnt/build/SHARE/ICONS/EXEC.BMP; \
+	sudo cp user/background.bmp /mnt/build/SHARE/BACKGROUND.BMP; \
+	sudo cp user/example.jpg /mnt/build/SHARE/EXAMPLES/EXAMPLE.JPG; \
+	sudo cp user/example.gif /mnt/build/SHARE/EXAMPLES/EXAMPLE.GIF; \
+	sudo cp user/ime_dict.bin /mnt/build/SYSTEM/CONFIG/IME.DAT; \
+	sudo sh -c 'echo "int main() { return 42; }" > /mnt/build/SYSTEM/TESTS/TEST.C'; \
 	echo "set timeout=5" | sudo tee /mnt/build/boot/grub/grub.cfg > /dev/null; \
 	echo "menuentry \"HeliumOS\" {" | sudo tee -a /mnt/build/boot/grub/grub.cfg > /dev/null; \
 	echo "  multiboot2 /boot/kernel.elf" | sudo tee -a /mnt/build/boot/grub/grub.cfg > /dev/null; \

@@ -104,7 +104,7 @@ void create_init_task(struct fat32_volume *vol) {
     snprintf(env_h, sizeof(env_h), "SCREEN_H=%u", fb ? fb->height : 768);
     char *init_env[] = { env_w, env_h, NULL };
 
-    struct task *task = create_task_from_elf(vol, "/INIT", 2, init_env,
+    struct task *task = create_task_from_elf(vol, "/SYSTEM/BIN/INIT", 2, init_env,
                                              CLASS_KERNEL, CAP_ALL);
     if (!task) {
         panic("cannot create init task");
@@ -115,7 +115,8 @@ void create_init_task(struct fat32_volume *vol) {
 /* ---------- 创建 IDLE 进程 ---------- */
 
 void create_idle_task(struct fat32_volume *vol) {
-    struct task *task = create_task_from_elf(vol, "/IDLE", 0, NULL, CLASS_KERNEL, 0);
+    struct task *task = create_task_from_elf(vol, "/SYSTEM/BIN/IDLE", 0, NULL,
+                                             CLASS_KERNEL, 0);
     if (!task) {
         panic("cannot create idle task");
     }

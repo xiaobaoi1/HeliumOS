@@ -10,13 +10,14 @@
  * AUTH —— HeliumOS 认证服务（LSA 雏形）
  *
  * 由 init 在启动时以 root + CAP_AUTH_SERVICE 拉起，独占账户数据库
- * SYS:/USER.DAT 与完整性密钥 SYS:/USER.KEY 的读写。普通进程（包括
+ * SYS:/SYSTEM/CONFIG/USER.DAT 与完整性密钥
+ * SYS:/SYSTEM/CONFIG/USER.KEY 的读写。普通进程（包括
  * 登录界面 LOGON）只能通过匿名管道句柄提交用户名/密码，无法接触
  * 账户库；校验通过后由内核签发登录令牌，进程凭证从令牌派生。
  */
 
-#define CREDENTIAL_PATH "SYS:/USER.DAT"
-#define KEY_PATH        "SYS:/USER.KEY"
+#define CREDENTIAL_PATH "SYS:/SYSTEM/CONFIG/USER.DAT"
+#define KEY_PATH        "SYS:/SYSTEM/CONFIG/USER.KEY"
 
 #define DB_MAGIC   0x43434148u   /* "HACC" 账户表 */
 #define DB_VERSION 3u

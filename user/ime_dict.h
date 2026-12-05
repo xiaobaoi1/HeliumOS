@@ -4,7 +4,7 @@
 /*
  * 拼音词库（由 Windows 中文输入法 ChsPinyin.lex 反编译生成）
  *
- * 词库数据存放在 SYS:/IME.DAT，首次查询时按需 mmap，避免每个 TERM
+ * 词库数据存放在 SYS:/SYSTEM/CONFIG/IME.DAT，首次查询时按需 mmap，避免每个 TERM
  * 进程都加载约 12MB 的二进制块；
  * 共 526238 条“拼音 -> 词”记录，按拼音字典序排列，同音词按词频降序排列。
  *

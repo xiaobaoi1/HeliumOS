@@ -25,7 +25,7 @@
  *
  * 记录按 ino 索引；路径同时保存，便于校验与调试。
  */
-#define VFS_PERM_PATH "SYS:/PERM.DB"
+#define VFS_PERM_PATH "SYS:/SYSTEM/CONFIG/PERM.DB"
 #define VFS_PERM_MAGIC 0x4D525048u   /* "HPRM" */
 #define VFS_PERM_VERSION 1u
 #define VFS_INODE_MAX 512
@@ -33,7 +33,7 @@
 
 struct vfs_inode {
     uint8_t  used;
-    uint8_t  persisted;       /* 是否已写入 SYS:/PERM.DB */
+    uint8_t  persisted;       /* 是否已写入 SYS:/SYSTEM/CONFIG/PERM.DB */
     uint32_t ino;
     char     vol[VOL_NAME_LEN];
     char     path[PATH_MAX_LEN];
@@ -135,9 +135,9 @@ static struct vfs_inode *inode_alloc(void) {
 
 /* 默认权限：旁路文件/凭据文件 0600 root；其余镜像文件 0755 root。 */
 static uint16_t default_mode(const char *volname, const char *path) {
-    if (strcmp(path, "/PERM.DB") == 0 ||
-        strcmp(path, "/USER.DAT") == 0 ||
-        strcmp(path, "/USER.KEY") == 0)
+    if (strcmp(path, "/SYSTEM/CONFIG/PERM.DB") == 0 ||
+        strcmp(path, "/SYSTEM/CONFIG/USER.DAT") == 0 ||
+        strcmp(path, "/SYSTEM/CONFIG/USER.KEY") == 0)
         return 0600;
     if (is_dir_path(volname, path)) return VFS_MODE_DIR_DEFAULT;
     return VFS_MODE_SYS_DEFAULT;
@@ -421,9 +421,9 @@ fd_t vfs_open(const char *path, int flags) {
     fd_t fd = fs_open(path, flags);
     if (fd >= 0 && !exists && (flags & FS_O_CREAT)) {
         uint16_t mode = VFS_MODE_FILE_DEFAULT;
-        if (strcmp(rp.path, "/USER.DAT") == 0 ||
-            strcmp(rp.path, "/USER.KEY") == 0 ||
-            strcmp(rp.path, "/PERM.DB") == 0)
+        if (strcmp(rp.path, "/SYSTEM/CONFIG/USER.DAT") == 0 ||
+            strcmp(rp.path, "/SYSTEM/CONFIG/USER.KEY") == 0 ||
+            strcmp(rp.path, "/SYSTEM/CONFIG/PERM.DB") == 0)
             mode = 0600;
         inode_adopt(rp.vol->name, rp.path, cred.euid, cred.egid, mode);
         perm_save();

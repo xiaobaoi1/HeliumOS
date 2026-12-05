@@ -85,7 +85,7 @@ VFS 对路径操作按以下顺序检查：
 当前 VFS 是 **FAT32 的权限适配层**：
 
 - 数据在 FAT32；
-- inode/uid/gid/mode 在内存缓存和 `SYS:/PERM.DB`；
+- inode/uid/gid/mode 在内存缓存和 `SYS:/SYSTEM/CONFIG/PERM.DB`；
 - 不支持符号链接、硬链接、ACL、完整 POSIX inode 语义；
 - 当前 inode 以 `(volume, normalized path)` 为键，路径变化会影响权限记录的稳定性；
 - `PERM.DB` 是内部实现细节，用户程序不得直接读写。
@@ -97,8 +97,8 @@ VFS 对路径操作按以下顺序检查：
 由 AUTH 独占：
 
 ```text
-SYS:/USER.DAT  账户表 v3，多账户、HMAC 完整性保护
-SYS:/USER.KEY  HMAC 完整性密钥
+SYS:/SYSTEM/CONFIG/USER.DAT  账户表 v3，多账户、HMAC 完整性保护
+SYS:/SYSTEM/CONFIG/USER.KEY  HMAC 完整性密钥
 ```
 
 AUTH 是唯一读取/修改账户库的服务。LOGON 以 `nobody` 运行，只收集凭据，
@@ -115,7 +115,7 @@ fail_count, lock_until, record HMAC
 
 ### 4.2 权限元数据
 
-`SYS:/PERM.DB` 是 VFS 内部旁路文件：
+`SYS:/SYSTEM/CONFIG/PERM.DB` 是 VFS 内部旁路文件：
 
 ```text
 magic/version/count
@@ -240,7 +240,7 @@ inode 号。
 | syscall 编号 | `SYS_*` 自定义 | Linux 数字 ABI |
 | open flags | `FS_O_*` | `O_*` |
 | stat | `SYS_VFS_STAT` + `struct vfs_stat` | `stat` + `struct stat` |
-| 账户库 | `SYS:/USER.DAT` + AUTH | `/etc/passwd` + `/etc/shadow` + PAM |
+| 账户库 | `SYS:/SYSTEM/CONFIG/USER.DAT` + AUTH | `/etc/passwd` + `/etc/shadow` + PAM |
 | 权限元数据 | FAT32 + `PERM.DB` | inode mode/uid/gid |
 | 特权模型 | capabilities + uid/gid + token | uid/gid + capabilities |
 | root 绕过 | `euid==0` | 通常 `CAP_DAC_OVERRIDE` 等 |

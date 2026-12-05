@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
 
     /* 3. MAP_FILE offset 必须页对齐 */
     printf("\n=== MAP_FILE offset test ===\n");
-    int fd = fs_open("SYS:/test.c", FS_O_RDONLY);
+    int fd = fs_open("SYS:/SYSTEM/TESTS/TEST.C", FS_O_RDONLY);
     if (fd >= 0) {
         unsigned int bad = sys_mmap(0, 4096, PROT_READ, MAP_FILE, fd, 1);
         printf("misaligned offset: %d (expect < 0)\n", (int)bad);
@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
         }
         fs_close(fd);
     } else {
-        printf("skip: SYS:/test.c not found\n");
+        printf("skip: SYS:/SYSTEM/TESTS/TEST.C not found\n");
     }
 
     printf("=== done ===\n");

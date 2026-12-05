@@ -5,7 +5,7 @@
 
 int main(void) {
     dprintf(2, "[dl] test 1: basic lib\n");
-    void *h = dlopen("SYS:/LIBMATH.SO", RTLD_NOW);
+    void *h = dlopen("SYS:/SYSTEM/LIB/LIBMATH.SO", RTLD_NOW);
     if (!h) { dprintf(2, "[dl] dlopen failed: %s\n", dlerror()); return 1; }
 
     int (*add)(int, int) = dlsym(h, "add");
@@ -18,7 +18,7 @@ int main(void) {
     dlclose(h);
 
     dprintf(2, "[dl] test 2: dependency chain\n");
-    void *h2 = dlopen("SYS:/LIBMYLIB.SO", RTLD_NOW);
+    void *h2 = dlopen("SYS:/SYSTEM/LIB/LIBMYLIB.SO", RTLD_NOW);
     if (!h2) { dprintf(2, "[dl] dlopen libmylib failed: %s\n", dlerror()); return 1; }
 
     int (*add_twice)(int, int) = dlsym(h2, "add_twice");

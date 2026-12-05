@@ -13,6 +13,8 @@
 #include "desktop_wm.h"
 #include "desktop_fs.h"
 #include "methylui/mui_font.h"
+
+extern char **environ;
 #include "methylui/mui_surface.h"
 #include "methylui/mui_clip.h"
 #include "methylui/mui_list.h"
@@ -744,7 +746,7 @@ static void fm_redraw_scroll(struct fm_win *w) {
 static int exec_elf(const char *path) {
     if (!path || !path[0]) return -1;
 
-    if (strstr(path, "shell") != NULL) {
+    if (strstr(path, "shell") != NULL || strstr(path, "SHELL") != NULL) {
         spawn_term(600, 400, 200, 100);
         return 0;
     }
@@ -757,7 +759,7 @@ static int exec_elf(const char *path) {
         .err_fd = SPAWN_FD_INHERIT,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
         .child_class = CLASS_USER,
         .child_caps = 0,
     };
@@ -810,9 +812,30 @@ static int desktop_run_dialog_command(const char *command) {
         if (snprintf(path, sizeof(path), "SYS:%s", input) >=
             (int)sizeof(path))
             return -1;
-    } else if (snprintf(path, sizeof(path), "SYS:\\%s", input) >=
-               (int)sizeof(path)) {
-        return -1;
+    } else {
+        /* 桌面 Run 对话框也遵循 HeliumOS 的应用搜索目录。 */
+        static const char *const dirs[] = {
+            "SYS:\\SYSTEM\\BIN", "SYS:\\SYSTEM\\TOOLS",
+            "SYS:\\APPS", "SYS:\\SYSTEM\\DEV", NULL
+        };
+        path[0] = '\0';
+        for (int i = 0; dirs[i]; i++) {
+            char candidate[256];
+            if (snprintf(candidate, sizeof(candidate), "%s\\%s",
+                         dirs[i], input) >= (int)sizeof(candidate))
+                continue;
+            int fd = fs_open(candidate, FS_O_RDONLY);
+            if (fd >= 0) {
+                fs_close(fd);
+                strncpy(path, candidate, sizeof(path) - 1);
+                path[sizeof(path) - 1] = '\0';
+                break;
+            }
+        }
+        if (!path[0] &&
+            snprintf(path, sizeof(path), "SYS:\\%s", input) >=
+            (int)sizeof(path))
+            return -1;
     }
     for (char *p = path; *p; p++)
         if (*p == '/') *p = '\\';
@@ -1561,7 +1584,7 @@ static int compile_source_path(const char *src) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    int h = proc_spawn("TCC", argv, &sp);
+    int h = proc_spawn("SYS:/SYSTEM/DEV/TCC", argv, &sp);
     if (h < 0) return 0;
     int st = 0, wr = proc_wait(h, &st, 0);
     proc_close(h);
@@ -2519,7 +2542,7 @@ fail:
 static void ensure_wall_bmp(void) {
     if (g_wall_bmp_state != 0) return;
 
-    if (decode_bmp_to_fullscreen("SYS:/background.bmp",
+    if (decode_bmp_to_fullscreen("SYS:/SHARE/BACKGROUND.BMP",
                                  &g_wall_bmp_cache) == 0) {
         g_wall_bmp_state = 1;
         dprintf(2, "desktop: wallpaper loaded from BMP\n");
@@ -3197,13 +3220,14 @@ static void spawn_term_argv(int cw, int ch, int x, int y,
     struct spawn_params sp = {
         .size = sizeof(sp), .in_fd = SPAWN_FD_INHERIT, .out_fd = SPAWN_FD_INHERIT, .err_fd = SPAWN_FD_INHERIT,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1, .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0, .child_class = CLASS_USER, .child_caps = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
+        .child_class = CLASS_USER, .child_caps = 0,
     };
 
     /* 先 spawn TERM，拿到子进程 pid，再创建 WM 窗口。
      * 否则窗口 owner 是 desktop；desktop 被关闭/重启时
      * cleanup_dead_windows() 会把所有已打开的终端一起清掉。 */
-    int h = proc_spawn("TERM", argv, &sp);
+    int h = proc_spawn("SYS:/SYSTEM/BIN/TERM", argv, &sp);
     if (h < 0) {
         sys_shm_unlink(shm_name);
         pipe_unlink(ev_name);
@@ -3245,7 +3269,7 @@ static void spawn_netsurf(void) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    proc_spawn("NETSURF", argv, &sp);
+    proc_spawn("SYS:/APPS/NETSURF", argv, &sp);
 }
 
 static void spawn_about(void) {
@@ -3260,7 +3284,7 @@ static void spawn_about(void) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    proc_spawn("ABOUT", argv, &sp);
+    proc_spawn("SYS:/APPS/ABOUT", argv, &sp);
 }
 
 static void open_photo_file(const char *path) {
@@ -3272,7 +3296,7 @@ static void open_photo_file(const char *path) {
         .in_pty = -1, .out_pty = -1, .err_pty = -1, .flags = 0, .envp = 0,
         .out_pid = 0, .child_class = CLASS_USER, .child_caps = 0,
     };
-    proc_spawn("PHOTOS", argv, &sp);
+    proc_spawn("SYS:/APPS/PHOTOS", argv, &sp);
 }
 
 static int open_archive_tool(const char *path) {
@@ -3288,7 +3312,7 @@ static int open_archive_tool(const char *path) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    return proc_spawn("7ZGUI", argv, &sp);
+    return proc_spawn("SYS:/APPS/7ZGUI", argv, &sp);
 }
 
 static void open_source_file(const char *path) {
@@ -3301,7 +3325,7 @@ static void open_source_file(const char *path) {
     char title[32];
     snprintf(title, sizeof(title), "Kilo - %s", base);
 
-    char *extra[] = { "KILO", (char*)path, NULL };
+    char *extra[] = { "SYS:/APPS/KILO", (char*)path, NULL };
     spawn_term_argv(640, 480, 160, 80, extra, title);
 }
 

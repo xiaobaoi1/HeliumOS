@@ -2,6 +2,8 @@
 
 权限/凭证相关接口与存储约定见 [permissions.md](permissions.md)。
 
+系统卷 `SYS:/` 的实际运行布局见 [sys_layout.md](sys_layout.md)。
+
 ```text
 kernel/       内核与驱动
 user/         HeliumOS 用户态：libc、应用、UI、资源

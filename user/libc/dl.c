@@ -361,7 +361,7 @@ void *dlopen(const char *path, int mode) {
             if (dyn[i].d_tag == DT_NEEDED) {
                 const char *dep_name = strtab + dyn[i].d_val;
                 char dep_path[64];
-                snprintf(dep_path, sizeof(dep_path), "SYS:/%s", dep_name);
+                snprintf(dep_path, sizeof(dep_path), "SYS:/SYSTEM/LIB/%s", dep_name);
 
                 void *dep = dlopen(dep_path, RTLD_NOW);
                 if (!dep) {
