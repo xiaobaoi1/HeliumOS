@@ -40,11 +40,11 @@ static inline uint64_t tsc_now(void) {
 #define PREVIEW_POPUP_W 192
 #define PREVIEW_POPUP_H 128
 
-#define COL_PANEL      0x2A2A3E
-#define COL_PANEL_FG   0xCCCCCC
-#define COL_MENU_BG    0x2A2A3E
+#define COL_PANEL      0x202020
+#define COL_PANEL_FG   0xE8E8E8
+#define COL_MENU_BG    0x2C2C2C
 #define COL_MENU_FG    0xFFFFFF
-#define COL_MENU_HL    0x3A6EA5
+#define COL_MENU_HL    0x3A3A3A
 
 #define WALL_TOP       0x303A3E
 #define WALL_BOTTOM    0x102140
@@ -2962,8 +2962,11 @@ static void draw_window_items(void) {
     int x = WIN_ITEM_X0;
     for (int i = 0; i < g_win_count; i++) {
         if (x + WIN_ITEM_W > panel_volume_x()) break;
-        unsigned int bg = g_win_list[i].minimized ? 0x1A1A2E : 0x3A4A5E;
+        unsigned int bg = g_win_list[i].minimized ? 0x252525 : 0x2D2D2D;
         gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x, 0, WIN_ITEM_W - 4, PANEL_H, bg);
+        if (!g_win_list[i].minimized)
+            gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x + 6,
+                          PANEL_H - 2, WIN_ITEM_W - 16, 2, 0x4CC2FF);
 
         int ix = x + 4;
         int iy = (PANEL_H - 16) / 2;
@@ -3090,8 +3093,8 @@ static void update_clock(void) {
 #define MENU_STATE_TASKBAR_PREVIEW 7
 static int g_menu_state = MENU_STATE_MAIN;
 
-#define MAIN_MENU_ITEMS 4
-static const char *g_main_labels[MAIN_MENU_ITEMS] = { "\xE7\x94\xB5\xE6\xBA\x90\xE9\x80\x89\xE9\xA1\xB9", "\xE7\xBB\x88\xE7\xAB\xAF", "\xE6\xB5\x8F\xE8\xA7\x88\xE5\x99\xA8", "\xE5\x85\xB3\xE4\xBA\x8E" };
+#define MAIN_MENU_ITEMS 6
+static const char *g_main_labels[MAIN_MENU_ITEMS] = { "\xE7\x94\xB5\xE6\xBA\x90\xE9\x80\x89\xE9\xA1\xB9", "\xE7\xBB\x88\xE7\xAB\xAF", "\xE6\xB5\x8F\xE8\xA7\x88\xE5\x99\xA8", "\xE5\x85\xB3\xE4\xBA\x8E", "\xE8\xAE\xBE\xE7\xBD\xAE", "\xE6\x8E\xA7\xE4\xBB\xB6\xE5\xBA\x93" };
 #define POWER_MENU_ITEMS 5
 /* 锁定 / 注销 / 切换用户 / 重启 / 关机 */
 static const char *g_power_labels[POWER_MENU_ITEMS] = {
@@ -3123,6 +3126,11 @@ static const char *g_context_multi_labels[CONTEXT_MULTI_ITEMS] =
 
 static void draw_menu(int hover) {
     gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, 0, 0, g_menu_w, g_menu_h, COL_MENU_BG);
+    /* WinUI 3 风格边框，避免深色壁纸下菜单边界不可见 */
+    gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, 0, 0, g_menu_w, 1, 0x3D3D3D);
+    gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, 0, g_menu_h - 1, g_menu_w, 1, 0x3D3D3D);
+    gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, 0, 0, 1, g_menu_h, 0x3D3D3D);
+    gfx_fill_rect(g_menu_pixels, g_menu_w, g_menu_h, g_menu_w - 1, 0, 1, g_menu_h, 0x3D3D3D);
 
     if (g_menu_state == MENU_STATE_TASKBAR_PREVIEW) {
         gfx_draw_text(g_menu_pixels, g_menu_w, g_menu_h, 8, 7,
@@ -3310,6 +3318,36 @@ static void spawn_about(void) {
         .child_class = CLASS_USER, .child_caps = 0,
     };
     proc_spawn("SYS:/APPS/ABOUT", argv, &sp);
+}
+
+static void spawn_settings(void) {
+    char *argv[] = { "SETTINGS", NULL };
+    struct spawn_params sp = {
+        .size = sizeof(sp),
+        .in_fd = SPAWN_FD_INHERIT,
+        .out_fd = SPAWN_FD_INHERIT,
+        .err_fd = SPAWN_FD_INHERIT,
+        .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
+        .in_pty = -1, .out_pty = -1, .err_pty = -1,
+        .flags = 0, .envp = 0, .out_pid = 0,
+        .child_class = CLASS_USER, .child_caps = 0,
+    };
+    proc_spawn("SYS:/SYSTEM/BIN/SETTINGS", argv, &sp);
+}
+
+static void spawn_gallery(void) {
+    char *argv[] = { "GALLERY", NULL };
+    struct spawn_params sp = {
+        .size = sizeof(sp),
+        .in_fd = SPAWN_FD_INHERIT,
+        .out_fd = SPAWN_FD_INHERIT,
+        .err_fd = SPAWN_FD_INHERIT,
+        .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
+        .in_pty = -1, .out_pty = -1, .err_pty = -1,
+        .flags = 0, .envp = 0, .out_pid = 0,
+        .child_class = CLASS_USER, .child_caps = 0,
+    };
+    proc_spawn("SYS:/SYSTEM/BIN/GALLERY", argv, &sp);
 }
 
 static void open_photo_file(const char *path) {
@@ -3805,6 +3843,8 @@ static void handle_menu_event(struct wm_event *ev) {
                 else if (item == 1) spawn_term(600, 400, 200, 100);
                 else if (item == 2) spawn_netsurf();
                 else if (item == 3) spawn_about();
+                else if (item == 4) spawn_settings();
+                else if (item == 5) spawn_gallery();
             } else {
                 /* 会话动作通过 init 继承下来的匿名控制管道提交。 */
                 if (item == 0) send_session_action(SESSION_ACT_LOCK);
@@ -3875,7 +3915,11 @@ static void handle_panel_event(struct wm_event *ev) {
     if (ev->type == WM_EV_MOUSE_DOWN && (ev->code & WM_BTN_LEFT)) {
         if (ev->x >= panel_volume_x() &&
             ev->x < g_W - CLOCK_W) {
-            open_volume_menu();
+            /* 托盘：网络图标打开设置，其余区域打开音量 */
+            if (ev->x < panel_volume_x() + 30)
+                spawn_settings();
+            else
+                open_volume_menu();
             return;
         }
         if (ev->x < WIN_ITEM_X0) { open_start_menu(); return; }

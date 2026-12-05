@@ -36,6 +36,7 @@
 #include <audio.h>
 #include <random.h>
 #include <vfs.h>
+#include <virtio_gpu.h>
 
 #define PROT_READ   0x01
 #define PROT_WRITE  0x02
@@ -1010,6 +1011,8 @@ static int sys_thread_create(uint32_t entry, uint32_t stack, uint32_t arg) {
     return (int)t->tid;
 }
 
+
+
 /* 结束会话：终止所有属于该会话的进程（含桌面及其子进程）。 */
 static int sys_session_kill(uint32_t sid) {
     struct task *cur = get_current_task();
@@ -1218,6 +1221,18 @@ static int sys_fb_cursor_sync(void) {
     if (!(cur->caps & CAP_DISPLAY)) return EPERM;
     if (display_get_owner() != cur->pid) return EPERM;
     display_cursor_sync();
+    return OK;
+}
+
+/* 将 WM 合成后的脏矩形提交给 virtio-gpu；VBE 模式下为无操作。 */
+static int sys_fb_flush(uint32_t x0, uint32_t y0, uint32_t packed) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+    if (!(cur->caps & CAP_DISPLAY)) return EPERM;
+    if (display_get_owner() != cur->pid) return EPERM;
+    int x1 = (int)(packed >> 16);
+    int y1 = (int)(packed & 0xFFFF);
+    virtio_gpu_flush_rect((int)x0, (int)y0, x1, y1);
     return OK;
 }
 
@@ -1742,6 +1757,9 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_FB_CURSOR_SYNC:
             ret = sys_fb_cursor_sync();
+            break;
+        case SYS_FB_FLUSH:
+            ret = sys_fb_flush(arg1, arg2, arg3);
             break;
 
 

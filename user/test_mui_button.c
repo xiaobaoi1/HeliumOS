@@ -5,15 +5,15 @@
 #include "methylui/mui.h"
 #include <stdint.h>
 
-struct mui_button {
+struct tm_button {
     struct mui_widget base;
     char label[32];
-    void (*on_click)(struct mui_button *b);
+    void (*on_click)(struct tm_button *b);
 };
 
 static void button_paint(struct mui_widget *w, struct mui_surface *s,
                          int ax, int ay) {
-    struct mui_button *b = (struct mui_button*)w;
+    struct tm_button *b = (struct tm_button*)w;
     unsigned int bg;
     if (w->disabled)     bg = 0x444444;
     else if (w->pressed) bg = 0x1A4A75;
@@ -31,11 +31,11 @@ static void button_paint(struct mui_widget *w, struct mui_surface *s,
 
 static void button_mouse_up(struct mui_widget *w, int x, int y, int btn) {
     (void)x; (void)y; (void)btn;
-    struct mui_button *b = (struct mui_button*)w;
+    struct tm_button *b = (struct tm_button*)w;
     if (b->on_click) b->on_click(b);
 }
 
-static void button_init(struct mui_button *b, int x, int y, int w, int h,
+static void button_init(struct tm_button *b, int x, int y, int w, int h,
                         const char *label) {
     memset(b, 0, sizeof(*b));
     mui_widget_init(&b->base, x, y, w, h);
@@ -45,12 +45,12 @@ static void button_init(struct mui_button *b, int x, int y, int w, int h,
     strncpy(b->label, label, sizeof(b->label) - 1);
 }
 
-static void on_ok(struct mui_button *b) {
+static void on_ok(struct tm_button *b) {
     (void)b;
     dprintf(2, "[mui] OK clicked\n");
 }
 
-static void on_cancel(struct mui_button *b) {
+static void on_cancel(struct tm_button *b) {
     (void)b;
     dprintf(2, "[mui] Cancel clicked\n");
 }
@@ -70,7 +70,7 @@ int main(void) {
     root.dirty = 1;
     ctx.root = &root;
 
-    struct mui_button ok, cancel;
+    struct tm_button ok, cancel;
     button_init(&ok, 30, 80, 100, 32, "OK");
     ok.on_click = on_ok;
 

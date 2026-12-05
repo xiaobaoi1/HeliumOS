@@ -115,6 +115,7 @@ struct dev_event {
 #define SYS_FB_CLAIM      133
 #define SYS_FB_CURSOR_HIDE 134
 #define SYS_FB_CURSOR_SYNC 135
+#define SYS_FB_FLUSH       136
 
 #define SYS_PTY_OPEN    140
 #define SYS_PTY_READ    141
@@ -158,6 +159,7 @@ struct dev_event {
 #define SYS_MEM_INFO      171
 #define SYS_THREAD_CREATE 172
 
+
 struct proc_info {
     unsigned int pid;
     unsigned int creator_pid;
@@ -183,6 +185,7 @@ struct mem_info {
     unsigned int used_kb;
     unsigned int reserved;
 };
+
 
 struct proc_stats {
     unsigned long long cpu_ticks;
@@ -790,6 +793,11 @@ static inline int fb_cursor_hide(void) {
 
 static inline int fb_cursor_sync(void) {
     return __syscall(SYS_FB_CURSOR_SYNC, 0, 0, 0);
+}
+
+static inline int fb_flush_rect(int x0, int y0, int x1, int y1) {
+    return __syscall(SYS_FB_FLUSH, x0, y0,
+                     ((x1 & 0xFFFF) << 16) | (y1 & 0xFFFF));
 }
 
 

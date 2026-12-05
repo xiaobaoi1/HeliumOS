@@ -1,4 +1,5 @@
 #include "methylui/mui_context.h"
+#include "methylui/mui_theme.h"
 #include "methylui/mui_font.h"
 #include "syscall.h"
 #include "string.h"
@@ -7,7 +8,7 @@
 /* 根容器默认背景绘制 */
 static void default_root_paint(struct mui_widget *w, struct mui_surface *s,
                                int ax, int ay) {
-    mui_fill(s, ax, ay, w->w, w->h, 0x1A1A2E);
+    mui_fill(s, ax, ay, w->w, w->h, MUI3_COL_BG);
 }
 
 static void set_focus(struct mui_context *ctx, struct mui_widget *w) {
@@ -41,7 +42,7 @@ int mui_context_init(struct mui_context *ctx,
     ctx->inbox_w = -1;
     ctx->cw = w;
     ctx->ch = h;
-    ctx->bg_color = 0x1A1A2E;
+    ctx->bg_color = MUI3_COL_BG;
 
     strncpy(ctx->shm_name, shm_name, sizeof(ctx->shm_name) - 1);
     strncpy(ctx->ev_name, ev_name, sizeof(ctx->ev_name) - 1);
@@ -83,7 +84,7 @@ int mui_context_init(struct mui_context *ctx,
     req.magic = WM_MAGIC;
     req.type  = WM_REQ_CREATE;
     req.kind  = WM_KIND_NORMAL;
-    req.x = 0; req.y = 0;
+    req.x = 24; req.y = 32;
     req.w = w; req.h = h;
     req.min_w = min_w; req.min_h = min_h;
     req.max_w = max_w; req.max_h = max_h;
@@ -183,6 +184,11 @@ static void dispatch_key(struct mui_context *ctx, int key) {
 }
 
 void mui_context_dispatch(struct mui_context *ctx, struct wm_event *ev) {
+    if (ctx->overlay && ctx->overlay_active && ctx->overlay_active(ctx->overlay)) {
+        if (ctx->overlay_dispatch)
+            ctx->overlay_dispatch(ctx->overlay, ev);
+        return;
+    }
     switch (ev->type) {
         case WM_EV_MOUSE_MOVE:
             dispatch_mouse_move(ctx, ev->x, ev->y);
@@ -202,6 +208,11 @@ void mui_context_dispatch(struct mui_context *ctx, struct wm_event *ev) {
                 ctx->hover = NULL;
             }
             break;
+        case WM_EV_WHEEL: {
+            struct mui_widget *hit = mui_widget_hit_test(ctx->root, ev->x, ev->y);
+            if (hit && hit->on_wheel) hit->on_wheel(hit, (int)ev->code);
+            break;
+        }
         case WM_EV_KEY:
             dispatch_key(ctx, (int)ev->code);
             break;
@@ -224,6 +235,10 @@ void mui_context_paint(struct mui_context *ctx) {
     }
 
     mui_widget_paint(ctx->root, &ctx->surface, 0, 0);
+
+    if (ctx->overlay && ctx->overlay_active && ctx->overlay_active(ctx->overlay) &&
+        ctx->overlay_paint)
+        ctx->overlay_paint(ctx->overlay, &ctx->surface, ctx->cw, ctx->ch);
 
     /* 只要有新的 cur，就尝试发布或合并到 pub */
     if (ctx->hdr->cur_x0 != SHM_DIRTY_EMPTY &&

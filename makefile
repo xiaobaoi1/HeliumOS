@@ -91,6 +91,7 @@ OBJS = $(BUILD_DIR)/start.o \
 	   $(BUILD_DIR)/fb.o \
 	   $(BUILD_DIR)/stdvga.o \
 	   $(BUILD_DIR)/graphic.o \
+	   $(BUILD_DIR)/virtio_gpu.o \
 	   $(BUILD_DIR)/font.o \
 	   $(BUILD_DIR)/display.o \
 	   $(BUILD_DIR)/vga_text.o \
@@ -136,7 +137,10 @@ METHYLUI_OBJS = $(BUILD_DIR)/unicode_font.o \
                 $(BUILD_DIR)/methylui/mui_list.o \
                 $(BUILD_DIR)/methylui/mui_scroll.o \
                 $(BUILD_DIR)/methylui/mui_bmpload.o \
-                $(BUILD_DIR)/methylui/mui_dialog.o
+                $(BUILD_DIR)/methylui/mui_dialog.o \
+                $(BUILD_DIR)/methylui/mui_draw.o \
+                $(BUILD_DIR)/methylui/mui_controls.o \
+                $(BUILD_DIR)/methylui/mui_panels.o
 
 
 SEVENZ_NAMES := 7zAlloc 7zArcIn 7zBuf 7zBuf2 7zCrc 7zCrcOpt 7zDec 7zFile 7zStream \
@@ -152,10 +156,11 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			dhcpclient desktop test_raw kilo test_malloc_loop \
 			grep find hexdump test_mui_draw test_mui_button test_mui_form \
 			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
-            media logon authd devmgr drvprobe test_thread
+            media logon authd devmgr drvprobe test_thread settings gallery
 
 # SYS:/ 目录分组。构建镜像时按职责复制，而不是把所有程序摊在根目录。
-SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr devmgr
+SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr devmgr \
+              settings gallery
 SYSTEM_TOOLS = cat echo head tail wc grep find hexdump count \
                ping nc tcpserver http
 SYSTEM_APPS_SOFT = about photos calc netsurf 7zgui media kilo methylate
@@ -423,7 +428,7 @@ $(BUILD_DIR)/lib%.so: user/lib/lib%.c
 # ---------- 链接 ----------
 
 EXTRA_OBJS_wm      := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
-EXTRA_OBJS_about   := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
+EXTRA_OBJS_about   := $(METHYLUI_OBJS)
 EXTRA_OBJS_photos  := $(BUILD_DIR)/image.o
 EXTRA_OBJS_taskmgr := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
 EXTRA_OBJS_calc    := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/math_lib.o
@@ -434,11 +439,14 @@ EXTRA_OBJS_test_mui_button := $(METHYLUI_OBJS)
 EXTRA_OBJS_test_mui_form := $(METHYLUI_OBJS)
 EXTRA_OBJS_kilo :=
 EXTRA_OBJS_methylate := $(METHYLUI_OBJS)
+EXTRA_OBJS_settings := $(METHYLUI_OBJS)
+EXTRA_OBJS_gallery := $(METHYLUI_OBJS)
 EXTRA_OBJS_term      := $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o \
                         $(BUILD_DIR)/methylui/mui_font.o \
                         $(BUILD_DIR)/methylui/mui_surface.o \
                         $(BUILD_DIR)/methylui/mui_widget.o \
 						$(BUILD_DIR)/methylui/mui_scroll.o \
+                        $(BUILD_DIR)/methylui/mui_draw.o \
                         $(BUILD_DIR)/methylui/mui_textbox.o
 EXTRA_OBJS_7zgui   := $(SEVENZ_OBJS) $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
 

@@ -28,13 +28,13 @@ void mui_list_init(struct mui_list *l, int x, int y, int w, int h, int row_h) {
     l->cursor = -1;
     l->hover = -1;
     l->scrollbar_w = 8;
-    l->bg = 0x1A1A1E;
+    l->bg = 0x202020;
     l->fg = 0xFFFFFF;
-    l->sel_bg = 0x3A6EA5;
-    l->cur_bg = 0x2A3E5A;
-    l->hover_bg = 0x24243A;
-    l->bar_bg = 0x14141A;
-    l->bar_fg = 0x5A5A7E;
+    l->sel_bg = 0x3A3A3A;
+    l->cur_bg = 0x2F2F2F;
+    l->hover_bg = 0x2D2D2D;
+    l->bar_bg = 0x2A2A2A;
+    l->bar_fg = 0x4CC2FF;
 }
 
 void mui_list_clear(struct mui_list *l) {
