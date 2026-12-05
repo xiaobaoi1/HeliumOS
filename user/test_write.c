@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
     /* ---------- 1. 创建 + 写 ---------- */
     section("create + write");
 
-    const char *path = "SYS:/WRTEST.TXT";
+    const char *path = "SYS:/TMP/WRTEST.TXT";
     int fd = fs_open(path, FS_O_WRONLY | FS_O_CREAT);
     check(fd >= 0, "fs_open O_CREAT");
     if (fd < 0) goto done;
@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
     /* ---------- 3. 跨簇写入（3000 字节 > 2 簇） ---------- */
     section("multi-cluster");
 
-    const char *big_path = "SYS:/BIGTEST.BIN";
+    const char *big_path = "SYS:/TMP/BIGTEST.BIN";
     fd = fs_open(big_path, FS_O_WRONLY | FS_O_CREAT);
     check(fd >= 0, "create BIGTEST.BIN");
     if (fd >= 0) {

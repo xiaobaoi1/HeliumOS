@@ -21,7 +21,7 @@
  * 记录按 py 升序、同音按 freq 降序排列。
  */
 
-#define IME_DICT_PATH "SYS:/IME.DAT"
+#define IME_DICT_PATH "SYS:/SYSTEM/CONFIG/IME.DAT"
 
 static const unsigned char *g_dict_base;
 static int g_dict_loaded;

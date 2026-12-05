@@ -22,7 +22,7 @@ static int hexval(char c) {
 
 int ufont_load(void) {
     if (g_ok) return 0;
-    int fd = fs_open("SYS:/UNIFONT-17.HEX", FS_O_RDONLY);
+    int fd = fs_open("SYS:/SYSTEM/FONTS/UNIFONT-17.HEX", FS_O_RDONLY);
     if (fd < 0) return -1;
     g_ptr = (uint8_t**)malloc(UFONT_MAX_CP * sizeof(uint8_t*));
     g_width = (uint8_t*)malloc(UFONT_MAX_CP);

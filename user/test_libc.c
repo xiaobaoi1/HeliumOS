@@ -22,12 +22,12 @@ int main(void) {
     }
 
     dprintf(2, "test: FILE* buffered I/O...\n");
-    FILE *f = fopen("SYS:/TESTFILE.TXT", "w");
+    FILE *f = fopen("SYS:/TMP/TESTFILE.TXT", "w");
     if (!f) { dprintf(2, "  fopen w failed\n"); return 1; }
     fprintf(f, "Hello, %s! The number is %d.\n", "MethylUI", 123);
     fclose(f);
 
-    f = fopen("SYS:/TESTFILE.TXT", "r");
+    f = fopen("SYS:/TMP/TESTFILE.TXT", "r");
     if (!f) { dprintf(2, "  fopen r failed\n"); return 1; }
     char buf[128];
     memset(buf, 0, sizeof(buf));

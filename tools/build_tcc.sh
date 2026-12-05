@@ -3,7 +3,7 @@
 #
 # The host tcc/libtcc objects are built with the host gcc.  The final TCC.ELF
 # is linked with HeliumOS crt0.o/libc.a; target paths are volume-prefixed
-# (SYS:/INCLUDE, SYS:/LIB) because TCC runs inside HeliumOS.
+# (SYS:/SYSTEM/DEV/INCLUDE, SYS:/SYSTEM/DEV/LIB) because TCC runs inside HeliumOS.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,10 +35,10 @@ cat > "$SRC/config.h" <<EOF
 
 #if !(TCC_TARGET_I386 || TCC_TARGET_X86_64 || TCC_TARGET_ARM || TCC_TARGET_ARM64 || TCC_TARGET_RISCV64 || TCC_TARGET_C67)
 #define TCC_TARGET_I386 1
-#define CONFIG_TCC_SYSINCLUDEPATHS "SYS:/INCLUDE"
-#define CONFIG_TCC_LIBPATHS "SYS:/LIB"
-#define CONFIG_TCC_CRTPREFIX "SYS:/LIB"
-#define CONFIG_TCCDIR "SYS:/LIB"
+#define CONFIG_TCC_SYSINCLUDEPATHS "SYS:/SYSTEM/DEV/INCLUDE"
+#define CONFIG_TCC_LIBPATHS "SYS:/SYSTEM/DEV/LIB"
+#define CONFIG_TCC_CRTPREFIX "SYS:/SYSTEM/DEV/LIB"
+#define CONFIG_TCCDIR "SYS:/SYSTEM/DEV/LIB"
 #define CONFIG_TRIPLET "i386-linux-gnu"
 #define CONFIG_OS_RELEASE "helium"
 #endif

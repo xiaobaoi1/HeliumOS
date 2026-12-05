@@ -11,7 +11,8 @@
  * 设计要点：
  *   - FAT32 没有 inode 概念，VFS 在内存中建立 inode 缓存，用
  *     (卷名, 规范化路径) 作为键，并为每个 inode 分配稳定的 ino 号。
- *   - 属主 UID / 属组 GID / rwx 权限位保存在旁路文件 SYS:/PERM.DB，
+ *   - 属主 UID / 属组 GID / rwx 权限位保存在旁路文件
+ *     SYS:/SYSTEM/CONFIG/PERM.DB，
  *     按 ino 索引（记录里同时保存路径，便于重建/调试）。
  *   - 所有权限判断都在本层完成，底层 FS 只负责数据读写。
  */

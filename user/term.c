@@ -39,7 +39,7 @@ static int hexval(char c) {
 }
 
 static int load_unifont(void) {
-    int fd = fs_open("SYS:/UNIFONT-17.HEX", FS_O_RDONLY);
+    int fd = fs_open("SYS:/SYSTEM/FONTS/UNIFONT-17.HEX", FS_O_RDONLY);
     if (fd < 0) return -1;
 
     static char buf[65536];
@@ -927,7 +927,7 @@ static void term_spawn_tab(void) {
     /* 先 spawn 子 TERM，拿到它真正的 pid，再把 owner_pid 填进
      * WM_REQ_CREATE。否则子 tab 的窗口 owner 会指向“父 TERM”，
      * 父 TERM 一退出，cleanup_dead_windows() 会把子 tab 窗口一起销毁。 */
-    int h = proc_spawn("TERM", argv, &sp);
+    int h = proc_spawn("SYS:/SYSTEM/BIN/TERM", argv, &sp);
     if (h < 0) {
         sys_shm_unlink(shm);
         pipe_unlink(ev);
@@ -1030,9 +1030,13 @@ int main(int argc, char **argv) {
 
     pty_set_winsize(g_master, g_cols, g_rows);
 
-    static char *shell_envp[] = {
-        "PATH=SYS:/",
-        "HOME=SYS:/",
+    char home_env[160];
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = "SYS:/USERS";
+    snprintf(home_env, sizeof(home_env), "HOME=%s", home);
+    char *shell_envp[] = {
+        "PATH=SYS:/SYSTEM/BIN;SYS:/SYSTEM/TOOLS;SYS:/APPS;SYS:/SYSTEM/DEV",
+        home_env,
         "TERM=helium",
         NULL,
     };
@@ -1055,7 +1059,7 @@ int main(int argc, char **argv) {
         cmd_argv[cmd_argc] = NULL;
         /* 登录终端：把 init 通过本进程 stdout 继承下来的匿名管道
          * 写端句柄再继承给 LOGON 的 stderr（没有名字，无法伪造）。 */
-        if (strcmp(argv[5], "SYS:/LOGON") == 0) {
+        if (strcmp(argv[5], "SYS:/SYSTEM/BIN/LOGON") == 0) {
             char initpid_arg[32];
             snprintf(initpid_arg, sizeof(initpid_arg), "INITPID=%u",
                      (unsigned int)proc_getppid());
@@ -1075,7 +1079,7 @@ int main(int argc, char **argv) {
         }
         sh = proc_spawn(argv[5], cmd_argv, &sp);
     } else {
-        sh = proc_spawn("SHELL", NULL, &sp);
+        sh = proc_spawn("SYS:/SYSTEM/BIN/SHELL", NULL, &sp);
     }
     dprintf(2, "term: cols=%d rows=%d ch=%d\n", g_cols, g_rows, g_ch);
     if (sh < 0) { dprintf(2, "term: spawn %s %d\n", argc >= 6 ? argv[5] : "SHELL", sh); return 1; }
@@ -1197,7 +1201,7 @@ int main(int argc, char **argv) {
             } else if (ev.type == WM_EV_NEW_TAB) {
                 term_spawn_tab();
             } else if (ev.type == WM_EV_CLOSE_REQUEST) {
-                if (argc >= 6 && strcmp(argv[5], "SYS:/LOGON") == 0) {
+                if (argc >= 6 && strcmp(argv[5], "SYS:/SYSTEM/BIN/LOGON") == 0) {
                     int status = 0;
                     proc_kill(sh, SIGTERM);
                     if (proc_wait(sh, &status, 100) != 0) {

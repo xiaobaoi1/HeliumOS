@@ -230,8 +230,8 @@ static void test_fs(void) {
     section("filesystem");
 
     /* 1. 打开已知文件 */
-    int fd = fs_open("SYS:/SHELL", FS_O_RDONLY);
-    check(fd >= 0, "fs_open SYS:/SHELL");
+    int fd = fs_open("SYS:/SYSTEM/BIN/SHELL", FS_O_RDONLY);
+    check(fd >= 0, "fs_open SYS:/SYSTEM/BIN/SHELL");
 
     if (fd >= 0) {
         /* ELF magic */
@@ -367,7 +367,7 @@ static void test_ptr_bounds(void) {
           "kernel ptr rejected");
 
     /* 合法路径仍能工作 */
-    int fd = fs_open("SYS:/SHELL", FS_O_RDONLY);
+    int fd = fs_open("SYS:/SYSTEM/BIN/SHELL", FS_O_RDONLY);
     check(fd >= 0, "valid path still works");
     if (fd >= 0) fs_close(fd);
 }
@@ -440,7 +440,7 @@ static void test_spawn_errors(void) {
 static void test_fs_boundaries(void) {
     section("fs boundaries");
 
-    int fd = fs_open("SYS:/SHELL", FS_O_RDONLY);
+    int fd = fs_open("SYS:/SYSTEM/BIN/SHELL", FS_O_RDONLY);
     check(fd >= 0, "fs_open SHELL");
     if (fd < 0) return;
 
@@ -499,8 +499,8 @@ static void test_fs_boundaries(void) {
 static void test_multi_open(void) {
     section("multiple opens");
 
-    int fd1 = fs_open("SYS:/SHELL", FS_O_RDONLY);
-    int fd2 = fs_open("SYS:/SHELL", FS_O_RDONLY);
+    int fd1 = fs_open("SYS:/SYSTEM/BIN/SHELL", FS_O_RDONLY);
+    int fd2 = fs_open("SYS:/SYSTEM/BIN/SHELL", FS_O_RDONLY);
     check(fd1 >= 0 && fd2 >= 0, "two opens same file");
     check(fd1 != fd2, "fd1 != fd2");
 
@@ -529,7 +529,7 @@ static void test_multi_open(void) {
     int fds[16];
     int ok_count = 0;
     for (int i = 0; i < 16; i++) {
-        fds[i] = fs_open("SYS:/SHELL", FS_O_RDONLY);
+        fds[i] = fs_open("SYS:/SYSTEM/BIN/SHELL", FS_O_RDONLY);
         if (fds[i] >= 0) ok_count++;
     }
     check_eq(ok_count, 16, "open 16 handles simultaneously");
@@ -756,7 +756,7 @@ static void test_slot_null(void) {
     };
 
     /* 用 TEST 自己，但 stdout 丢弃——屏幕上不应有输出 */
-    int h = proc_spawn("SYS:/TESTKILL", NULL, &r);
+    int h = proc_spawn("SYS:/SYSTEM/TESTS/TESTKILL", NULL, &r);
     check(h >= 0, "spawn with stdout=NULL");
 
     if (h >= 0) {
@@ -773,7 +773,7 @@ static void test_slot_null(void) {
 static void test_spawn_old_params(void) {
     section("old spawn_params defaults");
 
-    const char *path = "SYS:/SPAWN_OLD.TXT";
+    const char *path = "SYS:/TMP/SPAWN_OLD.TXT";
     int fd = fs_open(path, FS_O_WRONLY | FS_O_CREAT | FS_O_TRUNC);
     if (fd != 0) {
         printf("  [SKIP] first fs handle is %d, need 0\n", fd);
@@ -788,7 +788,7 @@ static void test_spawn_old_params(void) {
     } old = { sizeof(old), SPAWN_FD_INHERIT };
 
     char *argv[] = { "ECHO", "SPW", NULL };
-    int h = proc_spawn("SYS:/ECHO", argv, (struct spawn_params *)&old);
+    int h = proc_spawn("SYS:/SYSTEM/TOOLS/ECHO", argv, (struct spawn_params *)&old);
     if (h < 0) {
         printf("  [SKIP] cannot spawn ECHO: %d\n", h);
         fs_close(fd);

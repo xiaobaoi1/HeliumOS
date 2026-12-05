@@ -56,7 +56,8 @@ static int spawn_login_window(unsigned int screen_w, unsigned int screen_h,
     snprintf(width, sizeof(width), "%u", screen_w);
     snprintf(height, sizeof(height), "%u", screen_h);
     char *term_argv[] = {
-        "TERM", shm_name, width, height, ev_name, "SYS:/LOGON",
+        "TERM", shm_name, width, height, ev_name,
+        "SYS:/SYSTEM/BIN/LOGON",
         "AUTH=1", NULL
     };
     struct spawn_params sp;
@@ -77,7 +78,7 @@ static int spawn_login_window(unsigned int screen_w, unsigned int screen_h,
     sp.inherit_to[0]   = AUTH_TERM_REQ_HANDLE;
     sp.inherit_from[1] = g_auth_rep_rd;
     sp.inherit_to[1]   = AUTH_TERM_REP_HANDLE;
-    int h = proc_spawn("SYS:/TERM", term_argv, &sp);
+    int h = proc_spawn("SYS:/SYSTEM/BIN/TERM", term_argv, &sp);
     /* 句柄已复制进子进程，init 关闭自己的写端引用。 */
     pipe_close(success_wr);
     if (h < 0) {
@@ -183,7 +184,7 @@ struct session {
     char env_user[48];
     char env_home[128];
     char env_desk[160];
-    char *envp[6];
+    char *envp[7];
 };
 
 static struct session g_sessions[SESSION_MAX];
@@ -270,6 +271,9 @@ static int session_start_desktop(struct session *s) {
         s->ctl_wr = fds[1];
     }
 
+    static const char session_path[] =
+        "PATH=SYS:/SYSTEM/BIN;SYS:/SYSTEM/TOOLS;SYS:/APPS;SYS:/SYSTEM/DEV";
+
     snprintf(s->env_user, sizeof(s->env_user), "USER=%s", s->username);
     snprintf(s->env_home, sizeof(s->env_home), "HOME=SYS:/USERS/%s",
              s->username);
@@ -280,7 +284,8 @@ static int session_start_desktop(struct session *s) {
     s->envp[2] = s->env_user;
     s->envp[3] = s->env_home;
     s->envp[4] = s->env_desk;
-    s->envp[5] = NULL;
+    s->envp[5] = (char*)session_path;
+    s->envp[6] = NULL;
 
     char *desk_argv[] = { "DESKTOP", NULL };
     struct spawn_params sp;
@@ -300,7 +305,7 @@ static int session_start_desktop(struct session *s) {
     sp.inherit_from[0] = s->ctl_wr;
     sp.inherit_to[0] = SESSION_CTL_HANDLE;
 
-    int h = proc_spawn("SYS:/DESKTOP", desk_argv, &sp);
+    int h = proc_spawn("SYS:/SYSTEM/BIN/DESKTOP", desk_argv, &sp);
     s->desk_h = h;
     dprintf(2, "init: session %u desktop handle=%d uid=%u gid=%u\n",
             s->id, h, s->uid, s->gid);
@@ -460,7 +465,7 @@ static int spawn_auth_service(int req_rd, int rep_wr) {
     sp.inherit_to[0]   = AUTH_REQ_HANDLE;
     sp.inherit_from[1] = rep_wr;
     sp.inherit_to[1]   = AUTH_REP_HANDLE;
-    return proc_spawn("SYS:/AUTHD", auth_argv, &sp);
+    return proc_spawn("SYS:/SYSTEM/BIN/AUTHD", auth_argv, &sp);
 }
 
 int main(int argc, char **argv) {
@@ -505,10 +510,10 @@ int main(int argc, char **argv) {
     snprintf(g_env_h, sizeof(g_env_h), "SCREEN_H=%u", screen_h);
 
     /* WM 必须先启动并 claim fb/input；DHCP 属于系统会话。 */
-    wm_h = spawn_system_service("SYS:/WM", wm_argv, NULL,
+    wm_h = spawn_system_service("SYS:/SYSTEM/BIN/WM", wm_argv, NULL,
                                 CLASS_SERVICE, CAP_DISPLAY | CAP_MMIO);
     dprintf(2, "init: WM handle=%d\n", wm_h);
-    dhcp_h = spawn_system_service("SYS:/DHCPCLIENT", dhcp_argv, NULL,
+    dhcp_h = spawn_system_service("SYS:/SYSTEM/BIN/DHCPCLIENT", dhcp_argv, NULL,
                                   CLASS_SERVICE, 0);
     dprintf(2, "init: DHCP client handle=%d\n", dhcp_h);
     sys_sleep_ms(100);
@@ -530,7 +535,7 @@ int main(int argc, char **argv) {
 
         /* WM 监督；重启后恢复前台会话过滤。 */
         if (wm_h < 0) {
-            wm_h = spawn_system_service("SYS:/WM", wm_argv, NULL,
+            wm_h = spawn_system_service("SYS:/SYSTEM/BIN/WM", wm_argv, NULL,
                                         CLASS_SERVICE, CAP_DISPLAY | CAP_MMIO);
             if (wm_h >= 0) {
                 sys_sleep_ms(100);
@@ -541,7 +546,7 @@ int main(int argc, char **argv) {
         } else if (proc_wait(wm_h, &status, 5) == OK) {
             proc_close(wm_h);
             dprintf(2, "init: WM exited status=%d, restart\n", status);
-            wm_h = spawn_system_service("SYS:/WM", wm_argv, NULL,
+            wm_h = spawn_system_service("SYS:/SYSTEM/BIN/WM", wm_argv, NULL,
                                         CLASS_SERVICE, CAP_DISPLAY | CAP_MMIO);
             if (wm_h >= 0) {
                 sys_sleep_ms(100);
