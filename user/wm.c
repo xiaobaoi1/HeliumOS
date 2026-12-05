@@ -22,6 +22,27 @@ static unsigned int  g_W, g_H, g_pitch_px;
 static struct window *g_dragging = NULL;
 static int g_no_present = 0;
 
+/* virtio-gpu 脏区：一次循环内合并后统一提交。 */
+static int g_flush_x0 = 1, g_flush_y0 = 1;
+static int g_flush_x1 = 0, g_flush_y1 = 0;
+
+static void mark_flush(int x0, int y0, int x1, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)g_W) x1 = (int)g_W;
+    if (y1 > (int)g_H) y1 = (int)g_H;
+    if (x1 <= x0 || y1 <= y0) return;
+    if (g_flush_x1 <= g_flush_x0) {
+        g_flush_x0 = x0; g_flush_y0 = y0;
+        g_flush_x1 = x1; g_flush_y1 = y1;
+    } else {
+        if (x0 < g_flush_x0) g_flush_x0 = x0;
+        if (y0 < g_flush_y0) g_flush_y0 = y0;
+        if (x1 > g_flush_x1) g_flush_x1 = x1;
+        if (y1 > g_flush_y1) g_flush_y1 = y1;
+    }
+}
+
 static int g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1;
 
 static void set_clip(int x0, int y0, int x1, int y1) {
@@ -70,6 +91,7 @@ static void blit_back_to_fb(int x0, int y0, int x1, int y1) {
         unsigned int *dst = g_fb   + y * g_pitch_px + x0;
         memcpy(dst, src, (x1 - x0) * 4);
     }
+    mark_flush(x0, y0, x1, y1);
 }
 
 /* ==================== 窗口 ==================== */
@@ -657,6 +679,8 @@ static int mouse_intersects_rect(int x0, int y0, int x1, int y1) {
  * 合成后 mouse_draw 把光标重新叠上去。 */
 static void mouse_restore(void) {
     if (mouse_prev_x < 0) return;
+    mark_flush(mouse_prev_x, mouse_prev_y,
+               mouse_prev_x + CUR_W, mouse_prev_y + CUR_H);
     for (int j = 0; j < CUR_H; j++) {
         int py = mouse_prev_y + j;
         if (py < 0 || py >= (int)g_H) continue;
@@ -671,6 +695,7 @@ static void mouse_restore(void) {
 }
 
 static void mouse_draw(void) {
+    mark_flush(mouse_x, mouse_y, mouse_x + CUR_W, mouse_y + CUR_H);
     for (int j = 0; j < CUR_H; j++) {
         unsigned short row = cursor_bits[j];
         int py = mouse_y + j;
@@ -2238,6 +2263,12 @@ int main(int argc, char **argv) {
         }
 
         if (mouse_hidden) mouse_draw();
+
+        if (g_flush_x1 > g_flush_x0 && g_flush_y1 > g_flush_y0) {
+            fb_flush_rect(g_flush_x0, g_flush_y0, g_flush_x1, g_flush_y1);
+            g_flush_x0 = g_flush_y0 = 1;
+            g_flush_x1 = g_flush_y1 = 0;
+        }
 
         static int check_cnt = 0;
         if (++check_cnt >= 100) {

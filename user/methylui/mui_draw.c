@@ -230,12 +230,6 @@ void mui_draw_icon(struct mui_surface *s, int x, int y, int size,
     case MUI_ICON_RESTORE:
         IP(3, 5, 8, 1); IP(3, 5, 1, 8); IP(10, 5, 1, 8);
         IP(3, 12, 8, 1); IP(7, 2, 6, 1); IP(12, 2, 1, 7); break;
-    case MUI_ICON_WIFI:
-        IA(8, 13, 5, 2); IA(8, 13, 8, 2); IA(8, 13, 11, 2);
-        IC(8, 13, 1); break;
-    case MUI_ICON_WIFI_OFF:
-        IA(8, 13, 5, 2); IA(8, 13, 8, 2); IC(8, 13, 1);
-        IL(3, 3, 13, 13); break;
     case MUI_ICON_LOCK:
         mui_draw_rrect(s, x + 3, y + 7, 10, 8, 2, rgb);
         IR(8, 7, 4, 2);

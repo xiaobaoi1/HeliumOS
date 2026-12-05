@@ -36,7 +36,7 @@
 #include <io.h>
 #include <net_sock.h>
 #include <tcp.h>
-#include <wlan.h>
+#include <virtio_gpu.h>
 #include <kmap.h>
 #include <fb.h>
 #include <mouse.h>
@@ -240,6 +240,7 @@ void kmain(uint32_t magic, uint32_t addr) {
 
     pci_init();
     graphic_init();
+    virtio_gpu_init();       /* 优先使用 virtio-gpu 扫描输出 */
     audio_init();
     ata_init();
     devtree_poll();          /* 记录初始 blockdev 树状态 */
@@ -254,7 +255,6 @@ void kmain(uint32_t magic, uint32_t addr) {
     net_proto_init();
     net_sock_init();
     tcp_init();
-    wlan_init();
 
     /* 枚举所有块设备分区（MBR/GPT），先建立 FAT32 候选，
      * 再用 SYSTEM/VERSION + SYSTEM/BIN/INIT 识别 SYS。

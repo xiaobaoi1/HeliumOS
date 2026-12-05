@@ -36,7 +36,7 @@ static void on_settings(struct mui_button *b) {
     mui_infobar_set(&g_info,
                     r >= 0 ? MUI_INFO_SUCCESS : MUI_INFO_ERROR,
                     r >= 0 ? "已打开设置" : "无法打开设置",
-                    r >= 0 ? "可以通过 Wi-Fi 页面连接无线网络。"
+                    r >= 0 ? "可以在个性化页面调整主题与强调色。"
                            : "请确认 SYS:/SYSTEM/BIN/SETTINGS 存在。");
     g_root.dirty = 1;
 }
@@ -76,7 +76,7 @@ static void root_paint(struct mui_widget *w, struct mui_surface *s,
     const char *lines[4] = {
         "内核：32-bit x86 · 多线程线程组 · FAT32/VFS · WM 图形服务",
         "界面：MethylUI 3 —— WinUI 3 控件全部本地实现",
-        "网络：rtl8139 / e1000 + 虚拟 WLAN（支持密码连接）",
+        "网络：rtl8139 / e1000 以太网",
         "开发者：xiaobaoi1 · WBX110822",
     };
     for (int i = 0; i < 4; i++)

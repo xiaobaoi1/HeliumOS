@@ -87,11 +87,11 @@ OBJS = $(BUILD_DIR)/start.o \
 	   $(BUILD_DIR)/net_proto.o \
 	   $(BUILD_DIR)/net_sock.o \
 	   $(BUILD_DIR)/tcp.o \
-	   $(BUILD_DIR)/wlan.o \
 	   $(BUILD_DIR)/kmap.o \
 	   $(BUILD_DIR)/fb.o \
 	   $(BUILD_DIR)/stdvga.o \
 	   $(BUILD_DIR)/graphic.o \
+	   $(BUILD_DIR)/virtio_gpu.o \
 	   $(BUILD_DIR)/font.o \
 	   $(BUILD_DIR)/display.o \
 	   $(BUILD_DIR)/vga_text.o \

@@ -36,7 +36,7 @@
 #include <audio.h>
 #include <random.h>
 #include <vfs.h>
-#include <wlan.h>
+#include <virtio_gpu.h>
 
 #define PROT_READ   0x01
 #define PROT_WRITE  0x02
@@ -1011,45 +1011,7 @@ static int sys_thread_create(uint32_t entry, uint32_t stack, uint32_t arg) {
     return (int)t->tid;
 }
 
-/* ========== 虚拟 WLAN 系统调用 ========== */
 
-static int sys_wlan_scan(struct wlan_ap_info *out, int max) {
-    if (!out || max <= 0) return EINVAL;
-    if (max > WLAN_MAX_APS) max = WLAN_MAX_APS;
-    if (check_user_range((uint32_t)out,
-                         sizeof(struct wlan_ap_info) * (uint32_t)max) < 0)
-        return EFAULT;
-    struct wlan_ap_info tmp[WLAN_MAX_APS];
-    int n = wlan_scan(tmp, max);
-    if (n > 0 && copy_to_user((uint32_t)out, tmp,
-                              sizeof(struct wlan_ap_info) * (uint32_t)n) < 0)
-        return EFAULT;
-    return n;
-}
-
-static int sys_wlan_connect(uint32_t ssid_user, uint32_t pass_user) {
-    char ssid[WLAN_SSID_MAX + 1];
-    char pass[WLAN_PASS_MAX + 1];
-    if (strncpy_from_user(ssid, (const char *)ssid_user, sizeof(ssid)) < 0)
-        return EFAULT;
-    pass[0] = '\0';
-    if (pass_user) {
-        if (strncpy_from_user(pass, (const char *)pass_user,
-                              sizeof(pass)) < 0)
-            return EFAULT;
-    }
-    return wlan_connect(ssid, pass);
-}
-
-static int sys_wlan_status(struct wlan_status *out) {
-    if (!out) return EINVAL;
-    if (check_user_range((uint32_t)out, sizeof(struct wlan_status)) < 0)
-        return EFAULT;
-    struct wlan_status st;
-    wlan_get_status(&st);
-    if (copy_to_user((uint32_t)out, &st, sizeof(st)) < 0) return EFAULT;
-    return OK;
-}
 
 /* 结束会话：终止所有属于该会话的进程（含桌面及其子进程）。 */
 static int sys_session_kill(uint32_t sid) {
@@ -1262,6 +1224,18 @@ static int sys_fb_cursor_sync(void) {
     return OK;
 }
 
+/* 将 WM 合成后的脏矩形提交给 virtio-gpu；VBE 模式下为无操作。 */
+static int sys_fb_flush(uint32_t x0, uint32_t y0, uint32_t packed) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+    if (!(cur->caps & CAP_DISPLAY)) return EPERM;
+    if (display_get_owner() != cur->pid) return EPERM;
+    int x1 = (int)(packed >> 16);
+    int y1 = (int)(packed & 0xFFFF);
+    virtio_gpu_flush_rect((int)x0, (int)y0, x1, y1);
+    return OK;
+}
+
 /* 查询 fd 是否可读。当前只支持 fd = 0。
  * 返回：> 0 可读字节数（估计），0 不可读，< 0 错误。 */
 static int sys_fd_avail(int fd) {
@@ -1381,25 +1355,6 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_THREAD_CREATE:
             ret = sys_thread_create(arg1, arg2, arg3);
-            break;
-        case SYS_WLAN_SCAN:
-            ret = sys_wlan_scan((struct wlan_ap_info *)arg1, (int)arg2);
-            break;
-        case SYS_WLAN_CONNECT:
-            ret = sys_wlan_connect(arg1, arg2);
-            break;
-        case SYS_WLAN_DISCONNECT:
-            ret = wlan_disconnect();
-            break;
-        case SYS_WLAN_STATUS:
-            ret = sys_wlan_status((struct wlan_status *)arg1);
-            break;
-        case SYS_WLAN_SET_ENABLED:
-            wlan_set_enabled((int)arg1);
-            ret = OK;
-            break;
-        case SYS_WLAN_ENABLED:
-            ret = wlan_is_enabled();
             break;
         case SYS_PROC_QUERY:
             ret = sys_proc_query(arg1, (struct proc_info*)arg2);
@@ -1802,6 +1757,9 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_FB_CURSOR_SYNC:
             ret = sys_fb_cursor_sync();
+            break;
+        case SYS_FB_FLUSH:
+            ret = sys_fb_flush(arg1, arg2, arg3);
             break;
 
 

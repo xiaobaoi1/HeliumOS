@@ -40,17 +40,22 @@ static void button_paint(struct mui_widget *w, struct mui_surface *s,
     int iw = b->icon ? 16 + 8 : 0;
     int x = ax + (w->w - tw - iw) / 2;
     int ty = ay + (w->h - MUI_FONT_H) / 2;
+
+    /* 焦点框必须在文字之前绘制：mui_draw_rframe 会填充内部，
+     * 若放在文字之后会把强调按钮的文字擦掉（按下获得焦点时消失）。 */
+    if (w->focused && b->style != MUI_BTN_HYPERLINK) {
+        mui_draw_rframe(s, ax + 2, ay + 2, w->w - 4, w->h - 4,
+                        MUI3_RADIUS_SM, MUI3_COL_ACCENT, bg);
+    }
+
     if (b->icon) {
         mui_draw_icon(s, x, ay + (w->h - 16) / 2, 16, fg, b->icon);
         x += iw;
     }
     mui_text(s, x, ty, b->text, fg, bg);
-    if (b->style == MUI_BTN_HYPERLINK && w->hover) {
+    if (b->style == MUI_BTN_HYPERLINK &&
+        (w->hover || w->focused)) {
         mui_fill(s, x, ty + MUI_FONT_H, tw, 1, fg);
-    }
-    if (w->focused) {
-        mui_draw_rframe(s, ax + 2, ay + 2, w->w - 4, w->h - 4,
-                        MUI3_RADIUS_SM, MUI3_COL_ACCENT, bg);
     }
 }
 

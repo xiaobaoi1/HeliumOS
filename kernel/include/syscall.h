@@ -90,6 +90,7 @@
 #define SYS_FB_CLAIM      133
 #define SYS_FB_CURSOR_HIDE 134
 #define SYS_FB_CURSOR_SYNC 135
+#define SYS_FB_FLUSH      136  /* (x0,y0, (x1<<16)|y1) 提交脏区到 GPU */
 
 /* ========== pty (140~149) ========== */
 #define SYS_PTY_OPEN    140
@@ -137,14 +138,6 @@
 #define SYS_BLOCK_INFO    178  /* (id, struct block_info*) */
 #define SYS_BLOCK_READ    179  /* (id,lba,count,buf) root only */
 #define SYS_BLOCK_WRITE   180  /* (id,lba,count,buf) root only */
-
-/* ========== 虚拟 WLAN (181~) ========== */
-#define SYS_WLAN_SCAN        181  /* (struct wlan_ap_info*, max) */
-#define SYS_WLAN_CONNECT     182  /* (ssid, password) */
-#define SYS_WLAN_DISCONNECT  183  /* () */
-#define SYS_WLAN_STATUS      184  /* (struct wlan_status*) */
-#define SYS_WLAN_SET_ENABLED 185  /* (on) */
-#define SYS_WLAN_ENABLED     186  /* () */
 
 
 

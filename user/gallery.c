@@ -503,7 +503,7 @@ int main(void) {
                      "同步");
     mui_listview_add(&g_list, MUI_ICON_FILE, "README.md", "2 KB", "本地");
     mui_listview_add(&g_list, MUI_ICON_DISK, "系统盘", "64 MB", "FAT32");
-    mui_listview_add(&g_list, MUI_ICON_GLOBE, "网络", "已连接", "WPA2");
+    mui_listview_add(&g_list, MUI_ICON_GLOBE, "网络", "已连接", "以太网");
     g_list.on_select = on_list_sel;
     mui_widget_add_child(&g_page[2], &g_list.base);
 
