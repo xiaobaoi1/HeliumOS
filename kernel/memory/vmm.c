@@ -137,6 +137,73 @@ uint32_t vmm_get_phys(uint32_t *pgd, uint32_t virt) {
     return (pte & 0xFFFFF000) + (virt & 0xFFF);
 }
 
+/* ---------- 地址空间引用计数（多线程共享 pgd） ---------- */
+#define VMM_AS_MAX 64
+struct vmm_as {
+    uint8_t      used;
+    uint32_t    *pgd;
+    struct vma  *vma;
+    int          refs;
+};
+static struct vmm_as g_as[VMM_AS_MAX];
+
+static struct vmm_as *as_find(uint32_t *pgd) {
+    for (int i = 0; i < VMM_AS_MAX; i++)
+        if (g_as[i].used && g_as[i].pgd == pgd) return &g_as[i];
+    return NULL;
+}
+
+static struct vmm_as *as_alloc(uint32_t *pgd, struct vma *vma, int refs) {
+    for (int i = 0; i < VMM_AS_MAX; i++) {
+        if (g_as[i].used) continue;
+        g_as[i].used = 1;
+        g_as[i].pgd = pgd;
+        g_as[i].vma = vma;
+        g_as[i].refs = refs;
+        return &g_as[i];
+    }
+    return NULL;
+}
+
+void vmm_as_register(uint32_t *pgd, struct vma *vma) {
+    if (!pgd) return;
+    struct vmm_as *as = as_find(pgd);
+    if (as) {
+        as->refs++;
+        as->vma = vma;
+        return;
+    }
+    as_alloc(pgd, vma, 1);
+}
+
+void vmm_as_update(uint32_t *pgd, struct vma *vma) {
+    struct vmm_as *as = as_find(pgd);
+    if (as) as->vma = vma;
+}
+
+int vmm_as_ref(uint32_t *pgd) {
+    if (!pgd) return -1;
+    struct vmm_as *as = as_find(pgd);
+    if (as) { as->refs++; return 0; }
+    /* 未登记（异常路径）：按两个引用登记，避免提前释放。 */
+    return as_alloc(pgd, NULL, 2) ? 0 : -1;
+}
+
+int vmm_as_release(uint32_t *pgd, struct vma **vma_out) {
+    if (vma_out) *vma_out = NULL;
+    if (!pgd) return 1;
+    struct vmm_as *as = as_find(pgd);
+    if (!as) return 1;
+    as->refs--;
+    if (as->refs > 0) return 0;
+    if (vma_out) *vma_out = as->vma;
+    as->used = 0;
+    as->pgd = NULL;
+    as->vma = NULL;
+    as->refs = 0;
+    return 1;
+}
+
 uint32_t vmm_count_user_pages(uint32_t *pgd) {
     if (!pgd) return 0;
 

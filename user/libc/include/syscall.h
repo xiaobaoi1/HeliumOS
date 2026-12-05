@@ -132,6 +132,8 @@
 #define SYS_TOKEN_CLOSE  168
 #define SYS_SESSION_CREATE 169
 #define SYS_SESSION_KILL  170
+#define SYS_MEM_INFO      171
+#define SYS_THREAD_CREATE 172
 
 struct proc_info {
     unsigned int pid;
@@ -147,6 +149,16 @@ struct proc_info {
     unsigned short gid;
     unsigned short egid;
     unsigned int   session_id;
+    unsigned int   tgid;
+    unsigned int   tid;
+    unsigned int   thread_count;
+};
+
+struct mem_info {
+    unsigned int total_kb;
+    unsigned int free_kb;
+    unsigned int used_kb;
+    unsigned int reserved;
 };
 
 struct proc_stats {
@@ -674,6 +686,15 @@ static inline int sys_session_create(void) {
 
 static inline int sys_session_kill(unsigned int session_id) {
     return __syscall(SYS_SESSION_KILL, (int)session_id, 0, 0);
+}
+
+static inline int sys_mem_info(struct mem_info *out) {
+    return __syscall(SYS_MEM_INFO, (int)out, 0, 0);
+}
+
+static inline int thread_create(void (*entry)(void *), void *stack_top,
+                                void *arg) {
+    return __syscall(SYS_THREAD_CREATE, (int)entry, (int)stack_top, (int)arg);
 }
 
 /* 设备 */

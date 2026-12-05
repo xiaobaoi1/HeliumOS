@@ -39,6 +39,9 @@ struct task *proc_find_by_pid(uint32_t pid);
 /* 列出所有非 zombie 进程的 pid。返回实际数量。 */
 int          proc_list(uint32_t *pids, int max);
 
+/* 统计某个线程组（tgid）内的任务数量（含组长）。 */
+uint32_t     proc_count_threads(uint32_t tgid);
+
 /* ---------- 句柄 ---------- */
 proc_handle_t proc_handle_alloc(struct task *target, uint8_t access);
 struct task  *proc_handle_deref(proc_handle_t h, uint8_t need_access);
