@@ -19,11 +19,20 @@ DEVMGR -> SYS_DEV_POLL / SYS_DEV_EVENT
 SYSTEM/DRIVERS 驱动清单扫描
 ```
 
+已经支持最小用户态驱动加载：
+
+```text
+DEVMGR 扫描 SYSTEM/DRIVERS/*.INI
+按 class/bus 匹配 EVENT_ADD
+启动 manifest 指定的 ELF
+传递 device id / blockdev id / bus / name
+```
+
 尚未完成：
 
 ```text
-用户态驱动加载/启动
-DEVMGR 规则匹配
+真实硬件 MMIO/IRQ/DMA 资源授权
+驱动隔离与撤销
 热插拔后自动挂载/卸载卷
 USB 总线
 PCIe hotplug
@@ -99,6 +108,66 @@ devmgr: ADD id=1 class=1 bus=AHCI name=ata0
 
 ```text
 SYS:/SYSTEM/DRIVERS
+```
+
+示例 manifest：
+
+```ini
+name=drvprobe
+path=DRVPROBE.ELF
+class=1
+bus=2
+```
+
+- `class=1` 表示 block；
+- `bus=2` 表示 AHCI；
+- `path` 必须是系统驱动目录内的 ELF。
+
+DEVMGR 启动驱动时传递：
+
+```text
+--id <devtree id>
+--class <class>
+--bus <bus>
+--block <blockdev id>
+--name <device name>
+```
+
+## 用户态 block ABI
+
+新增 syscall：
+
+```text
+SYS_BLOCK_INFO  173
+SYS_BLOCK_READ  174   root only
+SYS_BLOCK_WRITE 175   root only
+```
+
+用户态接口：
+
+```c
+struct block_info {
+    uint32_t id;
+    uint32_t sector_size;
+    uint64_t sector_count;
+    char name[24];
+};
+
+block_info(id, &info);
+block_read(id, lba, count, buf);
+block_write(id, lba, count, buf);
+```
+
+示例驱动 `user/drvprobe.c` 读取 `ata0` 的 block info 和第一个扇区，
+QEMU 验证日志：
+
+```text
+devmgr: manifest 'drvprobe' ...
+devmgr: ADD ... bd=1 name=ata0
+devmgr: launch drvprobe ... handle=0
+drvprobe: block_info=0
+drvprobe: block_read=0 magic=eb63
+drvprobe: done
 ```
 
 AHCI `rescan` 会：

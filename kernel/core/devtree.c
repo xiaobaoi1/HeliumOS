@@ -23,6 +23,7 @@ static void push_event(uint32_t type, struct devtree_node *node) {
     e->id = node ? node->id : 0;
     e->class_id = node ? node->class_id : 0;
     e->bus = node ? node->bus : 0;
+    e->blockdev_id = (node && node->block) ? node->block->id : 0;
     if (node) strncpy(e->name, node->name, sizeof(e->name) - 1);
     g_event_head = next;
 }

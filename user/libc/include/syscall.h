@@ -50,12 +50,23 @@
 #define SYS_DEV_CLOSE     55
 #define SYS_DEV_POLL      171  /* 设备树/热插拔轮询 */
 #define SYS_DEV_EVENT     172  /* 取一个设备事件 */
+#define SYS_BLOCK_INFO    173  /* (id, struct block_info*) */
+#define SYS_BLOCK_READ    174  /* (id,lba,count,buf) root only */
+#define SYS_BLOCK_WRITE   175  /* (id,lba,count,buf) root only */
+
+struct block_info {
+    uint32_t id;
+    uint32_t sector_size;
+    uint64_t sector_count;
+    char     name[24];
+};
 
 struct dev_event {
     uint32_t type;
     uint32_t id;
     uint32_t class_id;
     uint32_t bus;
+    uint32_t blockdev_id;
     char     name[24];
 };
 
@@ -711,6 +722,22 @@ static inline int sys_dev_poll(void) {
 
 static inline int dev_event_poll(struct dev_event *ev) {
     return __syscall(SYS_DEV_EVENT, (int)ev, 0, 0);
+}
+
+static inline int block_info(uint32_t id, struct block_info *out) {
+    return __syscall(SYS_BLOCK_INFO, (int)id, (int)out, 0);
+}
+
+static inline int block_read(uint32_t id, uint32_t lba, uint32_t count,
+                             void *buf) {
+    return __syscall5(SYS_BLOCK_READ, (int)id, (int)lba, (int)count,
+                      (int)buf, 0);
+}
+
+static inline int block_write(uint32_t id, uint32_t lba, uint32_t count,
+                              const void *buf) {
+    return __syscall5(SYS_BLOCK_WRITE, (int)id, (int)lba, (int)count,
+                      (int)buf, 0);
 }
 
 

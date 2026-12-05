@@ -151,13 +151,14 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			dhcpclient desktop test_raw kilo test_malloc_loop \
 			grep find hexdump test_mui_draw test_mui_button test_mui_form \
 			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
-            media logon authd devmgr
+            media logon authd devmgr drvprobe
 
 # SYS:/ 目录分组。构建镜像时按职责复制，而不是把所有程序摊在根目录。
 SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr devmgr
 SYSTEM_TOOLS = cat echo head tail wc grep find hexdump count \
                ping nc tcpserver http
 SYSTEM_APPS_SOFT = about photos calc netsurf 7zgui media kilo methylate
+DRIVER_APPS = drvprobe
 SYSTEM_TESTS = test testkill sleeper argtest test_write test_fault test_env \
                test_mmap test_stack test_dns test_input test_pty \
                test_namedpipe test_perm test_createwin test_ansi test_raw \
@@ -282,6 +283,10 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	for app in $(SYSTEM_TESTS); do \
 	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/SYSTEM/TESTS/$$app; \
 	done; \
+	for app in $(DRIVER_APPS); do \
+	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/SYSTEM/DRIVERS/$$app.ELF; \
+	done; \
+	sudo cp user/drivers/DRIVER.INI /mnt/build/SYSTEM/DRIVERS/DRIVER.INI; \
 	for lib in $(USER_LIBS); do \
 	    sudo cp $(BUILD_DIR)/$$lib.so /mnt/build/SYSTEM/LIB/$$(echo $$lib | tr a-z A-Z).SO; \
 	done; \

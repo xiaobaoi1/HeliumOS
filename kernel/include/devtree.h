@@ -33,6 +33,7 @@ struct devtree_event {
     uint32_t id;
     uint32_t class_id;
     uint32_t bus;
+    uint32_t blockdev_id;
     char name[24];
 };
 

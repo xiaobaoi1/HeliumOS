@@ -24,6 +24,13 @@ struct blockdev {
     char name[24];
 };
 
+struct block_info {
+    uint32_t id;
+    uint32_t sector_size;
+    uint64_t sector_count;
+    char     name[24];
+};
+
 void blockdev_init(void);
 
 /* 返回 >=0 的 blockdev id；失败返回负错误码。 */
