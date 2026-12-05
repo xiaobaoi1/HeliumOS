@@ -90,19 +90,22 @@ int volmgr_poll(void) {
     return mounted;
 }
 
-void volmgr_remove_block(struct blockdev *bd) {
-    if (!bd) return;
+int volmgr_remove_block(struct blockdev *bd) {
+    if (!bd) return EINVAL;
     struct volume *list[VOL_MAX];
     int n = volume_list(list, VOL_MAX);
+    int result = OK;
     for (int i = 0; i < n; i++) {
         struct volume *v = list[i];
         if (v->blockdev_id != bd->id) continue;
         if (strcmp(v->name, "SYS") == 0) {
             kprintf("[VOLMGR] refusing to remove SYS on bd=%u\n", bd->id);
+            result = EBUSY;
             continue;
         }
         kprintf("[VOLMGR] unmount '%s' bd=%u lba=%u\n",
                 v->name, bd->id, v->start_lba);
         volume_unregister(v);
     }
+    return result;
 }

@@ -1,6 +1,7 @@
 #include <fs.h>
 #include <fat32.h>
 #include <task.h>
+#include <proc.h>
 #include <path.h>
 #include <errno.h>
 #include <printf.h>
@@ -327,6 +328,23 @@ int fs_rename(const char *old_path, const char *new_path) {
 }
 
 /* ---------- 释放所有句柄 ---------- */
+void fs_invalidate_volume(struct volume *vol) {
+    if (!vol) return;
+    uint32_t pids[128];
+    int n = proc_list(pids, 128);
+    for (int i = 0; i < n; i++) {
+        struct task *t = proc_find_by_pid(pids[i]);
+        if (!t) continue;
+        for (int h = 0; h < FS_MAX_HANDLES; h++) {
+            if (t->fs_handles[h].used &&
+                t->fs_handles[h].vol == vol) {
+                t->fs_handles[h].used = 0;
+                t->fs_handles[h].vol = NULL;
+            }
+        }
+    }
+}
+
 void fs_release_all(struct task *task) {
     if (!task) return;
     for (int i = 0; i < FS_MAX_HANDLES; i++) {

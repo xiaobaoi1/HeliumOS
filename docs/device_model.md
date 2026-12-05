@@ -35,6 +35,8 @@ DEVMGR 扫描 SYSTEM/DRIVERS/*.INI
 新 FAT32 分区自动注册为 A:/B:...
 已有卷通过底层设备指针去重
 SYS 卷不会被当作可移动卷卸载
+可移动卷卸载时使所有进程的打开句柄失效
+FAT32 挂载槽在卸载后复用
 ```
 
 尚未完成：
@@ -42,7 +44,6 @@ SYS 卷不会被当作可移动卷卸载
 ```text
 真实硬件 MMIO/IRQ/DMA 资源授权
 驱动隔离与撤销
-可移动卷卸载和 open-handle 失效处理
 USB 总线
 PCIe hotplug
 内核模块加载器
@@ -189,9 +190,10 @@ AHCI `rescan` 会：
 
 - 新 blockdev 会被 VOLMGR 扫描分区并自动挂载 FAT32 卷；
 - 已有卷用底层设备指针去重，避免 `ata_rescan` 重建 blockdev id 后重复挂载；
-- SYS 卷不会被当作可移动卷卸载；
-- 可移动卷的卸载和 open-handle 失效处理仍未完成；
-- 移除正在使用的块设备时，上层 IO 可能返回错误，必须由后续 VOLMGR/DEVMGR 处理。
+- SYS 卷不会被当作可移动卷卸载；如果 SYS 所在块设备被移除，ATA rescan 会拒绝销毁该块设备并记录错误；
+- 可移动卷卸载时，`volume_unregister()` 先遍历所有任务，把指向该卷的
+  `fs_handles` 置为失效，再调用 `fat32_unmount()` 释放挂载槽；
+- 卸载后再次插入同类型介质可以复用 FAT32 挂载槽，不会因为历史挂载次数耗尽槽位。
 
 ## 后续接口
 

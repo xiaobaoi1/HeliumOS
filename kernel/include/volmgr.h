@@ -7,6 +7,7 @@
 int volmgr_poll(void);
 
 /* 设备移除前注销不再存在的卷。SYS 不会被热移除。 */
-void volmgr_remove_block(struct blockdev *bd);
+/* 返回 OK；SYS 卷拒绝卸载时返回 EBUSY。 */
+int volmgr_remove_block(struct blockdev *bd);
 
 #endif

@@ -1,4 +1,5 @@
 #include <volume.h>
+#include <fs.h>
 #include <errno.h>
 #include <string.h>
 #include <printf.h>
@@ -117,6 +118,10 @@ void volume_set_default(struct volume *vol) {
 
 int volume_unregister(struct volume *vol) {
     if (!vol || !vol->used) return ENOENT;
+    /* 先让所有打开该卷的句柄失效，再释放卷槽位。 */
+    fs_invalidate_volume(vol);
+    if (vol->fs_type == VOL_FS_FAT32 && vol->fs_private)
+        fat32_unmount((struct fat32_volume*)vol->fs_private);
     if (default_volume == vol) default_volume = NULL;
     vol->used = 0;
     vol->name[0] = '\0';

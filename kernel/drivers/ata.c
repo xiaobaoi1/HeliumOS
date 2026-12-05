@@ -7,6 +7,8 @@
 #include <ahci.h>
 #include <blockdev.h>
 #include <devtree.h>
+#include <volmgr.h>
+#include <errno.h>
 
 
 static struct ata_device g_devices[ATA_MAX_DEVICES];
@@ -15,7 +17,7 @@ static int g_count = 0;
 static int g_ata_mode = ATA_MODE_PIO;
 
 static void ata_register_blockdevs(void);
-static void ata_unregister_blockdevs(void);
+static int ata_unregister_blockdevs(void);
 
 int ata_get_mode(void) { return g_ata_mode; }
 
@@ -316,20 +318,30 @@ static void ata_register_blockdevs(void) {
     }
 }
 
-static void ata_unregister_blockdevs(void) {
+static int ata_unregister_blockdevs(void) {
+    int blocked = 0;
     for (int i = 0; i < g_count; i++) {
         struct blockdev *bd = blockdev_get_by_priv(&g_devices[i]);
         if (!bd) continue;
+        if (volmgr_remove_block(bd) == EBUSY) {
+            kprintf("[ATA] keeping SYS blockdev %s attached\n", bd->name);
+            blocked = 1;
+            continue;
+        }
         devtree_remove_block(bd);
         blockdev_unregister(bd->id, &g_devices[i]);
     }
+    return blocked ? -1 : 0;
 }
 
 int ata_rescan(void) {
     if (g_ata_mode != ATA_MODE_AHCI) return 0;
     if (!ahci_ready()) return 0;
 
-    ata_unregister_blockdevs();
+    if (ata_unregister_blockdevs() < 0) {
+        kprintf("[ATA] rescan blocked: system volume is still attached\n");
+        return -1;
+    }
     g_count = 0;
     for (int i = 0; i < ahci_device_count() && g_count < ATA_MAX_DEVICES; i++) {
         int port = ahci_get_port(i);
