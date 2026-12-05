@@ -12,6 +12,9 @@ struct mui_textbox {
     int  cursor;
     int  scroll;              /* 水平滚动偏移（字符数） */
 
+    int  password;            /* 1 = 以 * 显示 */
+    char placeholder[64];
+
     unsigned int bg;
     unsigned int fg;
     unsigned int border;
@@ -19,6 +22,8 @@ struct mui_textbox {
 };
 
 void mui_textbox_init(struct mui_textbox *t, int x, int y, int w);
+void mui_textbox_set_password(struct mui_textbox *t, int on);
+void mui_textbox_set_placeholder(struct mui_textbox *t, const char *text);
 
 const char *mui_textbox_get_text(struct mui_textbox *t);
 void mui_textbox_set_text(struct mui_textbox *t, const char *text);

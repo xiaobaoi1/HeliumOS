@@ -315,19 +315,19 @@ static void draw_title_text(struct window *w);
 
 /* ---------- 三按钮 ---------- */
 
-static void draw_ctrl_minimize(int bx, int by) {
-    fill_rect_buf(g_back, bx, by, CTRL_BTN_SIZE, CTRL_BTN_SIZE, COL_BORDER);
+static void draw_ctrl_minimize(int bx, int by, unsigned int bg) {
+    fill_rect_buf(g_back, bx, by, CTRL_BTN_SIZE, CTRL_BTN_SIZE, bg);
     for (int i = 0; i < 8; i++)
-        put_pixel_buf(g_back, bx + 4 + i, by + 8, 0x000000);
+        put_pixel_buf(g_back, bx + 4 + i, by + 8, 0xD8D8D8);
 }
 
-static void draw_ctrl_maximize(int bx, int by) {
-    fill_rect_buf(g_back, bx, by, CTRL_BTN_SIZE, CTRL_BTN_SIZE, COL_BORDER);
+static void draw_ctrl_maximize(int bx, int by, unsigned int bg) {
+    fill_rect_buf(g_back, bx, by, CTRL_BTN_SIZE, CTRL_BTN_SIZE, bg);
     for (int i = 0; i < 8; i++) {
-        put_pixel_buf(g_back, bx + 4 + i, by + 4, 0x000000);
-        put_pixel_buf(g_back, bx + 4 + i, by + 12, 0x000000);
-        put_pixel_buf(g_back, bx + 4, by + 4 + i, 0x000000);
-        put_pixel_buf(g_back, bx + 12, by + 4 + i, 0x000000);
+        put_pixel_buf(g_back, bx + 4 + i, by + 4, 0xD8D8D8);
+        put_pixel_buf(g_back, bx + 4 + i, by + 12, 0xD8D8D8);
+        put_pixel_buf(g_back, bx + 4, by + 4 + i, 0xD8D8D8);
+        put_pixel_buf(g_back, bx + 12, by + 4 + i, 0xD8D8D8);
     }
 }
 
@@ -449,9 +449,11 @@ static void draw_tab_bar(struct window *w) {
 static void render_win_frame(struct window *w) {
     if (w->kind != WM_KIND_NORMAL) return;
 
-    fill_rect_buf(g_back, w->x + 4, w->y + 4, w->w, w->h, 0x000000);
-    fill_rect_buf(g_back, w->x, w->y, w->w, TITLE_H, COL_TITLE);
-    fill_rect_buf(g_back, w->x, w->y, w->w, BORDER, COL_BORDER);
+    unsigned int title_bg = (w == g_focus) ? COL_TITLE : COL_TITLE_INACTIVE;
+    fill_rect_buf(g_back, w->x + 4, w->y + 5, w->w, w->h, 0x000000);
+    fill_rect_buf(g_back, w->x, w->y, w->w, TITLE_H, title_bg);
+    fill_rect_buf(g_back, w->x, w->y, w->w, 1, 0x3A3A3A);
+    fill_rect_buf(g_back, w->x, w->y + TITLE_H - 1, w->w, 1, 0x2A2A2A);
     fill_rect_buf(g_back, w->x, w->y + w->h - BORDER, w->w, BORDER, COL_BORDER);
     fill_rect_buf(g_back, w->x, w->y, BORDER, w->h, COL_BORDER);
     fill_rect_buf(g_back, w->x + w->w - BORDER, w->y, BORDER, w->h, COL_BORDER);
@@ -470,8 +472,8 @@ static void render_win_frame(struct window *w) {
 
     unsigned int close_col = (w == g_focus) ? COL_CLOSE_HL : COL_CLOSE;
 
-    draw_ctrl_minimize(bx_min, by);
-    draw_ctrl_maximize(bx_max, by);
+    draw_ctrl_minimize(bx_min, by, title_bg);
+    draw_ctrl_maximize(bx_max, by, title_bg);
     draw_ctrl_close(bx_close, by, close_col);
 }
 
@@ -496,7 +498,9 @@ static void draw_title_text(struct window *w) {
                 for (int j = 0; j < gw; j++) {
                     int bit = gw == 16 ? (g[r*2 + (j>>3)] & (0x80 >> (j&7)))
                                        : (g[r] & (0x80 >> j));
-                    if (bit) put_pixel_buf(g_back, tx + j, ty + r, COL_TITLE_FG);
+                    if (bit) put_pixel_buf(g_back, tx + j, ty + r,
+                                           (w == g_focus) ? COL_TITLE_FG
+                                                          : COL_TITLE_FG_INACTIVE);
                 }
             }
         }

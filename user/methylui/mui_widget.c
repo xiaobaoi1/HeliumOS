@@ -29,6 +29,7 @@ void mui_widget_init(struct mui_widget *widget, int x, int y, int width, int hei
     widget->on_focus_in = NULL;
     widget->on_focus_out = NULL;
     widget->on_key = NULL;
+    widget->on_wheel = NULL;
 }
 
 void mui_widget_add_child(struct mui_widget *parent, struct mui_widget *child) {

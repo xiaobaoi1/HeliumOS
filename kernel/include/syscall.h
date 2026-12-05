@@ -133,6 +133,14 @@
 #define SYS_MEM_INFO      171  /* (struct mem_info*) 物理内存统计 */
 #define SYS_THREAD_CREATE 172  /* (entry,stack_top,arg) 在线程组内创建线程 */
 
+/* ========== 虚拟 WLAN (173~) ========== */
+#define SYS_WLAN_SCAN        173  /* (struct wlan_ap_info*, max) */
+#define SYS_WLAN_CONNECT     174  /* (ssid, password) */
+#define SYS_WLAN_DISCONNECT  175  /* () */
+#define SYS_WLAN_STATUS      176  /* (struct wlan_status*) */
+#define SYS_WLAN_SET_ENABLED 177  /* (on) */
+#define SYS_WLAN_ENABLED     178  /* () */
+
 
 
 

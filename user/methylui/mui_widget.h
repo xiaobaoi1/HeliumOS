@@ -11,6 +11,7 @@ typedef void (*mui_mouse_fn)(struct mui_widget *w, int x, int y, int btn);
 typedef void (*mui_mouse_move_fn)(struct mui_widget *w, int x, int y);
 typedef void (*mui_widget_fn)(struct mui_widget *w);
 typedef void (*mui_key_fn)(struct mui_widget *w, int key);
+typedef void (*mui_wheel_fn)(struct mui_widget *w, int delta);
 
 struct mui_widget {
     int x, y, w, h;              /* 相对父容器 */
@@ -40,6 +41,7 @@ struct mui_widget {
     mui_widget_fn     on_focus_in;
     mui_widget_fn     on_focus_out;
     mui_key_fn        on_key;
+    mui_wheel_fn      on_wheel;
 };
 
 void mui_widget_init(struct mui_widget *widget, int x, int y, int width, int height);

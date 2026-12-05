@@ -27,6 +27,13 @@ struct mui_context {
     int close_requested;
     /* 返回 0 允许关闭，非 0 拒绝。NULL 表示总是允许。 */
     int (*on_close)(struct mui_context *ctx);
+
+    /* 覆盖层（ContentDialog / TeachingTip / MenuFlyout 等）。
+     * overlay_active 非 0 时输入只派发给 overlay；paint 在控件树之后。 */
+    void *overlay;
+    int (*overlay_active)(void *overlay);
+    int (*overlay_paint)(void *overlay, struct mui_surface *s, int cw, int ch);
+    int (*overlay_dispatch)(void *overlay, struct wm_event *ev);
 };
 
 int  mui_context_init(struct mui_context *ctx,

@@ -36,6 +36,7 @@
 #include <io.h>
 #include <net_sock.h>
 #include <tcp.h>
+#include <wlan.h>
 #include <kmap.h>
 #include <fb.h>
 #include <mouse.h>
@@ -217,6 +218,7 @@ void kmain(uint32_t magic, uint32_t addr) {
     net_proto_init();
     net_sock_init();
     tcp_init();
+    wlan_init();
 
     /* 遍历所有 ATA 设备的所有 MBR 主分区，尝试挂载 FAT32。
      * 第一个成功的是 SYS，其余按 A/B/C... 编号。 */

@@ -135,6 +135,14 @@
 #define SYS_MEM_INFO      171
 #define SYS_THREAD_CREATE 172
 
+/* 虚拟 WLAN */
+#define SYS_WLAN_SCAN        173
+#define SYS_WLAN_CONNECT     174
+#define SYS_WLAN_DISCONNECT  175
+#define SYS_WLAN_STATUS      176
+#define SYS_WLAN_SET_ENABLED 177
+#define SYS_WLAN_ENABLED     178
+
 struct proc_info {
     unsigned int pid;
     unsigned int creator_pid;
@@ -159,6 +167,30 @@ struct mem_info {
     unsigned int free_kb;
     unsigned int used_kb;
     unsigned int reserved;
+};
+
+/* 虚拟 WLAN（与内核 wlan.h 布局一致） */
+struct wlan_ap_info {
+    char          ssid[33];
+    unsigned char secured;
+    unsigned char connected;
+    signed char   signal;
+    unsigned char channel;
+    char          security[12];
+    unsigned char reserved[3];
+};
+
+struct wlan_status {
+    unsigned int  connected;
+    char          ssid[33];
+    unsigned char secured;
+    signed char   signal;
+    unsigned char reserved[2];
+    char          security[12];
+    unsigned int  ip_be;
+    unsigned int  gateway_be;
+    unsigned int  dns_be;
+    unsigned int  reserved2;
 };
 
 struct proc_stats {
@@ -695,6 +727,26 @@ static inline int sys_mem_info(struct mem_info *out) {
 static inline int thread_create(void (*entry)(void *), void *stack_top,
                                 void *arg) {
     return __syscall(SYS_THREAD_CREATE, (int)entry, (int)stack_top, (int)arg);
+}
+
+/* ---------- 虚拟 WLAN ---------- */
+static inline int sys_wlan_scan(struct wlan_ap_info *out, int max) {
+    return __syscall(SYS_WLAN_SCAN, (int)out, max, 0);
+}
+static inline int sys_wlan_connect(const char *ssid, const char *password) {
+    return __syscall(SYS_WLAN_CONNECT, (int)ssid, (int)password, 0);
+}
+static inline int sys_wlan_disconnect(void) {
+    return __syscall(SYS_WLAN_DISCONNECT, 0, 0, 0);
+}
+static inline int sys_wlan_status(struct wlan_status *out) {
+    return __syscall(SYS_WLAN_STATUS, (int)out, 0, 0);
+}
+static inline int sys_wlan_set_enabled(int on) {
+    return __syscall(SYS_WLAN_SET_ENABLED, on, 0, 0);
+}
+static inline int sys_wlan_enabled(void) {
+    return __syscall(SYS_WLAN_ENABLED, 0, 0, 0);
 }
 
 /* 设备 */

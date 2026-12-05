@@ -1,9 +1,11 @@
 #include "methylui/mui_textbox.h"
+#include "methylui/mui_theme.h"
+#include "methylui/mui_draw.h"
 #include "string.h"
 #include "unicode_font.h"
 #include "methylui/mui_font.h"
 
-#define TXT_PAD_X 4
+#define TXT_PAD_X 10
 
 static int utf8_prev_boundary(const char *s, int pos) {
     if (pos <= 0) return 0;
@@ -37,38 +39,54 @@ static void textbox_paint(struct mui_widget *w, struct mui_surface *s,
                           int ax, int ay) {
     struct mui_textbox *t = (struct mui_textbox*)w;
 
-    mui_fill(s, ax, ay, w->w, w->h, t->bg);
     unsigned int bc = w->focused ? t->focus_border : t->border;
-    mui_border(s, ax, ay, w->w, w->h, bc);
+    mui_draw_rframe(s, ax, ay, w->w, w->h, MUI3_RADIUS_SM, bc, t->bg);
+    if (w->focused) {
+        mui_fill(s, ax + 8, ay + w->h - 2, w->w - 16, 2,
+                 MUI3_COL_ACCENT);
+    }
 
     int inner = w->w - TXT_PAD_X * 2;
     int tx = ax + TXT_PAD_X;
     int ty = ay + (w->h - MUI_FONT_H) / 2;
+
+    if (t->len == 0 && t->placeholder[0] && !w->focused) {
+        mui_draw_text_clip(s, tx, ty, inner, t->placeholder,
+                           MUI3_COL_TEXT3, t->bg);
+        return;
+    }
+
     int cx = 0, i = 0;
     while (i < t->len && t->text[i]) {
         uint32_t cp;
         int n = ufont_utf8_decode((const unsigned char*)t->text + i, &cp);
-        int cw = mui_font_width((int)cp);
+        int cw = t->password ? MUI_FONT_W : mui_font_width((int)cp);
         if (!cw) cw = MUI_FONT_W;
         if (cx + cw > inner) break;
-        mui_draw_char(s, tx + cx, ty, cp, t->fg, t->bg);
+        if (t->password) {
+            mui_draw_char(s, tx + cx, ty, '*', t->fg, t->bg);
+        } else {
+            mui_draw_char(s, tx + cx, ty, cp, t->fg, t->bg);
+        }
         cx += cw;
         i += n;
     }
 
     if (w->focused) {
-        int cur = text_cells(t->text, t->cursor);
-        if (cur < inner) {
-            uint32_t cp = 0;
-            int cw = MUI_FONT_W;
-            if (t->cursor < t->len)
-                ufont_utf8_decode((const unsigned char*)t->text + t->cursor, &cp);
-            if (cp) {
-                int ww = mui_font_width((int)cp);
-                if (ww) cw = ww;
+        int cur = 0;
+        if (t->password) {
+            int k = 0, j = 0;
+            while (j < t->cursor && t->text[j]) {
+                uint32_t cp;
+                int n = ufont_utf8_decode((const unsigned char*)t->text + j, &cp);
+                j += n; k++;
             }
-            mui_fill(s, tx + cur, ty + MUI_FONT_H - 2, cw, 2, t->fg);
+            cur = k * MUI_FONT_W;
+        } else {
+            cur = text_cells(t->text, t->cursor);
         }
+        if (cur < inner)
+            mui_fill(s, tx + cur, ty + MUI_FONT_H - 2, 2, 16, t->fg);
     }
 }
 
@@ -136,15 +154,27 @@ static void textbox_focus_in(struct mui_widget *w) {
 
 void mui_textbox_init(struct mui_textbox *t, int x, int y, int w) {
     memset(t, 0, sizeof(*t));
-    mui_widget_init(&t->base, x, y, w, MUI_FONT_H + 8);
+    mui_widget_init(&t->base, x, y, w, MUI3_INPUT_H);
     t->base.on_paint = textbox_paint;
     t->base.on_key = textbox_key;
     t->base.on_focus_in = textbox_focus_in;
     t->base.focusable = 1;
-    t->bg = 0x2A2A3E;
-    t->fg = 0xFFFFFF;
-    t->border = 0x555555;
-    t->focus_border = 0x3A6EA5;
+    t->bg = MUI3_COL_INPUT;
+    t->fg = MUI3_COL_TEXT;
+    t->border = MUI3_COL_STROKE;
+    t->focus_border = MUI3_COL_ACCENT;
+}
+
+void mui_textbox_set_password(struct mui_textbox *t, int on) {
+    t->password = on ? 1 : 0;
+    t->base.dirty = 1;
+}
+
+void mui_textbox_set_placeholder(struct mui_textbox *t, const char *text) {
+    if (!text) text = "";
+    strncpy(t->placeholder, text, sizeof(t->placeholder) - 1);
+    t->placeholder[sizeof(t->placeholder) - 1] = 0;
+    t->base.dirty = 1;
 }
 
 const char *mui_textbox_get_text(struct mui_textbox *t) {

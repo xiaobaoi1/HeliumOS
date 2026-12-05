@@ -5,15 +5,15 @@
 #include "methylui/mui.h"
 #include <stdint.h>
 
-struct mui_button {
+struct tm_button {
     struct mui_widget base;
     char label[32];
-    void (*on_click)(struct mui_button *b);
+    void (*on_click)(struct tm_button *b);
 };
 
 static void button_paint(struct mui_widget *w, struct mui_surface *s,
                          int ax, int ay) {
-    struct mui_button *b = (struct mui_button*)w;
+    struct tm_button *b = (struct tm_button*)w;
     unsigned int bg;
     if (w->pressed) bg = 0x1A4A75;
     else if (w->hover) bg = 0x4A7EB5;
@@ -30,11 +30,11 @@ static void button_paint(struct mui_widget *w, struct mui_surface *s,
 
 static void button_mouse_up(struct mui_widget *w, int x, int y, int btn) {
     (void)x; (void)y; (void)btn;
-    struct mui_button *b = (struct mui_button*)w;
+    struct tm_button *b = (struct tm_button*)w;
     if (b->on_click) b->on_click(b);
 }
 
-static void button_init(struct mui_button *b, int x, int y, int w, int h,
+static void button_init(struct tm_button *b, int x, int y, int w, int h,
                         const char *label) {
     memset(b, 0, sizeof(*b));
     mui_widget_init(&b->base, x, y, w, h);
@@ -47,7 +47,7 @@ static void button_init(struct mui_button *b, int x, int y, int w, int h,
 static struct mui_textbox *g_name_box;
 static struct mui_textbox *g_pass_box;
 
-static void on_login(struct mui_button *b) {
+static void on_login(struct tm_button *b) {
     (void)b;
     dprintf(2, "[form] login: name='%s' pass='%s'\n",
             mui_textbox_get_text(g_name_box),
@@ -79,7 +79,7 @@ int main(void) {
     g_name_box = &name_box;
     g_pass_box = &pass_box;
 
-    struct mui_button login;
+    struct tm_button login;
     button_init(&login, 20, 150, 120, 32, "Login");
     login.on_click = on_login;
 
