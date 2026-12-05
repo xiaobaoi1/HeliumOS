@@ -130,11 +130,13 @@
 #define SYS_TOKEN_CLOSE  168   /* (handle) */
 #define SYS_SESSION_CREATE 169 /* () 需 root，返回 session_id */
 #define SYS_SESSION_KILL  170  /* (session_id) 需 root，终止会话内所有进程 */
-#define SYS_DEV_POLL      171  /* 轮询 AHCI/设备树热插拔（内核 built-in） */
-#define SYS_DEV_EVENT     172  /* 取一个 devtree 事件 */
-#define SYS_BLOCK_INFO    173  /* (id, struct block_info*) */
-#define SYS_BLOCK_READ    174  /* (id,lba,count,buf) root only */
-#define SYS_BLOCK_WRITE   175  /* (id,lba,count,buf) root only */
+#define SYS_MEM_INFO      171  /* (struct mem_info*) 物理内存统计 */
+#define SYS_THREAD_CREATE 172  /* (entry,stack_top,arg) 在线程组内创建线程 */
+#define SYS_DEV_POLL      176  /* 轮询 AHCI/设备树热插拔（内核 built-in） */
+#define SYS_DEV_EVENT     177  /* 取一个 devtree 事件 */
+#define SYS_BLOCK_INFO    178  /* (id, struct block_info*) */
+#define SYS_BLOCK_READ    179  /* (id,lba,count,buf) root only */
+#define SYS_BLOCK_WRITE   180  /* (id,lba,count,buf) root only */
 
 
 
@@ -164,6 +166,16 @@ struct proc_info {
     uint16_t gid;
     uint16_t egid;
     uint32_t session_id;
+    uint32_t tgid;          /* 线程组 id（组长 pid） */
+    uint32_t tid;           /* 线程 id（等于 pid） */
+    uint32_t thread_count;  /* 同组线程数量（含组长） */
+};
+
+struct mem_info {
+    uint32_t total_kb;
+    uint32_t free_kb;
+    uint32_t used_kb;
+    uint32_t reserved;
 };
 
 struct proc_stats {

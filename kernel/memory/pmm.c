@@ -13,6 +13,7 @@
 
 static uint8_t bitmap[BITMAP_SIZE];
 static uint32_t free_page_count = 0;
+static uint32_t total_page_count = 0;   /* 可用物理页总量（不含保留区） */
 
 static inline void bitmap_set(uint32_t idx) { bitmap[idx/8] |= (1 << (idx%8)); }
 static inline void bitmap_clear(uint32_t idx) { bitmap[idx/8] &= ~(1 << (idx%8)); }
@@ -49,6 +50,7 @@ void pmm_init(uint32_t multiboot_info_addr) {
                             if (bitmap_test(idx) == 1) {
                                 bitmap_clear(idx);
                                 free_page_count++;
+                                total_page_count++;
                             }
                         }
                     }
@@ -129,6 +131,11 @@ void pmm_free_page(uint32_t phys_addr) {
 
 uint32_t pmm_get_free_count(void) {
     return free_page_count;
+}
+
+/* 可用物理内存总页数（启动时从 multiboot2 mmap 统计）。 */
+uint32_t pmm_get_total_count(void) {
+    return total_page_count;
 }
 
 uint32_t pmm_alloc_pages(uint32_t n) {

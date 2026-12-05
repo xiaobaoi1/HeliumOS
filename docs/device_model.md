@@ -138,9 +138,9 @@ DEVMGR 启动驱动时传递：
 新增 syscall：
 
 ```text
-SYS_BLOCK_INFO  173
-SYS_BLOCK_READ  174   root only
-SYS_BLOCK_WRITE 175   root only
+SYS_BLOCK_INFO  178
+SYS_BLOCK_READ  179   root only
+SYS_BLOCK_WRITE 180   root only
 ```
 
 用户态接口：
