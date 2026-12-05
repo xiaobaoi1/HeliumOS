@@ -30,6 +30,7 @@
 #include <elf.h>
 #include <heap.h>
 #include <scheduler.h>
+#include <devtree.h>
 #include <file_map.h>
 #include <audio.h>
 #include <random.h>
@@ -1488,6 +1489,9 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_DEV_CLOSE:
             ret = dev_close(arg1);
+            break;
+        case SYS_DEV_POLL:
+            ret = devtree_poll();
             break;
 
 

@@ -63,6 +63,8 @@ OBJS = $(BUILD_DIR)/start.o \
 	   $(BUILD_DIR)/scheduler.o \
 	   $(BUILD_DIR)/keyboard.o \
 	   $(BUILD_DIR)/device.o \
+	   $(BUILD_DIR)/blockdev.o \
+	   $(BUILD_DIR)/devtree.o \
 	   $(BUILD_DIR)/ipc.o \
 	   $(BUILD_DIR)/token.o \
 	   $(BUILD_DIR)/random.o \

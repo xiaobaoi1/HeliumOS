@@ -1,0 +1,126 @@
+# 设备与卷模型
+
+本文记录 HeliumOS 当前的设备层，以及后续动态驱动/热插拔的实现边界。
+
+## 当前阶段
+
+已经完成：
+
+```text
+blockdev 抽象
+devtree 设备节点
+blockdev ↔ devtree 关联
+ATA/AHCI 注册 blockdev
+AHCI 端口重扫
+设备 ADD/REMOVE 事件队列
+IDLE -> SYS_DEV_POLL 低频轮询
+```
+
+尚未完成：
+
+```text
+用户态驱动加载
+DEVMGR 服务
+热插拔后自动挂载/卸载卷
+USB 总线
+PCIe hotplug
+内核模块加载器
+```
+
+## blockdev
+
+`kernel/include/blockdev.h` 提供：
+
+```c
+struct blockdev {
+    uint32_t id;
+    uint32_t sector_size;
+    uint64_t sector_count;
+    void *priv;
+    int (*read)(void*, uint32_t, uint32_t, uint8_t*);
+    int (*write)(void*, uint32_t, uint32_t, const uint8_t*);
+    void (*flush)(void*);
+    char name[24];
+};
+```
+
+ATA/AHCI 当前注册：
+
+```text
+ata0 -> blockdev id=1
+```
+
+`fat32` 仍保留原有 ATA 读写路径；后续会改为只依赖 `blockdev`。
+
+## devtree
+
+`kernel/include/devtree.h` 定义设备节点、总线和事件：
+
+```text
+DEVTREE_BUS_PLATFORM
+DEVTREE_BUS_PCI
+DEVTREE_BUS_AHCI
+DEVTREE_BUS_USB
+
+DEVTREE_EVENT_ADD
+DEVTREE_EVENT_REMOVE
+DEVTREE_EVENT_CHANGE
+```
+
+当前每个 blockdev 对应一个 `DEVTREE_CLASS_BLOCK` 节点。
+
+## 热插拔轮询
+
+不在 PIT IRQ 中做 AHCI 扫描；由 PID 2 的 `IDLE` 进程低频调用：
+
+```text
+SYS_DEV_POLL -> devtree_poll
+  -> ahci_rescan()
+  -> ata_rescan()    (仅端口发生变化)
+```
+
+AHCI `rescan` 会：
+
+- 发现 present + SIG_ATA 的新端口，分配 CLB/FIS/CT/DMA 并启动端口；
+- 发现已移除端口，停止端口并释放资源；
+- 更新 `devtree` 事件队列。
+
+当前限制：
+
+- 热插拔只更新 blockdev/devtree；
+- `fat32`/VFS 卷不会自动重新挂载或卸载；
+- 移除正在使用的块设备时，上层 IO 可能返回错误，必须由后续 VOLMGR/DEVMGR 处理。
+
+## 后续接口
+
+下一阶段应增加：
+
+```text
+device_open(id)
+device_ioctl(id, cmd, arg)
+device_event_poll()
+```
+
+以及用户态 `DEVMGR`：
+
+```text
+SYS:/SYSTEM/DRIVERS/...
+SYS:/SYSTEM/CONFIG/DRIVER.DB
+```
+
+驱动加载只允许从 `SYSTEM/DRIVERS`，不自动执行可移动介质上的驱动。
+
+## SYS 的关系
+
+SYS 识别不依赖动态驱动：
+
+```text
+built-in AHCI/ATA
+  -> blockdev
+  -> PARTITION/GPT probe
+  -> FAT32 probe
+  -> volume identity + SYSTEM/VERSION
+  -> SYS
+```
+
+因此即使 DEVMGR 尚未启动，启动盘也能被识别。

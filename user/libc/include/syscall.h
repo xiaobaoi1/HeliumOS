@@ -46,6 +46,7 @@
 #define SYS_DEV_WRITE     53
 #define SYS_DEV_IOCTL     54
 #define SYS_DEV_CLOSE     55
+#define SYS_DEV_POLL      171  /* 设备树/热插拔轮询 */
 
 /* ========== 进程环境 (61~69) ========== */
 #define SYS_GETCWD        61
@@ -691,6 +692,10 @@ static inline int dev_write(int dev, const void *buf, unsigned int n) {
 
 static inline int dev_close(int dev) {
     return __syscall(SYS_DEV_CLOSE, dev, 0, 0);
+}
+
+static inline int sys_dev_poll(void) {
+    return __syscall(SYS_DEV_POLL, 0, 0, 0);
 }
 
 

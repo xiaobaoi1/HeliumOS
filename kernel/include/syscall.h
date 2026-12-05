@@ -130,6 +130,7 @@
 #define SYS_TOKEN_CLOSE  168   /* (handle) */
 #define SYS_SESSION_CREATE 169 /* () 需 root，返回 session_id */
 #define SYS_SESSION_KILL  170  /* (session_id) 需 root，终止会话内所有进程 */
+#define SYS_DEV_POLL      171  /* 轮询 AHCI/设备树热插拔（内核 built-in） */
 
 
 

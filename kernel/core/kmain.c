@@ -45,6 +45,8 @@
 #include <tty.h>
 #include <file_map.h>
 #include <font.h>
+#include <blockdev.h>
+#include <devtree.h>
 #include <string.h>
 
 
@@ -206,6 +208,8 @@ void kmain(uint32_t magic, uint32_t addr) {
     ipc_init();
     input_init();
     pty_init();
+    blockdev_init();
+    devtree_init();
 
     kprintf("========================================\n");
     kprintf(" HeliumOS Kernel Started (1GB/3GB)\n");
@@ -237,6 +241,7 @@ void kmain(uint32_t magic, uint32_t addr) {
     graphic_init();
     audio_init();
     ata_init();
+    devtree_poll();          /* 记录初始 blockdev 树状态 */
     net_init();
 
     /* 优先 e1000（VMware / 现代 QEMU），失败再试 rtl8139（QEMU 默认） */
