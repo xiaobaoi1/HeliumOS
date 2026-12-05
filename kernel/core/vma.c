@@ -2,6 +2,7 @@
 #include <shm.h>
 #include <file_map.h>
 #include <task.h>
+#include <vmm.h>
 #include <heap.h>
 #include <errno.h>
 #include <printf.h>
@@ -73,6 +74,7 @@ int vma_insert(struct task *t, uint32_t start, uint32_t end,
     if (!t->vma_list || start < t->vma_list->start) {
         node->next = t->vma_list;
         t->vma_list = node;
+        vmm_as_update(t->pgd, t->vma_list);
         return OK;
     }
     struct vma *prev = t->vma_list;
@@ -81,6 +83,7 @@ int vma_insert(struct task *t, uint32_t start, uint32_t end,
     }
     node->next = prev->next;
     prev->next = node;
+    vmm_as_update(t->pgd, t->vma_list);
     return OK;
 }
 
@@ -146,6 +149,7 @@ void vma_remove_range(struct task *t, uint32_t start, uint32_t end) {
             kfree(v);
         }
     }
+    vmm_as_update(t->pgd, t->vma_list);
 }
 
 void vma_free_all(struct task *t) {

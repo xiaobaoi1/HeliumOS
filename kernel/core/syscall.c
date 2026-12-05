@@ -898,6 +898,10 @@ static int sys_proc_query(uint32_t pid, struct proc_info *user_out) {
     info.gid = t->gid;
     info.egid = t->egid;
     info.session_id = t->session_id;
+    info.tgid = t->tgid;
+    info.tid = t->tid;
+    info.thread_count = proc_count_threads(t->tgid);
+    if (info.thread_count == 0) info.thread_count = 1;
     strncpy(info.image, t->image, sizeof(info.image) - 1);
     info.image[sizeof(info.image) - 1] = '\0';
 
@@ -972,6 +976,36 @@ static int sys_session_create(void) {
     uint32_t id = g_next_session_id++;
     if (id == 0) id = g_next_session_id++;   /* 0 保留给系统会话 */
     return (int)id;
+}
+
+/* 物理内存统计：用于任务管理器“内存使用率”。 */
+static int sys_mem_info(struct mem_info *user_out) {
+    if (!user_out) return EINVAL;
+    if (check_user_range((uint32_t)user_out, sizeof(struct mem_info)) < 0)
+        return EFAULT;
+
+    uint32_t total_pages = pmm_get_total_count();
+    uint32_t free_pages = pmm_get_free_count();
+    struct mem_info mi;
+    mi.total_kb = total_pages * 4u;
+    mi.free_kb = free_pages * 4u;
+    mi.used_kb = (total_pages - free_pages) * 4u;
+    mi.reserved = 0;
+    if (copy_to_user((uint32_t)user_out, &mi, sizeof(mi)) < 0)
+        return EFAULT;
+    return OK;
+}
+
+/* 在当前进程的线程组内创建线程。 */
+static int sys_thread_create(uint32_t entry, uint32_t stack, uint32_t arg) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+    if (!entry || stack < 0x1000) return EINVAL;
+    if (stack > USER_SPACE_END) return EINVAL;
+
+    struct task *t = task_create_thread(entry, stack, arg);
+    if (!t) return ENOMEM;
+    return (int)t->tid;
 }
 
 /* 结束会话：终止所有属于该会话的进程（含桌面及其子进程）。 */
@@ -1298,6 +1332,12 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_SESSION_KILL:
             ret = sys_session_kill(arg1);
+            break;
+        case SYS_MEM_INFO:
+            ret = sys_mem_info((struct mem_info*)arg1);
+            break;
+        case SYS_THREAD_CREATE:
+            ret = sys_thread_create(arg1, arg2, arg3);
             break;
         case SYS_PROC_QUERY:
             ret = sys_proc_query(arg1, (struct proc_info*)arg2);

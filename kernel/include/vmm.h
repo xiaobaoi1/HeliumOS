@@ -43,4 +43,13 @@ uint32_t vmm_get_phys(uint32_t *pgd, uint32_t virt);
 /* 统计页目录中当前映射的用户页数（共享映射按每个进程分别计数） */
 uint32_t vmm_count_user_pages(uint32_t *pgd);
 
+/* ---------- 地址空间引用计数（多线程共享 pgd） ----------
+ * 线程与进程共享页目录/VMA；最后一个引用释放时才真正销毁地址空间。
+ * vma 指针随 vma_insert/vma_remove 更新，保证释放时使用最新链表。 */
+void vmm_as_register(uint32_t *pgd, struct vma *vma);
+void vmm_as_update(uint32_t *pgd, struct vma *vma);
+int  vmm_as_ref(uint32_t *pgd);
+/* 返回 1 = 最后一个引用，*vma_out 为链表头，由调用者释放。 */
+int  vmm_as_release(uint32_t *pgd, struct vma **vma_out);
+
 #endif

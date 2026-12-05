@@ -204,6 +204,16 @@ struct task {
 
     /* 登录会话：由 init 在登录成功时创建，子进程默认继承。 */
     uint32_t session_id;
+
+    /* ---------- 多线程 ----------
+     * 同一进程的线程共享 tgid（线程组 id，等于组长 pid）。
+     * 普通进程 tgid == pid；线程 tgid 指向组长，tid 为自己的 pid。
+     * 新字段由 task_create/task_create_thread 显式初始化；PCB 创建时
+     * 整体 memset 0，字段追加在结构体尾部，不改变前 6 个固定偏移。 */
+    uint32_t tgid;
+    uint32_t tid;
+    uint8_t  is_thread;
+    uint8_t  thread_reserved[3];
 };
 
 void enqueue_task(struct task **head, struct task **tail, struct task *task);
@@ -224,6 +234,11 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
                          uint8_t child_class, uint32_t child_caps,
                          const struct task_cred *cred,
                          uint32_t session_id, struct login_token *token);
+/* 在当前进程的线程组内创建一个线程：共享页目录/凭证/会话，
+ * entry 为用户态函数地址，user_stack 为栈顶，arg 为唯一参数。
+ * 返回新线程；失败返回 NULL。 */
+struct task *task_create_thread(uint32_t entry, uint32_t user_stack,
+                                uint32_t arg);
 struct task *get_current_task(void);
 void set_current_task(struct task *task);
 void scheduler_start(void) __attribute__((noreturn));

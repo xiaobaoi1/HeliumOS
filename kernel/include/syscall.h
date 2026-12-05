@@ -130,6 +130,8 @@
 #define SYS_TOKEN_CLOSE  168   /* (handle) */
 #define SYS_SESSION_CREATE 169 /* () 需 root，返回 session_id */
 #define SYS_SESSION_KILL  170  /* (session_id) 需 root，终止会话内所有进程 */
+#define SYS_MEM_INFO      171  /* (struct mem_info*) 物理内存统计 */
+#define SYS_THREAD_CREATE 172  /* (entry,stack_top,arg) 在线程组内创建线程 */
 
 
 
@@ -159,6 +161,16 @@ struct proc_info {
     uint16_t gid;
     uint16_t egid;
     uint32_t session_id;
+    uint32_t tgid;          /* 线程组 id（组长 pid） */
+    uint32_t tid;           /* 线程 id（等于 pid） */
+    uint32_t thread_count;  /* 同组线程数量（含组长） */
+};
+
+struct mem_info {
+    uint32_t total_kb;
+    uint32_t free_kb;
+    uint32_t used_kb;
+    uint32_t reserved;
 };
 
 struct proc_stats {

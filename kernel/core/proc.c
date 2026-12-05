@@ -48,6 +48,15 @@ struct task *proc_find_by_pid(uint32_t pid) {
     return NULL;
 }
 
+uint32_t proc_count_threads(uint32_t tgid) {
+    uint32_t n = 0;
+    for (struct task *t = proc_list_head; t; t = t->proc_next) {
+        if (t->zombie) continue;
+        if (t->tgid == tgid) n++;
+    }
+    return n;
+}
+
 int proc_list(uint32_t *pids, int max) {
     int n = 0;
     for (struct task *t = proc_list_head; t && n < max; t = t->proc_next) {
@@ -88,15 +97,23 @@ void proc_free_pcb(struct task *t) {
     remove_task_from_queue(&ready_queue_head, &ready_queue_tail, t);
 
     /* 释放用户地址空间。
+     * 多线程共享同一个 pgd：引用计数归零时才真正释放页表与 VMA。
      * 必须先于 vma_free_all：vmm 需要 VMA 判断 shm/filemap 共享页，
      * 否则会把 WM/其他进程仍在使用的共享页当私有页释放。 */
+    int as_last = 1;
+    struct vma *as_vma = NULL;
     if (t->pgd) {
+        as_last = vmm_as_release(t->pgd, &as_vma);
+        if (as_last && as_vma) t->vma_list = as_vma;
+    }
+    if (t->pgd && as_last) {
         vmm_free_process_address_space(t->pgd, t->vma_list);
         t->pgd = NULL;
     }
 
-    /* 释放 VMA 节点 */
-    vma_free_all(t);
+    /* 释放 VMA 节点（仅最后一个地址空间引用） */
+    if (as_last) vma_free_all(t);
+    else t->vma_list = NULL;
 
     /* 释放内核栈（KERNEL_STACK_PAGES 页连续内存） */
     if (t->kernel_stack_phys) {

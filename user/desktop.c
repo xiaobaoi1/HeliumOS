@@ -34,7 +34,7 @@ static inline uint64_t tsc_now(void) {
 #define MENU_PAD    4
 #define MENU_W      160
 #define CLOCK_W     80
-#define VOL_W       88
+#define VOL_W       112
 #define PREVIEW_W   176
 #define PREVIEW_H   88
 #define PREVIEW_POPUP_W 192
@@ -3006,15 +3006,40 @@ static int panel_volume_x(void) {
     return x > 0 ? x : 0;
 }
 
+/* 系统托盘图标：网络信号（三根柱） */
+static void draw_tray_icon_network(int x, int y) {
+    static const int h[3] = { 4, 7, 10 };
+    for (int i = 0; i < 3; i++)
+        gfx_fill_rect(g_panel_pixels, g_W, PANEL_H,
+                      x + i * 4, y + 10 - h[i], 3, h[i], COL_PANEL_FG);
+}
+
+/* 系统托盘图标：音量（扬声器 + 声波） */
+static void draw_tray_icon_volume(int x, int y) {
+    gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x, y + 4, 4, 6, COL_PANEL_FG);
+    gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x + 3, y + 2, 2, 10, COL_PANEL_FG);
+    gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x + 6, y + 1, 1, 2, COL_PANEL_FG);
+    gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x + 6, y + 7, 1, 2, COL_PANEL_FG);
+    gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x + 8, y - 1, 1, 3, COL_PANEL_FG);
+    gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x + 8, y + 8, 1, 3, COL_PANEL_FG);
+}
+
 static void draw_volume_region(void) {
     int x0 = panel_volume_x();
     int width = g_W - CLOCK_W - x0;
     if (width <= 0) return;
     gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x0, 0,
                   width, PANEL_H, COL_PANEL);
+    /* 托盘左分隔线 */
+    gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x0, 6, 1, PANEL_H - 12, 0x3A3A50);
+
+    int ix = x0 + 10, iy = (PANEL_H - 10) / 2;
+    draw_tray_icon_network(ix, iy);
+    draw_tray_icon_volume(ix + 22, iy);
+
     char text[24];
-    snprintf(text, sizeof(text), "VOL %d%%", g_volume);
-    gfx_draw_text(g_panel_pixels, g_W, PANEL_H, x0 + 4,
+    snprintf(text, sizeof(text), "%d%%", g_volume);
+    gfx_draw_text(g_panel_pixels, g_W, PANEL_H, x0 + 42,
                   (PANEL_H - 16) / 2, text, COL_PANEL_FG, COL_PANEL);
 }
 

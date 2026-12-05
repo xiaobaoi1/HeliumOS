@@ -2,6 +2,7 @@
 #include <pmm.h>
 #include <vmm.h>
 #include <tss.h>
+/* vmm.h 已提供 vmm_as_ref/vmm_get_phys（多线程地址空间共享）。 */
 #include <printf.h>
 #include <stddef.h>
 #include <isr.h>
@@ -342,6 +343,10 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
     task->caps  = child_caps;
     task->wait_deadline = 0;
     task->session_id = session_id;
+    /* 普通进程：自己是线程组组长。 */
+    task->tgid = new_pid;
+    task->tid = new_pid;
+    task->is_thread = 0;
 
     /* 初始凭证：内核创建的进程默认 root；spawn 时由父进程/文件
      * setuid 位计算后传入。必须在入就绪队列前完成，避免子进程
@@ -610,12 +615,109 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
 
     task->kernel_esp = (uint32_t)sp;
 
+    /* 地址空间引用计数：线程共享同一 pgd，最后一个线程退出时才释放。 */
+    vmm_as_register(pgd, task->vma_list);
+
     enqueue_task(&ready_queue_head, &ready_queue_tail, task);
 
     kprintf("[TASK] Process %d created. Entry: %p, Kernel stack: %p, heap_brk=%p\n",
         task->pid, entry_point, task->kernel_stack_phys, task->heap_brk);
 
     return task;
+}
+
+/* 在当前进程的线程组内创建线程：共享页目录/VMA、凭证、会话。
+ * 用户已确认采用本实现：直接写用户栈物理页（[esp]=返回地址 0，
+ * [esp+4]=arg），并通过 vmm_as_ref 增加地址空间引用，
+ * 最后一个线程退出时才释放页目录。 */
+struct task *task_create_thread(uint32_t entry, uint32_t user_stack,
+                                uint32_t arg) {
+    struct task *parent = get_current_task();
+    if (!parent || !entry || user_stack < 0x1000) return NULL;
+
+    struct task *t = (struct task*)pmm_alloc_page();
+    if (!t) return NULL;
+    uint32_t ks = pmm_alloc_pages(KERNEL_STACK_PAGES);
+    if (!ks) { pmm_free_page((uint32_t)t); return NULL; }
+    memset(t, 0, PAGE_SIZE);
+
+    uint32_t pid = alloc_pid();
+    if (!pid) {
+        pmm_free_pages(ks, KERNEL_STACK_PAGES);
+        pmm_free_page((uint32_t)t);
+        return NULL;
+    }
+
+    /* 用户栈：[esp]=返回地址 0，[esp+4]=arg（cdecl 第一个参数）。 */
+    uint32_t usp = (user_stack - 8u) & ~3u;
+    uint32_t phys = vmm_get_phys(parent->pgd, usp & 0xFFFFF000u);
+    if (!phys) {
+        pmm_free_pages(ks, KERNEL_STACK_PAGES);
+        pmm_free_page((uint32_t)t);
+        return NULL;
+    }
+    uint32_t *slot = (uint32_t*)(phys + (usp & 0xFFFu));
+    slot[0] = 0;
+    slot[1] = arg;
+
+    t->pid = pid;
+    t->state = TASK_STATE_READY;
+    t->time_slice = TIME_SLICE_TICKS;
+    t->pgd = parent->pgd;
+    t->entry_point = entry;
+    t->user_stack_virt = usp;
+    t->creator_pid = parent->pid;
+    t->class = parent->class;
+    t->caps = parent->caps;
+    t->session_id = parent->session_id;
+    t->tgid = parent->tgid ? parent->tgid : parent->pid;
+    t->tid = pid;
+    t->is_thread = 1;
+
+    t->uid = parent->uid;
+    t->gid = parent->gid;
+    t->euid = parent->euid;
+    t->egid = parent->egid;
+    t->ngroups = parent->ngroups;
+    for (int i = 0; i < 8; i++) t->groups[i] = parent->groups[i];
+
+    t->refcount = 1;
+    t->zombie = 0;
+    t->heap_base = parent->heap_base;
+    t->heap_brk = parent->heap_brk;
+    t->heap_limit = parent->heap_limit;
+    t->kernel_stack_phys = ks;
+    t->vma_list = parent->vma_list;
+    strncpy(t->image, parent->image, sizeof(t->image) - 1);
+    strncpy(t->cwd_volume, parent->cwd_volume, sizeof(t->cwd_volume) - 1);
+    strncpy(t->cwd_path, parent->cwd_path, sizeof(t->cwd_path) - 1);
+    t->stdin_slot.fd = t->stdout_slot.fd = t->stderr_slot.fd = -1;
+
+    if (vmm_as_ref(parent->pgd) < 0) {
+        pmm_free_pages(ks, KERNEL_STACK_PAGES);
+        pmm_free_page((uint32_t)t);
+        return NULL;
+    }
+    proc_register(t);
+
+    uint32_t *sp = (uint32_t*)(ks + KERNEL_STACK_SIZE);
+    *(--sp) = 0x23;
+    *(--sp) = usp;
+    *(--sp) = 0x202;
+    *(--sp) = 0x1B;
+    *(--sp) = entry;
+    *(--sp) = 0; *(--sp) = 0;
+    for (int i = 0; i < 8; i++) *(--sp) = 0;
+    *(--sp) = 0x23; *(--sp) = 0x23;
+    *(--sp) = 0x23; *(--sp) = 0x23;
+    *(--sp) = (uint32_t)enter_user_mode;
+    *(--sp) = 0; *(--sp) = 0;
+    *(--sp) = 0; *(--sp) = 0;
+    t->kernel_esp = (uint32_t)sp;
+
+    enqueue_task(&ready_queue_head, &ready_queue_tail, t);
+    kprintf("[TASK] Thread %d created in tgid %d\n", t->tid, t->tgid);
+    return t;
 }
 
 struct task *get_current_task(void) { return current_task; }
