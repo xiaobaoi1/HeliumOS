@@ -66,6 +66,9 @@ void ata_init(void);
 int                     ata_device_count(void);
 const struct ata_device *ata_get_device(int idx);
 
+/* AHCI 热插拔后重建 ATA 设备/块设备缓存。 */
+int ata_rescan(void);
+
 /* LBA28 读写，每次一扇区 */
 int ata_read_sector(const struct ata_device *dev, uint32_t lba, uint8_t *buffer);
 /* 连续读 count 个扇区（LBA28 PIO）。count ∈ [1, 256]。

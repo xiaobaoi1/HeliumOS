@@ -1,6 +1,8 @@
 #ifndef USER_SYSCALL_H
 #define USER_SYSCALL_H
 
+#include <stdint.h>
+
 /* ========== 进程控制 (1~9) ========== */
 #define SYS_EXIT          1
 #define SYS_GETPID        2
@@ -46,6 +48,27 @@
 #define SYS_DEV_WRITE     53
 #define SYS_DEV_IOCTL     54
 #define SYS_DEV_CLOSE     55
+#define SYS_DEV_POLL      176  /* 设备树/热插拔轮询 */
+#define SYS_DEV_EVENT     177  /* 取一个设备事件 */
+#define SYS_BLOCK_INFO    178  /* (id, struct block_info*) */
+#define SYS_BLOCK_READ    179  /* (id,lba,count,buf) root only */
+#define SYS_BLOCK_WRITE   180  /* (id,lba,count,buf) root only */
+
+struct block_info {
+    uint32_t id;
+    uint32_t sector_size;
+    uint64_t sector_count;
+    char     name[24];
+};
+
+struct dev_event {
+    uint32_t type;
+    uint32_t id;
+    uint32_t class_id;
+    uint32_t bus;
+    uint32_t blockdev_id;
+    char     name[24];
+};
 
 /* ========== 进程环境 (61~69) ========== */
 #define SYS_GETCWD        61
@@ -136,12 +159,12 @@
 #define SYS_THREAD_CREATE 172
 
 /* 虚拟 WLAN */
-#define SYS_WLAN_SCAN        173
-#define SYS_WLAN_CONNECT     174
-#define SYS_WLAN_DISCONNECT  175
-#define SYS_WLAN_STATUS      176
-#define SYS_WLAN_SET_ENABLED 177
-#define SYS_WLAN_ENABLED     178
+#define SYS_WLAN_SCAN        181
+#define SYS_WLAN_CONNECT     182
+#define SYS_WLAN_DISCONNECT  183
+#define SYS_WLAN_STATUS      184
+#define SYS_WLAN_SET_ENABLED 185
+#define SYS_WLAN_ENABLED     186
 
 struct proc_info {
     unsigned int pid;
@@ -764,6 +787,30 @@ static inline int dev_write(int dev, const void *buf, unsigned int n) {
 
 static inline int dev_close(int dev) {
     return __syscall(SYS_DEV_CLOSE, dev, 0, 0);
+}
+
+static inline int sys_dev_poll(void) {
+    return __syscall(SYS_DEV_POLL, 0, 0, 0);
+}
+
+static inline int dev_event_poll(struct dev_event *ev) {
+    return __syscall(SYS_DEV_EVENT, (int)ev, 0, 0);
+}
+
+static inline int block_info(uint32_t id, struct block_info *out) {
+    return __syscall(SYS_BLOCK_INFO, (int)id, (int)out, 0);
+}
+
+static inline int block_read(uint32_t id, uint32_t lba, uint32_t count,
+                             void *buf) {
+    return __syscall5(SYS_BLOCK_READ, (int)id, (int)lba, (int)count,
+                      (int)buf, 0);
+}
+
+static inline int block_write(uint32_t id, uint32_t lba, uint32_t count,
+                              const void *buf) {
+    return __syscall5(SYS_BLOCK_WRITE, (int)id, (int)lba, (int)count,
+                      (int)buf, 0);
 }
 
 

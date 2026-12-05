@@ -132,14 +132,19 @@
 #define SYS_SESSION_KILL  170  /* (session_id) 需 root，终止会话内所有进程 */
 #define SYS_MEM_INFO      171  /* (struct mem_info*) 物理内存统计 */
 #define SYS_THREAD_CREATE 172  /* (entry,stack_top,arg) 在线程组内创建线程 */
+#define SYS_DEV_POLL      176  /* 轮询 AHCI/设备树热插拔（内核 built-in） */
+#define SYS_DEV_EVENT     177  /* 取一个 devtree 事件 */
+#define SYS_BLOCK_INFO    178  /* (id, struct block_info*) */
+#define SYS_BLOCK_READ    179  /* (id,lba,count,buf) root only */
+#define SYS_BLOCK_WRITE   180  /* (id,lba,count,buf) root only */
 
-/* ========== 虚拟 WLAN (173~) ========== */
-#define SYS_WLAN_SCAN        173  /* (struct wlan_ap_info*, max) */
-#define SYS_WLAN_CONNECT     174  /* (ssid, password) */
-#define SYS_WLAN_DISCONNECT  175  /* () */
-#define SYS_WLAN_STATUS      176  /* (struct wlan_status*) */
-#define SYS_WLAN_SET_ENABLED 177  /* (on) */
-#define SYS_WLAN_ENABLED     178  /* () */
+/* ========== 虚拟 WLAN (181~) ========== */
+#define SYS_WLAN_SCAN        181  /* (struct wlan_ap_info*, max) */
+#define SYS_WLAN_CONNECT     182  /* (ssid, password) */
+#define SYS_WLAN_DISCONNECT  183  /* () */
+#define SYS_WLAN_STATUS      184  /* (struct wlan_status*) */
+#define SYS_WLAN_SET_ENABLED 185  /* (on) */
+#define SYS_WLAN_ENABLED     186  /* () */
 
 
 
