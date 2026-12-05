@@ -258,7 +258,7 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	    echo "losetup -f 失败"; exit 1; \
 	fi; \
 	echo "loop 分配: disk=$$DISK_LOOP part=$$PART_LOOP"; \
-	sudo mkfs.vfat -F 32 $$PART_LOOP > /dev/null; \
+	sudo mkfs.vfat -F 32 -n HELIUMOS $$PART_LOOP > /dev/null; \
 	sudo mount $$PART_LOOP /mnt/build; \
 	sudo mkdir -p /mnt/build/boot/grub /mnt/build/SYSTEM/BIN /mnt/build/SYSTEM/LIB \
 	    /mnt/build/SYSTEM/FONTS /mnt/build/SYSTEM/CONFIG /mnt/build/SYSTEM/TOOLS \
@@ -296,6 +296,7 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	sudo cp user/example.gif /mnt/build/SHARE/EXAMPLES/EXAMPLE.GIF; \
 	sudo cp user/ime_dict.bin /mnt/build/SYSTEM/CONFIG/IME.DAT; \
 	sudo sh -c 'echo "int main() { return 42; }" > /mnt/build/SYSTEM/TESTS/TEST.C'; \
+	sudo sh -c 'printf "HELIUMOS\nLAYOUT=1\n" > /mnt/build/SYSTEM/VERSION'; \
 	echo "set timeout=5" | sudo tee /mnt/build/boot/grub/grub.cfg > /dev/null; \
 	echo "menuentry \"HeliumOS\" {" | sudo tee -a /mnt/build/boot/grub/grub.cfg > /dev/null; \
 	echo "  multiboot2 /boot/kernel.elf" | sudo tee -a /mnt/build/boot/grub/grub.cfg > /dev/null; \

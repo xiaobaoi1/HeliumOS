@@ -165,6 +165,37 @@ void create_desktop_task(struct fat32_volume *vol) {
 
 
 
+static int label_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = (*a >= 'a' && *a <= 'z') ? *a - 32 : *a;
+        char cb = (*b >= 'a' && *b <= 'z') ? *b - 32 : *b;
+        if (ca != cb) return 0;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int sys_marker_ok(struct fat32_volume *vol) {
+    struct fat32_file marker;
+    if (!vol) return 0;
+    if (fat32_open_file(vol, "/SYSTEM/VERSION", &marker) != OK) return 0;
+    uint8_t magic[8];
+    if (fat32_read_file(vol, &marker, magic, 0, sizeof(magic)) <
+        (int)sizeof(magic))
+        return 0;
+    if (memcmp(magic, "HELIUMOS", 8) != 0) return 0;
+    struct fat32_file init;
+    return fat32_open_file(vol, "/SYSTEM/BIN/INIT", &init) == OK;
+}
+
+#define SYS_CAND_MAX 8
+struct sys_candidate {
+    struct fat32_volume *vol;
+    struct partition_info part;
+    struct volume_identity id;
+    int marker;
+};
+
 void kmain(uint32_t magic, uint32_t addr) {
     (void)magic;
     dev_init();
@@ -218,53 +249,114 @@ void kmain(uint32_t magic, uint32_t addr) {
     net_sock_init();
     tcp_init();
 
-    /* 遍历所有 ATA 设备的所有 MBR 主分区，尝试挂载 FAT32。
-     * 第一个成功的是 SYS，其余按 A/B/C... 编号。 */
-    struct fat32_volume *sys_vol = NULL;
-    int mounted = 0;
+    /* 枚举所有块设备分区（MBR/GPT），先建立 FAT32 候选，
+     * 再用 SYSTEM/VERSION + SYSTEM/BIN/INIT 识别 SYS。
+     * 不再把“第一个 FAT32 分区”当作 SYS。 */
+    struct sys_candidate candidates[SYS_CAND_MAX];
+    int candidate_count = 0;
 
     for (int d = 0; d < ata_device_count(); d++) {
         const struct ata_device *dev = ata_get_device(d);
         if (!dev) continue;
 
-        struct mbr_partition parts[MBR_MAX_PRIMARY];
-        int np = mbr_parse(dev, parts, MBR_MAX_PRIMARY);
+        struct partition_info parts[PART_MAX];
+        int np = partition_probe(dev, parts, PART_MAX);
         if (np == 0) {
-            kprintf("[KERNEL] Device %d: no MBR partition\n", d);
+            kprintf("[SYS] device %d: no MBR/GPT partition table\n", d);
             continue;
         }
 
         for (int i = 0; i < np; i++) {
-            /* 只尝试 FAT32 类型（0x0B / 0x0C）。
-             * 其他类型不是 FAT32，跳过，不打日志。 */
-            if (parts[i].type != 0x0B && parts[i].type != 0x0C) {
-                continue;
-            }
-            
             struct fat32_volume *vol = fat32_mount(dev, parts[i].start_lba);
             if (!vol) continue;
 
-            char name[VOL_NAME_LEN];
-            if (mounted == 0) {
-                name[0] = 'S'; name[1] = 'Y'; name[2] = 'S'; name[3] = '\0';
-                sys_vol = vol;
-            } else if (mounted - 1 < 26) {
-                name[0] = 'A' + (char)(mounted - 1);
-                name[1] = '\0';
-            } else {
-                /* 超过 26 个卷——VOL_MAX 是 8，不会到这里 */
+            if (candidate_count >= SYS_CAND_MAX) {
+                kprintf("[SYS] too many FAT32 candidates; ignoring disk %d lba %u\n",
+                        d, parts[i].start_lba);
                 continue;
             }
 
-            volume_register(name, VOL_FS_FAT32, parts[i].start_lba,
-                            parts[i].sector_count, vol);
-            mounted++;
+            struct sys_candidate *c = &candidates[candidate_count];
+            memset(c, 0, sizeof(*c));
+            c->vol = vol;
+            c->part = parts[i];
+            fat32_volume_identity(vol, &c->id);
+            c->id.partition_start_lba = parts[i].start_lba;
+            c->id.partition_sectors = parts[i].sector_count;
+            memcpy(c->id.partition_guid, parts[i].part_guid, 16);
+            memcpy(c->id.disk_guid, parts[i].disk_guid, 16);
+            c->id.disk_signature = parts[i].disk_signature;
+            c->id.is_gpt = (parts[i].scheme == PART_SCHEME_GPT);
+            c->marker = sys_marker_ok(vol);
+            candidate_count++;
+
+            kprintf("[SYS] candidate disk=%d scheme=%s lba=%u sectors=%u "
+                    "serial=%08x label='%s' marker=%d\n",
+                    d, c->id.is_gpt ? "GPT" : "MBR",
+                    parts[i].start_lba, parts[i].sector_count,
+                    c->id.fat_serial, c->id.label, c->marker);
         }
     }
 
-    if (!sys_vol) {
-        panic("no FAT32 volume found");
+    int sys_index = -1;
+    int marker_count = 0;
+    int first_marker = -1;
+    int preferred = -1;
+    for (int i = 0; i < candidate_count; i++) {
+        if (!candidates[i].marker) continue;
+        marker_count++;
+        if (first_marker < 0) first_marker = i;
+        if (label_eq(candidates[i].id.label, "HELIUMOS")) {
+            if (preferred < 0) preferred = i;
+        }
     }
+
+    if (marker_count == 0) {
+        panic("no HeliumOS SYS volume: missing SYSTEM/VERSION or SYSTEM/BIN/INIT");
+    }
+    if (marker_count > 1) {
+        kprintf("[SYS] ambiguous: %d volumes carry HeliumOS marker\n",
+                marker_count);
+        if (preferred >= 0) {
+            kprintf("[SYS] using HELIUMOS label candidate\n");
+            sys_index = preferred;
+        } else {
+            panic("ambiguous SYS volume; set a unique HELIUMOS label");
+        }
+    } else {
+        sys_index = first_marker;
+    }
+
+    struct fat32_volume *sys_vol = candidates[sys_index].vol;
+    int mounted = 0;
+    for (int i = 0; i < candidate_count; i++) {
+        char name[VOL_NAME_LEN];
+        if (i == sys_index) {
+            name[0] = 'S'; name[1] = 'Y'; name[2] = 'S'; name[3] = '\0';
+        } else if (mounted < 26) {
+            name[0] = (char)('A' + mounted);
+            name[1] = '\0';
+        } else {
+            continue;
+        }
+
+        int vr = volume_register_ex(name, VOL_FS_FAT32,
+                                   candidates[i].part.start_lba,
+                                   candidates[i].part.sector_count,
+                                   candidates[i].vol, &candidates[i].id);
+        if (vr != OK) {
+            kprintf("[SYS] volume_register('%s') failed: %d\n", name, vr);
+            continue;
+        }
+        mounted++;
+    }
+
+    struct volume *sys_reg = volume_lookup("SYS");
+    if (!sys_reg) panic("SYS volume registration failed");
+    volume_set_default(sys_reg);
+    kprintf("[SYS] selected '%s' serial=%08x label='%s' lba=%u\n",
+            sys_reg->name, sys_reg->identity.fat_serial,
+            sys_reg->identity.label, sys_reg->start_lba);
     
     font_init(sys_vol);
 

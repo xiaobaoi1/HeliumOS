@@ -273,6 +273,22 @@ struct fat32_volume *fat32_mount(const struct ata_device *dev,
     return vol;
 }
 
+void fat32_volume_identity(const struct fat32_volume *vol,
+                           struct volume_identity *out) {
+    if (!vol || !out) return;
+    memset(out, 0, sizeof(*out));
+    out->fat_serial = vol->bpb.volume_id;
+    int n = 0;
+    for (int i = 0; i < 11 && n < VOL_LABEL_LEN - 1; i++) {
+        char c = (char)vol->bpb.volume_label[i];
+        if (!c) break;
+        out->label[n++] = c;
+    }
+    while (n > 0 && (out->label[n - 1] == ' ' || out->label[n - 1] == '\t'))
+        n--;
+    out->label[n] = '\0';
+}
+
 /* 在目录里找一项。
  *   start_cluster  目录起始簇
  *   name           要匹配的名字（大小写不敏感）
