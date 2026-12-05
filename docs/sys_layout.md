@@ -18,12 +18,14 @@ SYS:/
 ├── BOOT/                   引导加载器与内核
 │   └── grub/
 ├── SYSTEM/                 只读系统区
+│   ├── VERSION              SYS 根标记（HELIUMOS）
 │   ├── BIN/                系统进程与核心程序
 │   ├── LIB/                运行时共享库
 │   ├── FONTS/              系统字体
 │   ├── CONFIG/             系统配置、账户、权限、输入法词库
 │   ├── TOOLS/              命令行工具
 │   ├── TESTS/              系统自带测试程序
+│   ├── DRIVERS/            用户态驱动与 manifest
 │   └── DEV/                开发环境
 │       ├── TCC
 │       ├── INCLUDE/
@@ -216,3 +218,77 @@ SHELL 支持分号或冒号分隔的搜索路径。显式包含卷符或分隔�
 - 系统镜像必须按新布局生成；旧镜像不会自动迁移。
 - 读取失败时，系统不会在根目录创建兼容副本，避免重新退化成扁平根目录。
 - `USERS/<username>` 内部目录名保持小写，以兼容已有账户和桌面路径。
+
+## SYS 盘识别
+
+`SYS:` 不再由“第一个 FAT32 分区”决定。
+
+系统卷必须同时满足：
+
+```text
+FAT32 可挂载
+SYSTEM/VERSION 文件存在且以 "HELIUMOS" 开头
+SYSTEM/BIN/INIT 存在
+```
+
+镜像生成时会给 FAT32 写入卷标：
+
+```text
+HELIUMOS
+```
+
+并生成：
+
+```text
+SYS:/SYSTEM/VERSION
+```
+
+内容为：
+
+```text
+HELIUMOS
+LAYOUT=1
+```
+
+### 卷身份
+
+卷表同时记录：
+
+```text
+FAT32 BPB volume_id
+FAT32 volume label
+MBR disk signature
+GPT disk GUID
+GPT partition unique GUID
+partition start LBA / sector count
+```
+
+这样不会只依赖 FAT serial；同一份镜像复制成多个盘时，分区表身份仍然可以辅助区分。
+
+### 选择顺序
+
+```text
+1. 带 SYSTEM/VERSION + SYSTEM/BIN/INIT 的 HELIUMOS 卷标卷
+2. 唯一一个带上述根标记的卷
+3. 多个无标签候选 -> panic / rescue，不自动选择
+4. 没有候选 -> panic，并报告缺失 marker 或 INIT
+```
+
+启动日志会打印每个候选：
+
+```text
+[SYS] candidate disk=0 scheme=MBR lba=2048 sectors=... serial=... label='...' marker=0
+[SYS] candidate disk=1 scheme=GPT lba=... serial=... label='HELIUMOS' marker=1
+[SYS] selected 'SYS' serial=... label='HELIUMOS' lba=...
+```
+
+### 为什么不直接取第一个 FAT32
+
+以下情况都会导致错误挂载：
+
+- 机器上先插了一块普通 FAT32 U 盘；
+- 系统盘不是 AHCI/IDE 枚举顺序中的第一块；
+- 多系统盘、备份盘同时存在；
+- 启动盘被复制或换插槽。
+
+因此 SYS 选择必须以卷身份和根标记为准。

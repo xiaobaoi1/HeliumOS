@@ -30,6 +30,8 @@
 #include <elf.h>
 #include <heap.h>
 #include <scheduler.h>
+#include <devtree.h>
+#include <blockdev.h>
 #include <file_map.h>
 #include <audio.h>
 #include <random.h>
@@ -1529,6 +1531,60 @@ void syscall_handler(struct registers *regs) {
         case SYS_DEV_CLOSE:
             ret = dev_close(arg1);
             break;
+        case SYS_DEV_POLL:
+            ret = devtree_poll();
+            break;
+        case SYS_DEV_EVENT: {
+            struct devtree_event ev;
+            if (check_user_range(arg1, sizeof(ev)) < 0) {
+                ret = EFAULT;
+            } else if (devtree_poll_event(&ev) < 0) {
+                ret = -1;
+            } else if (copy_to_user(arg1, &ev, sizeof(ev)) < 0) {
+                ret = EFAULT;
+            } else {
+                ret = 0;
+            }
+            break;
+        }
+        case SYS_BLOCK_INFO: {
+            struct block_info info;
+            struct blockdev *bd = blockdev_get((uint32_t)arg1);
+            if (!bd) {
+                ret = ENOENT;
+            } else if (check_user_range(arg2, sizeof(info)) < 0) {
+                ret = EFAULT;
+            } else {
+                memset(&info, 0, sizeof(info));
+                info.id = bd->id;
+                info.sector_size = bd->sector_size;
+                info.sector_count = bd->sector_count;
+                strncpy(info.name, bd->name, sizeof(info.name) - 1);
+                ret = copy_to_user(arg2, &info, sizeof(info)) < 0 ? EFAULT : 0;
+            }
+            break;
+        }
+        case SYS_BLOCK_READ:
+        case SYS_BLOCK_WRITE: {
+            struct task *cur = get_current_task();
+            struct blockdev *bd = blockdev_get((uint32_t)arg1);
+            if (!cur || cur->euid != 0) {
+                ret = EPERM;
+            } else if (!bd) {
+                ret = ENOENT;
+            } else if (arg3 == 0 || arg3 > 256 ||
+                       check_user_range(arg4, arg3 * bd->sector_size) < 0) {
+                ret = EFAULT;
+            } else if (arg1 == 0) {
+                ret = EINVAL;
+            } else if (syscall_no == SYS_BLOCK_READ) {
+                ret = blockdev_read(bd, arg2, arg3, (uint8_t*)arg4);
+            } else {
+                ret = blockdev_write(bd, arg2, arg3,
+                                     (const uint8_t*)arg4);
+            }
+            break;
+        }
 
 
        

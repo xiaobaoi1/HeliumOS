@@ -103,6 +103,13 @@ struct fat32_dir {
 struct fat32_volume *fat32_mount(const struct ata_device *dev,
                                  uint32_t partition_lba);
 
+/* 释放一个挂载槽；之后 fat32_mount 可以复用该槽。 */
+void fat32_unmount(struct fat32_volume *vol);
+
+/* 读取 BPB 中的卷标/serial；分区表身份由调用者补齐。 */
+void fat32_volume_identity(const struct fat32_volume *vol,
+                           struct volume_identity *out);
+
 /* ★ 所有操作都带 vol 参数 */
 int fat32_open_file(struct fat32_volume *vol, const char *path,
                     struct fat32_file *file);

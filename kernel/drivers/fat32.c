@@ -11,7 +11,6 @@
 #define FAT32_MAX_VOLUMES 4
 
 static struct fat32_volume fat32_volumes[FAT32_MAX_VOLUMES];
-static int fat32_volume_count = 0;
 
 /* FAT 扇区单槽缓存（FAT 表访问有强局部性，单槽足够） */
 static uint32_t fat_cache_lba = 0xFFFFFFFF;
@@ -235,12 +234,17 @@ static void write_sector_from_cluster(struct fat32_volume *vol, uint32_t cluster
 struct fat32_volume *fat32_mount(const struct ata_device *dev,
                                  uint32_t partition_lba) {
     if (!dev || !dev->present) return NULL;
-    if (fat32_volume_count >= FAT32_MAX_VOLUMES) {
+    struct fat32_volume *vol = NULL;
+    for (int i = 0; i < FAT32_MAX_VOLUMES; i++) {
+        if (!fat32_volumes[i].valid) {
+            vol = &fat32_volumes[i];
+            break;
+        }
+    }
+    if (!vol) {
         kprintf("[FAT32] ERROR: too many volumes\n");
         return NULL;
     }
-
-    struct fat32_volume *vol = &fat32_volumes[fat32_volume_count];
     memset(vol, 0, sizeof(*vol));
 
     uint8_t sector[SECTOR_SIZE];
@@ -261,8 +265,6 @@ struct fat32_volume *fat32_mount(const struct ata_device *dev,
     vol->last_alloc_hint = 2;
     vol->dev = dev;
 
-    fat32_volume_count++;
-
     kprintf("[FAT32] Mounted at LBA %d: bps=%d spc=%d fat_size=%d root=%d\n",
             partition_lba,
             vol->bpb.bytes_per_sector,
@@ -271,6 +273,32 @@ struct fat32_volume *fat32_mount(const struct ata_device *dev,
             vol->root_cluster);
 
     return vol;
+}
+
+void fat32_unmount(struct fat32_volume *vol) {
+    if (!vol) return;
+    if (vol->dev) {
+        fat_cache_valid = 0;
+        fat_cache_dev = NULL;
+    }
+    vol->dev = NULL;
+    vol->valid = 0;
+}
+
+void fat32_volume_identity(const struct fat32_volume *vol,
+                           struct volume_identity *out) {
+    if (!vol || !out) return;
+    memset(out, 0, sizeof(*out));
+    out->fat_serial = vol->bpb.volume_id;
+    int n = 0;
+    for (int i = 0; i < 11 && n < VOL_LABEL_LEN - 1; i++) {
+        char c = (char)vol->bpb.volume_label[i];
+        if (!c) break;
+        out->label[n++] = c;
+    }
+    while (n > 0 && (out->label[n - 1] == ' ' || out->label[n - 1] == '\t'))
+        n--;
+    out->label[n] = '\0';
 }
 
 /* 在目录里找一项。

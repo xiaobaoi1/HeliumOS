@@ -53,6 +53,7 @@ OBJS = $(BUILD_DIR)/start.o \
 	   $(BUILD_DIR)/idt.o \
 	   $(BUILD_DIR)/isr.o \
 	   $(BUILD_DIR)/volume.o \
+	   $(BUILD_DIR)/volmgr.o \
        $(BUILD_DIR)/path.o \
 	   $(BUILD_DIR)/ata.o \
 	   $(BUILD_DIR)/fat32.o \
@@ -63,6 +64,8 @@ OBJS = $(BUILD_DIR)/start.o \
 	   $(BUILD_DIR)/scheduler.o \
 	   $(BUILD_DIR)/keyboard.o \
 	   $(BUILD_DIR)/device.o \
+	   $(BUILD_DIR)/blockdev.o \
+	   $(BUILD_DIR)/devtree.o \
 	   $(BUILD_DIR)/ipc.o \
 	   $(BUILD_DIR)/token.o \
 	   $(BUILD_DIR)/random.o \
@@ -149,13 +152,14 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			dhcpclient desktop test_raw kilo test_malloc_loop \
 			grep find hexdump test_mui_draw test_mui_button test_mui_form \
 			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
-            media logon authd test_thread
+            media logon authd devmgr drvprobe test_thread
 
 # SYS:/ 目录分组。构建镜像时按职责复制，而不是把所有程序摊在根目录。
-SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr
+SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr devmgr
 SYSTEM_TOOLS = cat echo head tail wc grep find hexdump count \
                ping nc tcpserver http
 SYSTEM_APPS_SOFT = about photos calc netsurf 7zgui media kilo methylate
+DRIVER_APPS = drvprobe
 SYSTEM_TESTS = test testkill sleeper argtest test_write test_fault test_env \
                test_mmap test_stack test_dns test_input test_pty \
                test_namedpipe test_perm test_createwin test_ansi test_raw \
@@ -258,12 +262,12 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	    echo "losetup -f 失败"; exit 1; \
 	fi; \
 	echo "loop 分配: disk=$$DISK_LOOP part=$$PART_LOOP"; \
-	sudo mkfs.vfat -F 32 $$PART_LOOP > /dev/null; \
+	sudo mkfs.vfat -F 32 -n HELIUMOS $$PART_LOOP > /dev/null; \
 	sudo mount $$PART_LOOP /mnt/build; \
 	sudo mkdir -p /mnt/build/boot/grub /mnt/build/SYSTEM/BIN /mnt/build/SYSTEM/LIB \
 	    /mnt/build/SYSTEM/FONTS /mnt/build/SYSTEM/CONFIG /mnt/build/SYSTEM/TOOLS \
 	    /mnt/build/SYSTEM/TESTS /mnt/build/SYSTEM/DEV/INCLUDE /mnt/build/SYSTEM/DEV/LIB \
-	    /mnt/build/SYSTEM/DEV/SRC /mnt/build/APPS /mnt/build/SHARE/ICONS \
+	    /mnt/build/SYSTEM/DEV/SRC /mnt/build/SYSTEM/DRIVERS /mnt/build/APPS /mnt/build/SHARE/ICONS \
 	    /mnt/build/SHARE/EXAMPLES /mnt/build/USERS /mnt/build/TMP; \
 	sudo cp $(KERNEL_ELF) /mnt/build/boot/; \
 	sudo cp $(THIRD_PARTY)/fonts/unifont.hex /mnt/build/SYSTEM/FONTS/UNIFONT.HEX; \
@@ -280,6 +284,10 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	for app in $(SYSTEM_TESTS); do \
 	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/SYSTEM/TESTS/$$app; \
 	done; \
+	for app in $(DRIVER_APPS); do \
+	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/SYSTEM/DRIVERS/$$app.ELF; \
+	done; \
+	sudo cp user/drivers/DRIVER.INI /mnt/build/SYSTEM/DRIVERS/DRIVER.INI; \
 	for lib in $(USER_LIBS); do \
 	    sudo cp $(BUILD_DIR)/$$lib.so /mnt/build/SYSTEM/LIB/$$(echo $$lib | tr a-z A-Z).SO; \
 	done; \
@@ -296,6 +304,7 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	sudo cp user/example.gif /mnt/build/SHARE/EXAMPLES/EXAMPLE.GIF; \
 	sudo cp user/ime_dict.bin /mnt/build/SYSTEM/CONFIG/IME.DAT; \
 	sudo sh -c 'echo "int main() { return 42; }" > /mnt/build/SYSTEM/TESTS/TEST.C'; \
+	sudo sh -c 'printf "HELIUMOS\nLAYOUT=1\n" > /mnt/build/SYSTEM/VERSION'; \
 	echo "set timeout=5" | sudo tee /mnt/build/boot/grub/grub.cfg > /dev/null; \
 	echo "menuentry \"HeliumOS\" {" | sudo tee -a /mnt/build/boot/grub/grub.cfg > /dev/null; \
 	echo "  multiboot2 /boot/kernel.elf" | sudo tee -a /mnt/build/boot/grub/grub.cfg > /dev/null; \

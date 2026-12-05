@@ -94,6 +94,75 @@ static void port_start(uint8_t p) {
     port_write(p, PORT_CMD, cmd);
 }
 
+/* 初始化一个已确认 present 的 ATA 端口。返回 1 表示新接入。 */
+static int ahci_port_attach(int p) {
+    if (!g_abar || p < 0 || p >= AHCI_MAX_PORTS) return 0;
+    if (!g_ports[p].implemented || g_ports[p].present) return 0;
+
+    uint32_t ssts = port_read(p, PORT_SSTS);
+    uint32_t det = ssts & 0x0F;
+    uint32_t sig = port_read(p, PORT_SIG);
+    if (det != SSTS_DET_PRESENT || sig != SIG_ATA) return 0;
+
+    port_stop(p);
+
+    uint32_t clb = pmm_alloc_page();
+    uint32_t fb  = pmm_alloc_page();
+    uint32_t ct  = pmm_alloc_page();
+    uint32_t dma_pages = AHCI_DMA_BUF_SIZE / 4096;
+    uint32_t dma = pmm_alloc_pages(dma_pages);
+
+    if (!clb || !fb || !ct || !dma) {
+        kprintf("[AHCI] port %d: alloc failed\n", p);
+        if (clb) pmm_free_page(clb);
+        if (fb)  pmm_free_page(fb);
+        if (ct)  pmm_free_page(ct);
+        if (dma) pmm_free_pages(dma, dma_pages);
+        return 0;
+    }
+    memset((void*)clb, 0, 4096);
+    memset((void*)fb,  0, 4096);
+    memset((void*)ct,  0, 4096);
+
+    g_ports[p].clb_phys = clb;
+    g_ports[p].fb_phys  = fb;
+    g_ports[p].ct_phys  = ct;
+    g_ports[p].dma_phys = dma;
+    g_ports[p].dma_pages = dma_pages;
+    g_ports[p].present = 1;
+
+    port_write(p, PORT_CLB,  clb);
+    port_write(p, PORT_CLBU, 0);
+    port_write(p, PORT_FB,   fb);
+    port_write(p, PORT_FBU,  0);
+    port_write(p, PORT_IS, 0xFFFFFFFF);
+    port_write(p, PORT_IE, 0);
+
+    port_start(p);
+    for (int i = 0; i < 1000000; i++) {
+        if (!(port_read(p, PORT_CMD) & CMD_FR)) break;
+    }
+
+    g_dev_count++;
+    kprintf("[AHCI] port %d: SATA disk ready\n", p);
+    return 1;
+}
+
+static void ahci_port_detach(int p) {
+    if (p < 0 || p >= AHCI_MAX_PORTS || !g_ports[p].present) return;
+    port_stop(p);
+    if (g_ports[p].clb_phys) pmm_free_page(g_ports[p].clb_phys);
+    if (g_ports[p].fb_phys)  pmm_free_page(g_ports[p].fb_phys);
+    if (g_ports[p].ct_phys)  pmm_free_page(g_ports[p].ct_phys);
+    if (g_ports[p].dma_phys && g_ports[p].dma_pages)
+        pmm_free_pages(g_ports[p].dma_phys, g_ports[p].dma_pages);
+    memset(&g_ports[p], 0, sizeof(g_ports[p]));
+    g_ports[p].implemented = 1;
+    g_ports[p].port_no = (uint8_t)p;
+    if (g_dev_count > 0) g_dev_count--;
+    kprintf("[AHCI] port %d: SATA disk removed\n", p);
+}
+
 static int ahci_init_one(const struct pci_device *dev) {
     uint32_t bar5 = pci_read_config(dev->bus, dev->slot, dev->func, 0x24);
     if (bar5 & 0x1) {
@@ -135,55 +204,9 @@ static int ahci_init_one(const struct pci_device *dev) {
         uint32_t ssts = port_read(p, PORT_SSTS);
         uint32_t det = ssts & 0x0F;
         uint32_t sig = port_read(p, PORT_SIG);
-        kprintf("[AHCI] port %d: ssts=0x%x det=%u sig=0x%x\n", p, ssts, det, sig);
-        if (det != SSTS_DET_PRESENT) continue;
-
-        if (sig != SIG_ATA) {
-            kprintf("[AHCI] port %d: sig=0x%x (non-ATA)\n", p, sig);
-            continue;
-        }
-
-        port_stop(p);
-
-        uint32_t clb = pmm_alloc_page();
-        uint32_t fb  = pmm_alloc_page();
-        uint32_t ct  = pmm_alloc_page();
-        uint32_t dma_pages = AHCI_DMA_BUF_SIZE / 4096;
-        uint32_t dma = pmm_alloc_pages(dma_pages);
-
-        if (!clb || !fb || !ct || !dma) {
-            kprintf("[AHCI] port %d: alloc failed\n", p);
-            if (clb) pmm_free_page(clb);
-            if (fb)  pmm_free_page(fb);
-            if (ct)  pmm_free_page(ct);
-            if (dma) pmm_free_pages(dma, dma_pages);
-            continue;
-        }
-        memset((void*)clb, 0, 4096);
-        memset((void*)fb,  0, 4096);
-        memset((void*)ct,  0, 4096);
-
-        g_ports[p].clb_phys = clb;
-        g_ports[p].fb_phys  = fb;
-        g_ports[p].ct_phys  = ct;
-        g_ports[p].dma_phys = dma;
-        g_ports[p].dma_pages = dma_pages;
-        g_ports[p].present = 1;
-
-        port_write(p, PORT_CLB,  clb);
-        port_write(p, PORT_CLBU, 0);
-        port_write(p, PORT_FB,   fb);
-        port_write(p, PORT_FBU,  0);
-        port_write(p, PORT_IS, 0xFFFFFFFF);
-        port_write(p, PORT_IE, 0);
-
-        port_start(p);
-        for (int i = 0; i < 1000000; i++) {
-            if (!(port_read(p, PORT_CMD) & CMD_FR)) break;
-        }
-
-        kprintf("[AHCI] port %d: SATA disk ready\n", p);
-        g_dev_count++;
+        kprintf("[AHCI] port %d: ssts=0x%x det=%u sig=0x%x\n",
+                p, ssts, det, sig);
+        (void)ahci_port_attach(p);
     }
 
     g_ready = 1;
@@ -202,6 +225,26 @@ int ahci_init(void) {
 
 int ahci_ready(void) { return g_ready; }
 int ahci_device_count(void) { return g_dev_count; }
+
+/* 轮询 AHCI 端口变化；返回新增/移除的端口数量。 */
+int ahci_rescan(void) {
+    if (!g_ready || !g_abar) return 0;
+    int changed = 0;
+    for (int p = 0; p < AHCI_MAX_PORTS; p++) {
+        if (!g_ports[p].implemented) continue;
+        uint32_t ssts = port_read(p, PORT_SSTS);
+        uint32_t det = ssts & 0x0F;
+        uint32_t sig = port_read(p, PORT_SIG);
+        int present = (det == SSTS_DET_PRESENT && sig == SIG_ATA);
+        if (present && !g_ports[p].present) {
+            if (ahci_port_attach(p)) changed++;
+        } else if (!present && g_ports[p].present) {
+            ahci_port_detach(p);
+            changed++;
+        }
+    }
+    return changed;
+}
 
 int ahci_get_port(int idx) {
     int n = 0;

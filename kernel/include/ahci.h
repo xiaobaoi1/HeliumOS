@@ -61,6 +61,7 @@ int  ahci_init(void);
 int  ahci_ready(void);
 int  ahci_device_count(void);
 int  ahci_get_port(int idx);
+int  ahci_rescan(void);
 int  ahci_read_sectors(uint8_t port, uint32_t lba, uint32_t count, uint8_t *buffer);
 int  ahci_write_sectors(uint8_t port, uint32_t lba, uint32_t count, const uint8_t *buffer);
 

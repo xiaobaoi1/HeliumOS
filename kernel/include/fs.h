@@ -80,6 +80,9 @@ void fs_init(void);
  */
 void fs_release_all(struct task *task);
 
+/* 卷被移除时，使所有进程指向该卷的文件/目录句柄失效。 */
+void fs_invalidate_volume(struct volume *vol);
+
 /* ---------- 文件 API ---------- */
 fd_t fs_open(const char *path, int flags);
 int  fs_read(fd_t fd, void *buf, uint32_t n);

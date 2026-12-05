@@ -5,12 +5,19 @@
 #include <stddef.h>
 #include <string.h>
 #include <ahci.h>
+#include <blockdev.h>
+#include <devtree.h>
+#include <volmgr.h>
+#include <errno.h>
 
 
 static struct ata_device g_devices[ATA_MAX_DEVICES];
 static int g_count = 0;
 
 static int g_ata_mode = ATA_MODE_PIO;
+
+static void ata_register_blockdevs(void);
+static int ata_unregister_blockdevs(void);
 
 int ata_get_mode(void) { return g_ata_mode; }
 
@@ -82,6 +89,7 @@ void ata_init(void) {
             g_count++;
         }
         kprintf("[ATA] %d drive(s) detected, mode=AHCI\n", g_count);
+        ata_register_blockdevs();
         return;
     }
 
@@ -124,6 +132,7 @@ void ata_init(void) {
     kprintf("[ATA] %d drive(s) detected, mode=%s\n",
             g_count,
             g_ata_mode == ATA_MODE_BMIDE ? "BMIDE" : "PIO");
+    ata_register_blockdevs();
 }
 
 int ata_device_count(void) { return g_count; }
@@ -268,4 +277,81 @@ void ata_flush(const struct ata_device *dev) {
     if (!dev || !dev->present) return;
     outb(dev->io_base + ATA_REG_COMMAND, ATA_CMD_FLUSH);
     ata_wait_bsy(dev->io_base);
+}
+
+/* ---------- blockdev / devtree 适配 ---------- */
+
+static int ata_bd_read(void *priv, uint32_t lba, uint32_t count,
+                       uint8_t *buf) {
+    return ata_read_sectors((const struct ata_device*)priv, lba, count, buf);
+}
+
+static int ata_bd_write(void *priv, uint32_t lba, uint32_t count,
+                        const uint8_t *buf) {
+    const struct ata_device *dev = (const struct ata_device*)priv;
+    if (!dev || !buf) return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        if (ata_write_sector(dev, lba + i, buf + i * 512) < 0) return -1;
+    }
+    return 0;
+}
+
+static void ata_bd_flush(void *priv) {
+    ata_flush((const struct ata_device*)priv);
+}
+
+static void ata_register_blockdevs(void) {
+    for (int i = 0; i < g_count; i++) {
+        struct ata_device *dev = &g_devices[i];
+        if (!dev->present) continue;
+        char name[16];
+        snprintf(name, sizeof(name), "ata%d", i);
+        int id = blockdev_register(name, 512, 0, dev,
+                                   ata_bd_read, ata_bd_write, ata_bd_flush);
+        if (id >= 0) {
+            struct blockdev *bd = blockdev_get((uint32_t)id);
+            devtree_add_block(bd,
+                              dev->ahci_port != 0xFF ? DEVTREE_BUS_AHCI
+                                                     : DEVTREE_BUS_PLATFORM,
+                              0);
+        }
+    }
+}
+
+static int ata_unregister_blockdevs(void) {
+    int blocked = 0;
+    for (int i = 0; i < g_count; i++) {
+        struct blockdev *bd = blockdev_get_by_priv(&g_devices[i]);
+        if (!bd) continue;
+        if (volmgr_remove_block(bd) == EBUSY) {
+            kprintf("[ATA] keeping SYS blockdev %s attached\n", bd->name);
+            blocked = 1;
+            continue;
+        }
+        devtree_remove_block(bd);
+        blockdev_unregister(bd->id, &g_devices[i]);
+    }
+    return blocked ? -1 : 0;
+}
+
+int ata_rescan(void) {
+    if (g_ata_mode != ATA_MODE_AHCI) return 0;
+    if (!ahci_ready()) return 0;
+
+    if (ata_unregister_blockdevs() < 0) {
+        kprintf("[ATA] rescan blocked: system volume is still attached\n");
+        return -1;
+    }
+    g_count = 0;
+    for (int i = 0; i < ahci_device_count() && g_count < ATA_MAX_DEVICES; i++) {
+        int port = ahci_get_port(i);
+        if (port < 0) continue;
+        struct ata_device *d = &g_devices[g_count];
+        memset(d, 0, sizeof(*d));
+        d->present = 1;
+        d->ahci_port = (uint8_t)port;
+        g_count++;
+    }
+    ata_register_blockdevs();
+    return g_count;
 }
