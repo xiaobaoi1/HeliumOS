@@ -126,6 +126,35 @@ static char scancode_to_ascii(uint8_t scancode) {
     return base;
 }
 
+/* 把方向键等映射成终端 ESC 序列，每个字节投递一个 INPUT_KEY。 */
+static void post_escape_sequence(const char *seq) {
+    if (!seq) return;
+    for (int i = 0; seq[i]; i++) {
+        struct input_event ev = {
+            .type = INPUT_KEY,
+            .code = (uint32_t)(unsigned char)seq[i],
+            .x = 0, .y = 0,
+            .mods = input_get_mods(),
+        };
+        input_post(&ev);
+    }
+}
+
+static const char *extended_escape_sequence(uint8_t scancode) {
+    switch (scancode) {
+        case 0x48: return "\x1b[A";   /* 上 */
+        case 0x50: return "\x1b[B";   /* 下 */
+        case 0x4D: return "\x1b[C";   /* 右 */
+        case 0x4B: return "\x1b[D";   /* 左 */
+        case 0x47: return "\x1b[H";   /* Home */
+        case 0x4F: return "\x1b[F";   /* End */
+        case 0x53: return "\x1b[3~";  /* Delete */
+        case 0x49: return "\x1b[5~";  /* PageUp */
+        case 0x51: return "\x1b[6~";  /* PageDown */
+        default:   return NULL;
+    }
+}
+
 void keyboard_handle_irq(void) {
     uint8_t status = inb(0x64);
     if (!(status & 0x01)) return;   /* OBF 无数据 */
@@ -146,13 +175,30 @@ void keyboard_handle_irq(void) {
     }
     if (extended_prefix) {
         extended_prefix = 0;
+
+        /* Win 键（左右）只更新修饰键状态。 */
         if (data == 0x5B || data == 0x5C) {
             win_pressed = 1;
             update_mods();
-        } else if (data == 0xDB || data == 0xDC) {
+            return;
+        }
+        if (data == 0xDB || data == 0xDC) {
             win_pressed = 0;
             update_mods();
+            return;
         }
+
+        /* E0 扩展的右 Ctrl / 右 Alt。 */
+        if (data == 0x1D) { ctrl_pressed = 1; update_mods(); return; }
+        if (data == 0x9D) { ctrl_pressed = 0; update_mods(); return; }
+        if (data == 0x38) { alt_pressed = 1; update_mods(); return; }
+        if (data == 0xB8) { alt_pressed = 0; update_mods(); return; }
+
+        /* 扩展键的释放码直接忽略。 */
+        if (data & 0x80) return;
+
+        /* 方向键 / Home / End / Delete / PageUp / PageDown。 */
+        post_escape_sequence(extended_escape_sequence(data));
         return;
     }
 
@@ -169,30 +215,8 @@ void keyboard_handle_irq(void) {
         return;
     }
 
-    /* 方向键等 ESC 序列 */
-    const char *seq = 0;
-    switch (data) {
-        case 0x48: seq = "\x1b[A"; break;
-        case 0x50: seq = "\x1b[B"; break;
-        case 0x4D: seq = "\x1b[C"; break;
-        case 0x4B: seq = "\x1b[D"; break;
-        case 0x47: seq = "\x1b[H"; break;
-        case 0x4F: seq = "\x1b[F"; break;
-        case 0x53: seq = "\x1b[3~"; break;
-        case 0x49: seq = "\x1b[5~"; break;
-        case 0x51: seq = "\x1b[6~"; break;
-    }
-    if (seq) {
-        for (int i = 0; seq[i]; i++) {
-            struct input_event ev = {
-                .type = INPUT_KEY,
-                .code = (uint32_t)(unsigned char)seq[i],
-                .x = 0, .y = 0,
-                .mods = input_get_mods(),
-            };
-            input_post(&ev);
-        }
-    }
+    /* 非 E0 前缀的老式方向键 / 小键盘键。 */
+    post_escape_sequence(extended_escape_sequence(data));
 }
 
 /* ---------- device_ops 实现 ---------- */

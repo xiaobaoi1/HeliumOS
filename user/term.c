@@ -670,6 +670,9 @@ static struct ime_ctx g_term_ime;
 static uint32_t g_ime_save[IME_BAR_W * FONT_H];
 static int g_ime_saved_w;
 static int g_ime_visible;
+static int g_esc_state;     /* 1 = ESC, 2 = ESC [ / ESC O */
+static unsigned char g_esc_seq[8];
+static int g_esc_len;
 static void ime_restore(void);
 static void ime_draw(void);
 static int  g_inbox_w = -1;
@@ -884,6 +887,18 @@ static int ime_key(int key, unsigned int mods) {
     return handled;
 }
 
+static void term_ime_cancel(void) {
+    if (g_term_ime.pinyin_len || g_term_ime.show_hint)
+        ime_key(27, 0);
+}
+
+static void term_esc_flush(void) {
+    for (int i = 0; i < g_esc_len; i++)
+        pty_write(g_master, (char*)&g_esc_seq[i], 1);
+    g_esc_len = 0;
+    g_esc_state = 0;
+}
+
 static int g_tab_gen = 0;
 
 static void term_spawn_tab(void) {
@@ -1079,6 +1094,99 @@ int main(int argc, char **argv) {
                     mui_scroll_end(&g_scroll);
                     term_view_update();
                 }
+
+                /* IME 拼音输入中，PageUp/PageDown 是 ESC [5~ / ESC [6~。
+                 * 此时先把序列缓存起来：如果是翻页键就交给 IME，
+                 * 否则取消 IME 后原样转发给 PTY。 */
+                if (g_term_ime.active && g_term_ime.pinyin_len > 0) {
+                    int code = (int)ev.code;
+                    unsigned char uc = (unsigned char)ev.code;
+
+                    if (g_esc_len > 0 || code == 27) {
+                        if (g_esc_len < (int)sizeof(g_esc_seq))
+                            g_esc_seq[g_esc_len++] = uc;
+
+                        if (g_esc_len == 1) {
+                            g_esc_state = 1;
+                            continue;
+                        }
+
+                        if (g_esc_state == 1) {
+                            if (uc == '[' || uc == 'O') {
+                                g_esc_state = 2;
+                                continue;
+                            }
+                            /* ESC + 普通字符：取消拼音，ESC 原样给 PTY。 */
+                            term_ime_cancel();
+                            term_esc_flush();
+                            /* 当前字符继续走下面的普通按键路径。 */
+                        } else {
+                            if ((uc >= '0' && uc <= '9') ||
+                                uc == ';' || uc == '?')
+                                continue;
+
+                            if (uc >= 0x40 && uc <= 0x7E) {
+                                if (uc == '~' && g_esc_len >= 3 &&
+                                    g_esc_seq[1] == '[' &&
+                                    (g_esc_seq[2] == '5' ||
+                                     g_esc_seq[2] == '6')) {
+                                    ime_key(g_esc_seq[2] == '5'
+                                                ? IME_KEY_PAGE_UP
+                                                : IME_KEY_PAGE_DOWN,
+                                            ev.extra);
+                                    g_esc_len = 0;
+                                    g_esc_state = 0;
+                                    continue;
+                                }
+
+                                /* 方向键/Home/End 等：退出输入法并转发。 */
+                                term_ime_cancel();
+                                term_esc_flush();
+                                continue;
+                            }
+
+                            term_ime_cancel();
+                            term_esc_flush();
+                            continue;
+                        }
+                    }
+
+                    if (code == 27) {
+                        g_esc_seq[0] = 27;
+                        g_esc_len = 1;
+                        g_esc_state = 1;
+                        continue;
+                    }
+                }
+
+                /* 方向键/Home/End/PageUp 在键盘驱动中是多个独立的
+                 * ESC 序列事件。IME 若处于激活状态，会把序列尾部的
+                 * A/B/C/D 当成拼音字母吞掉，导致 shell 收不到方向键。
+                 * 这里在 TERM 层先识别并原样转发整个 ESC 序列，绕过 IME。 */
+                if (g_esc_state) {
+                    char c = (char)ev.code;
+                    pty_write(g_master, &c, 1);
+                    if (g_esc_state == 1) {
+                        g_esc_state = (c == '[' || c == 'O') ? 2 : 0;
+                    } else if ((c >= 'A' && c <= 'Z') || c == '~') {
+                        g_esc_state = 0;
+                    }
+                    continue;
+                }
+
+                if ((int)ev.code == 27) {
+                    /* 先让 IME 取消未完成的拼音，同时把 ESC 原样交给
+                     * 终端，保证 shell 能继续解析后续的 ESC [ 序列。 */
+                    if (g_term_ime.active &&
+                        (g_term_ime.pinyin_len || g_term_ime.show_hint))
+                        ime_key((int)ev.code, ev.extra);
+
+                    char c = (char)ev.code;
+                    pty_write(g_master, &c, 1);
+                    g_esc_state = 1;
+                    continue;
+                }
+
                 if (!ime_key((int)ev.code, ev.extra)) {
                     char c = (char)ev.code;
                     pty_write(g_master, &c, 1);

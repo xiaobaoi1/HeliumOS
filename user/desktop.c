@@ -85,6 +85,7 @@ static char g_preview_buffer_shm[16];
 static uint32_t g_preview_win_id;
 static char g_preview_title[32];
 static int g_preview_anchor_x;
+static int g_preview_popup_x = -1;
 static uint32_t g_taskbar_context_id;
 static uint32_t g_preview_close_deadline;
 static uint32_t g_pending_taskbar_menu_id;
@@ -424,7 +425,7 @@ struct fm_win {
 
     int  input_mode;
     char input_prompt[24];
-    char status[64];
+    char status[160];
 
     int menu_open;
     int menu_target;
@@ -3460,6 +3461,13 @@ static void open_taskbar_preview(uint32_t win_id, int x) {
         if (g_win_list[i].id == win_id) { index = i; break; }
     if (index < 0) return;
 
+    int popup_x = x - PREVIEW_POPUP_W / 2;
+    int popup_y = g_H - PANEL_H - PREVIEW_POPUP_H - 2;
+    if (popup_x < 0) popup_x = 0;
+    if (popup_x + PREVIEW_POPUP_W > g_W)
+        popup_x = g_W - PREVIEW_POPUP_W;
+    if (popup_y < 0) popup_y = 0;
+
     if (!g_menu_visible) {
         g_menu_state = MENU_STATE_TASKBAR_PREVIEW;
         g_menu_w = PREVIEW_POPUP_W;
@@ -3467,16 +3475,25 @@ static void open_taskbar_preview(uint32_t win_id, int x) {
         strcpy(g_menu_shm, "menu-shm");
         char ev_name[24];
         strcpy(ev_name, "menu-ev");
-        int popup_x = x - g_menu_w / 2;
-        int popup_y = g_H - PANEL_H - g_menu_h - 2;
-        if (popup_x < 0) popup_x = 0;
-        if (popup_x + g_menu_w > g_W) popup_x = g_W - g_menu_w;
-        if (popup_y < 0) popup_y = 0;
         if (wm_create_window("", WM_KIND_POPUP, popup_x, popup_y,
                              g_menu_w, g_menu_h, &g_menu_pixels, &g_menu_hdr,
                              g_menu_shm, ev_name, &g_menu_ev) < 0)
             return;
         g_menu_visible = 1;
+        g_preview_popup_x = popup_x;
+    } else if (g_preview_popup_x != popup_x) {
+        /* 只更新内容而不移动 POPUP 会导致预览停在上一个任务栏按钮上方。
+         * WM 支持移动 POPUP；移动消息是异步的，但内容更新仍写入同一 shm。 */
+        struct wm_move_request req;
+        memset(&req, 0, sizeof(req));
+        req.magic = WM_MAGIC;
+        req.type = WM_REQ_MOVE;
+        req.owner_pid = proc_getpid();
+        strncpy(req.shm_name, g_menu_shm, sizeof(req.shm_name) - 1);
+        req.x = popup_x;
+        req.y = popup_y;
+        if (pipe_write(g_inbox_w, &req, sizeof(req)) == sizeof(req))
+            g_preview_popup_x = popup_x;
     }
 
     if (g_preview_win_id != win_id) {
@@ -3632,6 +3649,7 @@ static void handle_menu_event(struct wm_event *ev) {
         if (g_menu_ev >= 0) { pipe_close(g_menu_ev); g_menu_ev = -1; }
         g_menu_visible = 0;
         g_preview_win_id = 0;
+        g_preview_popup_x = -1;
         if (g_pending_taskbar_menu_id) {
             uint32_t win_id = g_pending_taskbar_menu_id;
             int x = g_pending_taskbar_menu_x;

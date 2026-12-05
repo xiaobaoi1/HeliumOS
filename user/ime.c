@@ -199,10 +199,11 @@ int ime_process_key(struct ime_ctx *ctx, int key, unsigned int mods,
         return 1;
     }
 
-    /* '-' / '=' 翻页 */
-    if (key == '-' || key == '=') {
+    /* '-' / '=' 翻页；同时兼容 ',' / '.' 和 TERM 的 PageUp/PageDown。 */
+    if (key == '-' || key == ',' || key == IME_KEY_PAGE_UP ||
+        key == '=' || key == '.' || key == IME_KEY_PAGE_DOWN) {
         if (ctx->pinyin_len == 0) return 0;
-        if (key == '-') {
+        if (key == '-' || key == ',' || key == IME_KEY_PAGE_UP) {
             if (ctx->page > 0) {
                 ctx->page--;
                 ctx->sel = 0;

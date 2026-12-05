@@ -278,31 +278,146 @@ static void add_history(const char *line) {
     }
 }
 
+/* ---------- UTF-8 行编辑辅助 ----------
+ * SHELL 的 buf 仍然按字节保存命令，但光标移动、退格、重绘
+ * 必须按 UTF-8 字符和显示列处理；否则中文会被拆成半个字符。
+ */
+
+static int utf8_seq_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 0;
+}
+
+static int utf8_decode_one(const char *s, int n, uint32_t *cp) {
+    if (!s || n <= 0) return 0;
+    unsigned char c = (unsigned char)s[0];
+    int len = utf8_seq_len(c);
+    if (len <= 0 || len > n) return 0;
+
+    uint32_t v;
+    if (len == 1) {
+        v = c;
+    } else {
+        v = c & (len == 2 ? 0x1F : len == 3 ? 0x0F : 0x07);
+        for (int i = 1; i < len; i++) {
+            unsigned char x = (unsigned char)s[i];
+            if ((x & 0xC0) != 0x80) return 0;
+            v = (v << 6) | (x & 0x3F);
+        }
+        if ((len == 2 && v < 0x80) ||
+            (len == 3 && v < 0x800) ||
+            (len == 4 && v < 0x10000) ||
+            v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF))
+            return 0;
+    }
+    if (cp) *cp = v;
+    return len;
+}
+
+static int utf8_prev(const char *buf, int idx) {
+    if (idx <= 0) return 0;
+    int i = idx - 1;
+    while (i > 0 && (((unsigned char)buf[i] & 0xC0) == 0x80)) i--;
+    return i;
+}
+
+static int utf8_next(const char *buf, int len, int idx) {
+    if (idx >= len) return len;
+    uint32_t cp;
+    int n = utf8_decode_one(buf + idx, len - idx, &cp);
+    return (n > 0) ? idx + n : idx + 1;
+}
+
+/* 近似 wcwidth：与 TERM 的 unifont 宽度保持一致。
+ * 中文、日文、韩文、全角符号按 2 列；组合字符按 0 列。 */
+static int utf8_cp_width(uint32_t cp) {
+    if (cp == 0 || cp < 0x20 || (cp >= 0x7F && cp < 0xA0))
+        return 0;
+    if ((cp >= 0x0300 && cp <= 0x036F) ||
+        (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F))
+        return 0;
+    if (cp >= 0x1100 &&
+        (cp <= 0x115F || cp == 0x2329 || cp == 0x232A ||
+         (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) ||
+         (cp >= 0xAC00 && cp <= 0xD7A3) ||
+         (cp >= 0xF900 && cp <= 0xFAFF) ||
+         (cp >= 0xFE10 && cp <= 0xFE19) ||
+         (cp >= 0xFE30 && cp <= 0xFE6F) ||
+         (cp >= 0xFF00 && cp <= 0xFF60) ||
+         (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+         (cp >= 0x1F300 && cp <= 0x1F64F) ||
+         (cp >= 0x1F900 && cp <= 0x1F9FF) ||
+         (cp >= 0x20000 && cp <= 0x3FFFD)))
+        return 2;
+    return 1;
+}
+
+static int utf8_width(const char *buf, int len) {
+    int width = 0;
+    int i = 0;
+    while (i < len) {
+        uint32_t cp;
+        int n = utf8_decode_one(buf + i, len - i, &cp);
+        if (n <= 0) { width++; i++; continue; }
+        width += utf8_cp_width(cp);
+        i += n;
+    }
+    return width;
+}
+
+static void cursor_move_left(int cells) {
+    while (cells-- > 0) sys_write(1, "\x1b[D", 3);
+}
+
+static void cursor_move_right(int cells) {
+    while (cells-- > 0) sys_write(1, "\x1b[C", 3);
+}
+
 /* ---------- 行重绘 ----------
  * 假设光标在行内某处：\r 回行首 → 打 prompt（绿色）→ 打 buf（灰色）
- * → \x1b[K 清到行尾 → 回退 (len - cursor) 个字符到 cursor 处。
+ * → \x1b[K 清到行尾 → 按显示列回退到 cursor 处。
  * 一次 write 完成，避免多次系统调用。 */
 static void line_redraw(const char *buf, int len, int cursor) {
-    char out[1024];
+    char out[4096];
     int o = 0;
+
+    if (cursor < 0) cursor = 0;
+    if (cursor > len) cursor = len;
 
     out[o++] = '\r';
     /* 绿色 prompt "\x1b[92m$ \x1b[37m" */
     const char *p = "\x1b[92m$ \x1b[37m";
-    while (*p) out[o++] = *p++;
+    while (*p && o < (int)sizeof(out) - 1) out[o++] = *p++;
 
-    for (int i = 0; i < len && o < 900; i++) out[o++] = buf[i];
+    for (int i = 0; i < len && o < (int)sizeof(out) - 4; i++)
+        out[o++] = buf[i];
     out[o++] = '\x1b'; out[o++] = '['; out[o++] = 'K';
 
-    int back = len - cursor;
-    while (back-- > 0 && o < 1000) {
+    int back = utf8_width(buf + cursor, len - cursor);
+    while (back-- > 0 && o < (int)sizeof(out) - 3) {
         out[o++] = '\x1b'; out[o++] = '['; out[o++] = 'D';
     }
 
     sys_write(1, out, o);
 }
 
-/* ---------- 基础输入：读一行，带退格支持 ---------- */
+static int edit_insert(char *buf, int *len, int *cursor, int max,
+                       const char *s, int n) {
+    if (n <= 0 || *len + n >= max) return 0;
+    memmove(buf + *cursor + n, buf + *cursor, (size_t)(*len - *cursor + 1));
+    memcpy(buf + *cursor, s, (size_t)n);
+    *len += n;
+    *cursor += n;
+    return 1;
+}
+
+/* ---------- 基础输入：读一行，带 UTF-8/退格支持 ---------- */
 
 static int read_line(char *buf, int max) {
     int len = 0;
@@ -372,13 +487,28 @@ static int read_line(char *buf, int max) {
                     cursor = len;
                     line_redraw(buf, len, cursor);
                 } else if (final == 'C') {       /* 右 */
-                    if (cursor < len) { cursor++; sys_write(1, "\x1b[C", 3); }
+                    if (cursor < len) {
+                        uint32_t cp = 0;
+                        int n = utf8_decode_one(buf + cursor, len - cursor, &cp);
+                        int w = (n > 0) ? utf8_cp_width(cp) : 1;
+                        cursor += (n > 0) ? n : 1;
+                        cursor_move_right(w);
+                    }
                 } else if (final == 'D') {       /* 左 */
-                    if (cursor > 0) { cursor--; sys_write(1, "\x1b[D", 3); }
+                    if (cursor > 0) {
+                        int prev = utf8_prev(buf, cursor);
+                        uint32_t cp = 0;
+                        int n = utf8_decode_one(buf + prev, cursor - prev, &cp);
+                        int w = (n > 0) ? utf8_cp_width(cp) : 1;
+                        cursor = prev;
+                        cursor_move_left(w);
+                    }
                 } else if (final == 'H') {       /* Home */
-                    while (cursor > 0) { cursor--; sys_write(1, "\x1b[D", 3); }
+                    cursor = 0;
+                    line_redraw(buf, len, cursor);
                 } else if (final == 'F') {       /* End */
-                    while (cursor < len) { cursor++; sys_write(1, "\x1b[C", 3); }
+                    cursor = len;
+                    line_redraw(buf, len, cursor);
                 } else if (final == '~' && sl >= 3 && seq[1] == '5') {
                     /* PageUp：跳到历史最老一条 */
                     if (g_hist_count == 0) continue;
@@ -409,9 +539,10 @@ static int read_line(char *buf, int max) {
                 } else if (sl >= 3 && seq[1] == '3' && seq[2] == '~') {
                     /* Delete */
                     if (cursor < len) {
-                        for (int i = cursor; i < len - 1; i++) buf[i] = buf[i + 1];
-                        len--;
-                        buf[len] = '\0';
+                        int next = utf8_next(buf, len, cursor);
+                        memmove(buf + cursor, buf + next,
+                                (size_t)(len - next + 1));
+                        len -= next - cursor;
                         line_redraw(buf, len, cursor);
                     }
                 }
@@ -422,7 +553,11 @@ static int read_line(char *buf, int max) {
 
         /* ---------- 控制字符 ---------- */
         if (c == '\r' || c == '\n') {
-            while (cursor < len) { cursor++; sys_write(1, "\x1b[C", 3); }
+            if (cursor < len) {
+                int right = utf8_width(buf + cursor, len - cursor);
+                cursor = len;
+                cursor_move_right(right);
+            }
             sys_write(1, "\r\n", 2);
             buf[len] = '\0';
             return len;
@@ -446,27 +581,55 @@ static int read_line(char *buf, int max) {
 
         if (c == 0x7F || c == '\b') {            /* 退格 */
             if (cursor > 0) {
-                for (int i = cursor - 1; i < len - 1; i++) buf[i] = buf[i + 1];
-                len--;
-                cursor--;
-                buf[len] = '\0';
+                int prev = utf8_prev(buf, cursor);
+                int n = cursor - prev;
+                memmove(buf + prev, buf + cursor,
+                        (size_t)(len - cursor + 1));
+                len -= n;
+                cursor = prev;
                 line_redraw(buf, len, cursor);
             }
             continue;
         }
 
-        /* 可打印字符 */
-        if (c >= 0x20 && c < 0x7F) {
-            if (len >= max - 1) continue;
-            for (int i = len; i > cursor; i--) buf[i] = buf[i - 1];
-            buf[cursor] = c;
-            len++;
-            buf[len] = '\0';
-            if (cursor == len - 1) {
-                sys_write(1, &c, 1);
-                cursor++;
+        /* UTF-8 多字节字符：先收完整序列，再作为一次编辑插入。 */
+        if ((unsigned char)c >= 0x80) {
+            unsigned char seq[4];
+            uint32_t cp = 0;
+            int n = utf8_seq_len((unsigned char)c);
+            if (n <= 0) continue;
+
+            seq[0] = (unsigned char)c;
+            int got = 1;
+            for (int i = 1; i < n; i++) {
+                if (sys_read(0, (char*)&seq[i], 1) != 1) {
+                    got = 0;
+                    break;
+                }
+            }
+            if (!got || utf8_decode_one((char*)seq, n, &cp) <= 0)
+                continue;
+
+            if (!edit_insert(buf, &len, &cursor, max, (char*)seq, n))
+                continue;
+
+            if (cursor == len) {
+                sys_write(1, (char*)seq, n);
             } else {
-                cursor++;
+                line_redraw(buf, len, cursor);
+            }
+            continue;
+        }
+
+        /* 可打印 ASCII 字符 */
+        if (c >= 0x20 && c < 0x7F) {
+            char ch = c;
+            if (!edit_insert(buf, &len, &cursor, max, &ch, 1))
+                continue;
+
+            if (cursor == len) {
+                sys_write(1, &c, 1);
+            } else {
                 line_redraw(buf, len, cursor);
             }
             continue;

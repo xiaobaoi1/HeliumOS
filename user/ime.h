@@ -14,6 +14,10 @@ struct ime_ctx {
     int sel;             /* 当前页内选中项 */
 };
 
+/* TERM 将 PageUp/PageDown 的 ESC 序列转换成这两个内部键码。 */
+#define IME_KEY_PAGE_UP   0x1001
+#define IME_KEY_PAGE_DOWN 0x1002
+
 void ime_init(struct ime_ctx *ctx);
 
 /* 上屏回调：用于终端等非 mui_textbox 环境 */

@@ -1,5 +1,8 @@
 #include "ime_dict.h"
+#include "syscall.h"
+#include "sys/mman.h"
 #include "string.h"
+#include "stdio.h"
 
 /*
  * 词库二进制格式（小端）：
@@ -18,8 +21,11 @@
  * 记录按 py 升序、同音按 freq 降序排列。
  */
 
-extern const unsigned char ime_dict_blob[];
-extern const unsigned char ime_dict_blob_end[];
+#define IME_DICT_PATH "SYS:/IME.DAT"
+
+static const unsigned char *g_dict_base;
+static int g_dict_loaded;
+static int g_dict_failed;
 
 static unsigned int rd16(const unsigned char *p) {
     return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
@@ -53,12 +59,74 @@ static int cmp_py(const unsigned char *r, const char *py, unsigned int py_len) {
     return rl < py_len ? -1 : 1;
 }
 
+/* 按需把词库映射进当前进程。词库约 12MB，不再嵌入 TERM/DESKTOP，
+ * 避免每次打开终端都从 FAT32 读取并加载整块大文件。 */
+static int dict_header_valid(const unsigned char *base, unsigned int size) {
+    if (!base || size < 36) return 0;
+    if (memcmp(base, "IMEDICT", 8) != 0) return 0;
+    if (rd32(base + 8) != 1) return 0;              /* version */
+    if (rd32(base + 12) == 0) return 0;             /* record_count */
+    unsigned int total = rd32(base + 28);
+    unsigned int sparse_off = rd32(base + 20);
+    unsigned int sparse_count = rd32(base + 16);
+    unsigned int rec_off = rd32(base + 24);
+    if (total == 0 || total > size) return 0;
+    if (rec_off < 36 || rec_off > total) return 0;
+    if (sparse_count < 2 || sparse_off > total) return 0;
+    if (sparse_off + sparse_count * 4 > total) return 0;
+    return 1;
+}
+
 static const unsigned char *dict_base(void) {
-    return ime_dict_blob;
+    if (g_dict_loaded)
+        return g_dict_base;
+    if (g_dict_failed)
+        return NULL;
+
+    int fd = fs_open(IME_DICT_PATH, FS_O_RDONLY);
+    if (fd < 0) {
+        dprintf(2, "ime: cannot open %s (%d)\n", IME_DICT_PATH, fd);
+        g_dict_failed = 1;
+        return NULL;
+    }
+
+    struct fstat_buf st;
+    if (fs_fstat(fd, &st) < 0 || st.size < 36) {
+        dprintf(2, "ime: cannot stat %s\n", IME_DICT_PATH);
+        fs_close(fd);
+        g_dict_failed = 1;
+        return NULL;
+    }
+
+    unsigned int addr = sys_mmap(0, st.size, PROT_READ,
+                                 MAP_FILE, fd, 0);
+    fs_close(fd);
+    /* sys_mmap 失败时返回负错误码；不能只判断 -1。 */
+    if ((int)addr <= 0) {
+        dprintf(2, "ime: cannot map %s (%d bytes, %d)\n",
+                IME_DICT_PATH, st.size, (int)addr);
+        g_dict_failed = 1;
+        return NULL;
+    }
+
+    const unsigned char *base = (const unsigned char*)addr;
+    if (!dict_header_valid(base, st.size)) {
+        dprintf(2, "ime: invalid dictionary header: %s\n", IME_DICT_PATH);
+        sys_munmap(addr, st.size);
+        g_dict_failed = 1;
+        return NULL;
+    }
+
+    g_dict_base = base;
+    g_dict_loaded = 1;
+    dprintf(2, "ime: loaded %u records from %s\n",
+            rd32(base + 12), IME_DICT_PATH);
+    return g_dict_base;
 }
 
 unsigned int ime_dict_count(void) {
-    return rd32(dict_base() + 12);
+    const unsigned char *base = dict_base();
+    return base ? rd32(base + 12) : 0;
 }
 
 /* 记录拼音是否以 prefix 开头 */
@@ -96,7 +164,7 @@ int ime_lookup_prefix(const char *prefix, struct ime_candidate *out,
     unsigned int count, sparse_count, sparse_off, rec_off, total, plen, off;
     int cnt = 0;
 
-    if (!prefix || !prefix[0] || !out || max <= 0) return 0;
+    if (!prefix || !prefix[0] || !out || max <= 0 || !base) return 0;
     if (skip < 0) skip = 0;
 
     count = rd32(base + 12);
@@ -141,7 +209,7 @@ int ime_lookup_pinyin(const char *py, char *out, unsigned int outsz, int max) {
     unsigned int py_len, lo, hi, off, pos = 0;
     int cnt = 0;
 
-    if (!py || !py[0] || !out || outsz == 0 || max <= 0) return 0;
+    if (!py || !py[0] || !out || outsz == 0 || max <= 0 || !base) return 0;
 
     count = rd32(base + 12);
     sparse_count = rd32(base + 16);

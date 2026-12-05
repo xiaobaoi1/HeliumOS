@@ -367,6 +367,10 @@ int fat32_open_file(struct fat32_volume *vol, const char *path,
     if (!vol || !vol->valid || !path || !file) return EINVAL;
 
     if (path[0] == '/') path++;
+    /* "/" 本身是根目录，不是普通文件。VFS 的 path_exists() 用
+     * fs_open() 判断目录时依赖 EISDIR 结果；这里不能返回 ENOENT，
+     * 否则根目录会被误判为不存在。 */
+    if (*path == '\0') return EISDIR;
     uint32_t current_cluster = vol->root_cluster;
     char token[64];
 
