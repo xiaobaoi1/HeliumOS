@@ -13,14 +13,17 @@ blockdev ↔ devtree 关联
 ATA/AHCI 注册 blockdev
 AHCI 端口重扫
 设备 ADD/REMOVE 事件队列
-IDLE -> SYS_DEV_POLL 低频轮询
+IDLE -> SYS_DEV_POLL 低频兜底轮询
+DEVMGR 用户态服务
+DEVMGR -> SYS_DEV_POLL / SYS_DEV_EVENT
+SYSTEM/DRIVERS 驱动清单扫描
 ```
 
 尚未完成：
 
 ```text
-用户态驱动加载
-DEVMGR 服务
+用户态驱动加载/启动
+DEVMGR 规则匹配
 热插拔后自动挂载/卸载卷
 USB 总线
 PCIe hotplug
@@ -71,12 +74,31 @@ DEVTREE_EVENT_CHANGE
 
 ## 热插拔轮询
 
-不在 PIT IRQ 中做 AHCI 扫描；由 PID 2 的 `IDLE` 进程低频调用：
+不在 PIT IRQ 中做 AHCI 扫描。`DEVMGR` 服务每 500ms 主动触发，`IDLE`
+每 1s 做兜底：
 
 ```text
 SYS_DEV_POLL -> devtree_poll
   -> ahci_rescan()
   -> ata_rescan()    (仅端口发生变化)
+```
+
+`DEVMGR` 通过：
+
+```text
+SYS_DEV_EVENT
+```
+
+读取事件，并记录：
+
+```text
+devmgr: ADD id=1 class=1 bus=AHCI name=ata0
+```
+
+驱动清单目录：
+
+```text
+SYS:/SYSTEM/DRIVERS
 ```
 
 AHCI `rescan` 会：

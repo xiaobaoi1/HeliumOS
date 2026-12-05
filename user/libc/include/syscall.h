@@ -1,6 +1,8 @@
 #ifndef USER_SYSCALL_H
 #define USER_SYSCALL_H
 
+#include <stdint.h>
+
 /* ========== 进程控制 (1~9) ========== */
 #define SYS_EXIT          1
 #define SYS_GETPID        2
@@ -47,6 +49,15 @@
 #define SYS_DEV_IOCTL     54
 #define SYS_DEV_CLOSE     55
 #define SYS_DEV_POLL      171  /* 设备树/热插拔轮询 */
+#define SYS_DEV_EVENT     172  /* 取一个设备事件 */
+
+struct dev_event {
+    uint32_t type;
+    uint32_t id;
+    uint32_t class_id;
+    uint32_t bus;
+    char     name[24];
+};
 
 /* ========== 进程环境 (61~69) ========== */
 #define SYS_GETCWD        61
@@ -696,6 +707,10 @@ static inline int dev_close(int dev) {
 
 static inline int sys_dev_poll(void) {
     return __syscall(SYS_DEV_POLL, 0, 0, 0);
+}
+
+static inline int dev_event_poll(struct dev_event *ev) {
+    return __syscall(SYS_DEV_EVENT, (int)ev, 0, 0);
 }
 
 

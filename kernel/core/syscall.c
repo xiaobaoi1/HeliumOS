@@ -1493,6 +1493,19 @@ void syscall_handler(struct registers *regs) {
         case SYS_DEV_POLL:
             ret = devtree_poll();
             break;
+        case SYS_DEV_EVENT: {
+            struct devtree_event ev;
+            if (check_user_range(arg1, sizeof(ev)) < 0) {
+                ret = EFAULT;
+            } else if (devtree_poll_event(&ev) < 0) {
+                ret = -1;
+            } else if (copy_to_user(arg1, &ev, sizeof(ev)) < 0) {
+                ret = EFAULT;
+            } else {
+                ret = 0;
+            }
+            break;
+        }
 
 
        

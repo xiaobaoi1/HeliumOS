@@ -25,6 +25,7 @@ SYS:/
 │   ├── CONFIG/             系统配置、账户、权限、输入法词库
 │   ├── TOOLS/              命令行工具
 │   ├── TESTS/              系统自带测试程序
+│   ├── DRIVERS/            用户态驱动与 manifest
 │   └── DEV/                开发环境
 │       ├── TCC
 │       ├── INCLUDE/

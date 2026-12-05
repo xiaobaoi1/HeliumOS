@@ -473,6 +473,7 @@ int main(int argc, char **argv) {
 
     char *wm_argv[] = { "WM", NULL };
     char *dhcp_argv[] = { "DHCPCLIENT", NULL };
+    char *devmgr_argv[] = { "DEVMGR", NULL };
 
     unsigned int screen_w = (unsigned int)atoi(getenv("SCREEN_W")
                                                 ? getenv("SCREEN_W") : "1024");
@@ -497,6 +498,7 @@ int main(int argc, char **argv) {
 
     int wm_h = -1;
     int dhcp_h = -1;
+    int devmgr_h = -1;
     int login_h = -1;
     int login_success_fd = -1;
     unsigned int login_generation = 0;
@@ -516,6 +518,9 @@ int main(int argc, char **argv) {
     dhcp_h = spawn_system_service("SYS:/SYSTEM/BIN/DHCPCLIENT", dhcp_argv, NULL,
                                   CLASS_SERVICE, 0);
     dprintf(2, "init: DHCP client handle=%d\n", dhcp_h);
+    devmgr_h = spawn_system_service("SYS:/SYSTEM/BIN/DEVMGR", devmgr_argv, NULL,
+                                    CLASS_SERVICE, 0);
+    dprintf(2, "init: DEVMGR handle=%d\n", devmgr_h);
     sys_sleep_ms(100);
 
     /* init 主循环：监督系统服务、登录窗口、会话控制与桌面进程。 */
@@ -558,6 +563,21 @@ int main(int argc, char **argv) {
             proc_close(dhcp_h);
             dprintf(2, "init: DHCP exited status=%d (not restarted)\n", status);
             dhcp_h = -1;
+        }
+
+        /* 设备管理器常驻；异常退出后由 init 拉起。 */
+        if (devmgr_h < 0) {
+            devmgr_h = spawn_system_service("SYS:/SYSTEM/BIN/DEVMGR",
+                                            devmgr_argv, NULL,
+                                            CLASS_SERVICE, 0);
+            if (devmgr_h < 0) sys_sleep_ms(500);
+        } else if (proc_wait(devmgr_h, &status, 5) == OK) {
+            proc_close(devmgr_h);
+            dprintf(2, "init: DEVMGR exited status=%d, restart\n", status);
+            devmgr_h = spawn_system_service("SYS:/SYSTEM/BIN/DEVMGR",
+                                            devmgr_argv, NULL,
+                                            CLASS_SERVICE, 0);
+            sys_sleep_ms(100);
         }
 
         /* 需要登录且当前没有登录窗口时启动一个。 */

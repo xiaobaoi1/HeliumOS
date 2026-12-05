@@ -151,10 +151,10 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			dhcpclient desktop test_raw kilo test_malloc_loop \
 			grep find hexdump test_mui_draw test_mui_button test_mui_form \
 			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
-            media logon authd
+            media logon authd devmgr
 
 # SYS:/ 目录分组。构建镜像时按职责复制，而不是把所有程序摊在根目录。
-SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr
+SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr devmgr
 SYSTEM_TOOLS = cat echo head tail wc grep find hexdump count \
                ping nc tcpserver http
 SYSTEM_APPS_SOFT = about photos calc netsurf 7zgui media kilo methylate
@@ -265,7 +265,7 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	sudo mkdir -p /mnt/build/boot/grub /mnt/build/SYSTEM/BIN /mnt/build/SYSTEM/LIB \
 	    /mnt/build/SYSTEM/FONTS /mnt/build/SYSTEM/CONFIG /mnt/build/SYSTEM/TOOLS \
 	    /mnt/build/SYSTEM/TESTS /mnt/build/SYSTEM/DEV/INCLUDE /mnt/build/SYSTEM/DEV/LIB \
-	    /mnt/build/SYSTEM/DEV/SRC /mnt/build/APPS /mnt/build/SHARE/ICONS \
+	    /mnt/build/SYSTEM/DEV/SRC /mnt/build/SYSTEM/DRIVERS /mnt/build/APPS /mnt/build/SHARE/ICONS \
 	    /mnt/build/SHARE/EXAMPLES /mnt/build/USERS /mnt/build/TMP; \
 	sudo cp $(KERNEL_ELF) /mnt/build/boot/; \
 	sudo cp $(THIRD_PARTY)/fonts/unifont.hex /mnt/build/SYSTEM/FONTS/UNIFONT.HEX; \
