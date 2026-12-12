@@ -493,21 +493,38 @@ static int tab_fit_count(int start, int limit) {
 
 /* ---------- 窗口装饰 ---------- */
 
+static void draw_glyph_alpha(int x, int y, int gw, uint32_t fg,
+                             const uint8_t *cov) {
+    int fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
+    for (int r = 0; r < FONT_H; r++) {
+        for (int j = 0; j < gw; j++) {
+            int a = cov[r * 16 + j];
+            if (!a) continue;
+            int px = x + j, py = y + r;
+            if (px < 0 || py < 0 || px >= (int)g_W || py >= (int)g_H) continue;
+            unsigned int *dstp = g_back + py * g_pitch_px + px;
+            if (a == 255) { *dstp = fg; continue; }
+            unsigned int dst = *dstp;
+            int dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
+            int rr = dr + ((fr - dr) * a >> 8);
+            int gg = dg + ((fgc - dg) * a >> 8);
+            int bb = db + ((fb - db) * a >> 8);
+            *dstp = (rr << 16) | (gg << 8) | bb;
+        }
+    }
+}
+
 static void draw_tab_text(int x, int y, int limit, const char *s) {
     const unsigned char *p = (const unsigned char*)s;
     while (*p) {
         uint32_t cp;
         int n = ufont_utf8_decode(p, &cp);
-        const uint8_t *g = wm_font_glyph((int)cp);
+        const uint8_t *g = wm_font_glyph_cov((int)cp);
         int gw = wm_font_width((int)cp);
-        if (!g) { g = wm_font_glyph('?'); gw = wm_font_width('?'); }
+        if (!g) { g = wm_font_glyph_cov('?'); gw = wm_font_width('?'); }
         if (!gw) gw = FONT_W;
         if (x + gw > limit) break;
-        if (g) for (int r = 0; r < FONT_H; r++) for (int j = 0; j < gw; j++) {
-            int bit = gw == 16 ? (g[r*2 + (j>>3)] & (0x80 >> (j&7)))
-                               : (g[r] & (0x80 >> j));
-            if (bit) put_pixel_buf(g_back, x + j, y + r, 0xFFFFFF);
-        }
+        if (g) draw_glyph_alpha(x, y, gw, 0xFFFFFF, g);
         x += gw; p += n;
     }
 }
@@ -589,21 +606,15 @@ static void draw_title_text(struct window *w) {
     while (*p) {
         uint32_t cp;
         int n = ufont_utf8_decode(p, &cp);
-        const uint8_t *g = wm_font_glyph((int)cp);
+        const uint8_t *g = wm_font_glyph_cov((int)cp);
         int gw = wm_font_width((int)cp);
-        if (!g) { g = wm_font_glyph('?'); gw = wm_font_width('?'); }
+        if (!g) { g = wm_font_glyph_cov('?'); gw = wm_font_width('?'); }
         if (!gw) gw = FONT_W;
         if (tx + gw > tx_limit) break;
         if (g) {
-            for (int r = 0; r < FONT_H; r++) {
-                for (int j = 0; j < gw; j++) {
-                    int bit = gw == 16 ? (g[r*2 + (j>>3)] & (0x80 >> (j&7)))
-                                       : (g[r] & (0x80 >> j));
-                    if (bit) put_pixel_buf(g_back, tx + j, ty + r,
-                                           (w == g_focus) ? COL_TITLE_FG
-                                                          : COL_TITLE_FG_INACTIVE);
-                }
-            }
+            draw_glyph_alpha(tx, ty, gw,
+                             (w == g_focus) ? COL_TITLE_FG
+                                            : COL_TITLE_FG_INACTIVE, g);
         }
         tx += gw;
         p += n;
@@ -2473,6 +2484,11 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (w->minimized) { w->last_seen = *w->counter; shm_clear_pub(w); continue; }
+
+            /* 拖动/缩放期间画面由像素搬移快路径维护。此时若再处理
+             * 应用的整块脏区，会反复重绘壁纸和下方窗口，造成卡顿。
+             * 保留 pub，等手势结束后的下一轮一次性合成。 */
+            if (drag_win || g_resizing) continue;
 
             uint32_t c = *w->counter;
 

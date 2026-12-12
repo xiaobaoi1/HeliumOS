@@ -186,6 +186,12 @@ static void put_pixel(int x, int y, unsigned int rgb) {
     dst[y * g_cw + x] = rgb;
 }
 
+static unsigned int get_pixel(int x, int y) {
+    if (x < 0 || y < 0 || x >= g_cw || y >= g_ch) return 0;
+    unsigned int *dst = (g_scrolled && g_live) ? g_live : g_pixels;
+    return dst[y * g_cw + x];
+}
+
 static void fill_rect(int x, int y, int w, int h, unsigned int rgb) {
     for (int j = 0; j < h; j++)
         for (int i = 0; i < w; i++)
@@ -196,27 +202,28 @@ static void fill_rect(int x, int y, int w, int h, unsigned int rgb) {
 static void draw_char_at(int px, int py, uint32_t cp,
                          uint32_t fg, uint32_t bg) {
     int width = ufont_width(cp);
-    const unsigned char *g = ufont_glyph(cp);
+    const unsigned char *g = ufont_glyph_cov(cp);
     if (!width) width = CELL_W;
 
     fill_rect(px, py, width, FONT_H, bg);
 
     if (!g) return;
 
-    if (width == 8) {
-        for (int r = 0; r < FONT_H; r++) {
-            unsigned char bits = g[r];
-            for (int j = 0; j < 8; j++) {
-                if (bits & (0x80 >> j)) put_pixel(px + j, py + r, fg);
-            }
-        }
-    } else {
-        for (int r = 0; r < FONT_H; r++) {
-            unsigned char hi = g[r * 2];
-            unsigned char lo = g[r * 2 + 1];
-            for (int j = 0; j < 8; j++) {
-                if (hi & (0x80 >> j)) put_pixel(px + j,     py + r, fg);
-                if (lo & (0x80 >> j)) put_pixel(px + 8 + j, py + r, fg);
+    int fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
+    for (int r = 0; r < FONT_H; r++) {
+        for (int j = 0; j < width; j++) {
+            int a = g[r * 16 + j];
+            if (!a) continue;
+            if (a == 255) {
+                put_pixel(px + j, py + r, fg);
+            } else {
+                unsigned int dst = get_pixel(px + j, py + r);
+                int dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF;
+                int db = dst & 0xFF;
+                int rr = dr + ((fr - dr) * a >> 8);
+                int gg = dg + ((fgc - dg) * a >> 8);
+                int bb = db + ((fb - db) * a >> 8);
+                put_pixel(px + j, py + r, (rr << 16) | (gg << 8) | bb);
             }
         }
     }

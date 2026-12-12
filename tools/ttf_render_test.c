@@ -61,17 +61,19 @@ int main(int argc, char **argv) {
         unsigned int cp; utf8_next((const unsigned char *)text, &i, &cp);
         int w = ttf_width(cp);
         if (!w) w = 8;
-        const unsigned char *g = ttf_glyph(cp);
+        const unsigned char *g = ttf_glyph_cov(cp);
         if (!g) printf("missing U+%04X\n", cp);
-        int bpr = (w == 16) ? 2 : 1;
         for (int y = 0; y < 16; y++)
             for (int xx = 0; xx < w; xx++) {
-                if (g && (g[y * bpr + (xx >> 3)] & (0x80 >> (xx & 7)))) {
-                    for (int sy = 0; sy < scale; sy++)
-                        for (int sx = 0; sx < scale; sx++)
-                            img[(2 + y) * scale * line_w * scale + (x + xx) * scale + sx +
-                                sy * line_w * scale] = 255;
-                }
+                int a = g ? g[y * 16 + xx] : 0;
+                if (!a) continue;
+                for (int sy = 0; sy < scale; sy++)
+                    for (int sx = 0; sx < scale; sx++) {
+                        int dstx = (x + xx) * scale + sx;
+                        int dsty = (2 + y) * scale + sy;
+                        img[dsty * line_w * scale + dstx] =
+                            (unsigned char)(32 + (255 - 32) * a / 255);
+                    }
             }
         x += w + 1;
     }

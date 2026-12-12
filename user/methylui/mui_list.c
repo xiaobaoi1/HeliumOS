@@ -4,7 +4,8 @@
 #include "methylui/mui_font.h"
 
 #define LIST_ICON_W 16
-#define LIST_TEXT_X 24
+#define LIST_ICON_X 10
+#define LIST_TEXT_X 34
 
 static int clamp_int(int v, int lo, int hi) {
     if (v < lo) return lo;
@@ -137,7 +138,7 @@ static void list_paint_row(struct mui_list *l, struct mui_surface *s,
 
     int iy = y + (l->row_h - LIST_ICON_W) / 2;
     if (iy < y) iy = y;
-    int ix = ax + 4;
+    int ix = ax + LIST_ICON_X;
     if (l->paint_icon) {
         l->paint_icon(s, ix, iy, l->items[idx].icon);
     } else {

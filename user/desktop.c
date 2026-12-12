@@ -390,12 +390,25 @@ static void redraw_selection_changed(const uint8_t *old_sel) {
 }
 
 #define MAX_FM_WINDOWS 4
-#define FM_TOP_BAR_H 24
-#define FM_ROW_H     24
+#define FM_TOP_BAR_H 40
+#define FM_ROW_H     30
 
-#define FM_MENU_W       152
-#define FM_MENU_ITEM_H  24
-#define FM_MENU_PAD     4
+/* 资源管理器配色（WinUI 3 风格深色） */
+#define FM_COL_BG        0x202020
+#define FM_COL_SIDEBAR   0x1B1B1B
+#define FM_COL_TOPBAR    0x202020
+#define FM_COL_CARD      0x2B2B2B
+#define FM_COL_HOVER     0x2D2D2D
+#define FM_COL_SELECT    0x353535
+#define FM_COL_ACCENT    0x4CC2FF
+#define FM_COL_TEXT      0xF3F3F3
+#define FM_COL_TEXT_DIM  0xA0A0A0
+#define FM_COL_BORDER    0x333333
+#define FM_SIDEBAR_W   168
+
+#define FM_MENU_W       168
+#define FM_MENU_ITEM_H  28
+#define FM_MENU_PAD     5
 #define FM_MENU_MAX_ITEMS 7
 
 #define FM_INPUT_NONE    0
@@ -403,7 +416,14 @@ static void redraw_selection_changed(const uint8_t *old_sel) {
 #define FM_INPUT_NEWDIR  3
 #define FM_INPUT_NEWFILE 4
 
-#define FM_SCROLL_W      8
+#define FM_SCROLL_W      10
+
+/* 侧栏快速访问项 */
+#define FM_NAV_DESKTOP  0
+#define FM_NAV_PICTURES  1
+#define FM_NAV_MUSIC     2
+#define FM_NAV_VIDEOS    3
+#define FM_NAV_COUNT     4
 
 struct fm_win {
     int used;
@@ -433,6 +453,9 @@ struct fm_win {
     int menu_target;
     int menu_hover;
     int menu_x, menu_y, menu_w, menu_h;
+
+    int nav_sel;          /* 侧栏选中项 */
+    int nav_hover;        /* 侧栏悬停项 */
 
     int  esc_state;
     int  esc_len;
@@ -569,19 +592,22 @@ static void fm_textbox_set_cursor_byte(struct mui_textbox *tb, int target_bytes)
 
 static void fm_paint_topbar(struct fm_win *w) {
     struct mui_surface *s = &w->surf;
+    int x0 = FM_SIDEBAR_W;
+    int cw = w->cw - x0;
 
-    mui_clip_set(s, 0, 0, w->cw, FM_TOP_BAR_H);
-    mui_fill(s, 0, 0, w->cw, FM_TOP_BAR_H, 0x2A2A3E);
+    mui_clip_set(s, x0, 0, w->cw, FM_TOP_BAR_H);
+    mui_fill(s, x0, 0, cw, FM_TOP_BAR_H, FM_COL_TOPBAR);
+    mui_fill(s, x0, FM_TOP_BAR_H - 1, cw, 1, FM_COL_BORDER);
 
     if (w->status[0]) {
-        mui_text(s, 4, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                 w->status, 0xFFC040, 0x2A2A3E);
+        mui_text(s, x0 + 14, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
+                 w->status, 0xFFC040, FM_COL_TOPBAR);
     } else if (w->input_mode != FM_INPUT_NONE) {
-        mui_text(s, 4, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                 w->input_prompt, 0xFFFFFF, 0x2A2A3E);
+        mui_text(s, x0 + 14, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
+                 w->input_prompt, FM_COL_TEXT, FM_COL_TOPBAR);
 
-        int px = 4 + mui_text_width(w->input_prompt);
-        int tw = w->cw - px - 4;
+        int px = x0 + 14 + mui_text_width(w->input_prompt);
+        int tw = w->cw - px - 14;
         if (tw >= MUI_FONT_W) {
             w->input_box.base.w = tw;
             w->input_box.base.h = FM_TOP_BAR_H;
@@ -603,44 +629,125 @@ static void fm_paint_topbar(struct fm_win *w) {
                     if (sel_a > sel_b) { int t = sel_a; sel_a = sel_b; sel_b = t; }
                 }
 
-                int y0 = 3;
-                int y1 = FM_TOP_BAR_H - 3;
+                int y0 = 8;
+                int y1 = FM_TOP_BAR_H - 8;
 
-                mui_fill(s, px, 0, tw, FM_TOP_BAR_H, 0x1A1A1E);
-                mui_text(s, px + 1, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                         txt, 0xCCCCCC, 0x1A1A1E);
+                mui_fill(s, px, 6, tw, FM_TOP_BAR_H - 12, FM_COL_CARD);
+                mui_text(s, px + 8, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
+                         txt, FM_COL_TEXT, FM_COL_CARD);
 
-                int char_x0 = px + 1 + fm_text_prefix_width(txt, sel_a);
-                int char_x1 = px + 1 + fm_text_prefix_width(txt, sel_b);
+                int char_x0 = px + 8 + fm_text_prefix_width(txt, sel_a);
+                int char_x1 = px + 8 + fm_text_prefix_width(txt, sel_b);
                 if (char_x1 > char_x0) {
                     mui_fill(s, char_x0, y0, char_x1 - char_x0, y1 - y0,
-                             0x3A6EA5);
+                             0x2A5A7A);
                     mui_clip_set(s, char_x0, y0, char_x1, y1);
-                    mui_text(s, px + 1, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                             txt, 0xFFFFFF, 0x3A6EA5);
-                    mui_clip_set(s, 0, 0, w->cw, FM_TOP_BAR_H);
+                    mui_text(s, px + 8, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
+                             txt, 0xFFFFFF, 0x2A5A7A);
+                    mui_clip_set(s, x0, 0, w->cw, FM_TOP_BAR_H);
                 }
 
-                /* ★ 选区/全选末尾绘制 2px 白色光标，避免"光标消失"的错觉 */
                 if (char_x1 + 2 < px + tw)
-                    mui_fill(s, char_x1, y0 + 1, 2, y1 - y0 - 2, 0xFFFFFF);
+                    mui_fill(s, char_x1, y0 + 1, 2, y1 - y0 - 2, FM_COL_TEXT);
             } else {
-                mui_widget_paint(&w->input_box.base, s, px, 0);
+                w->input_box.base.x = px;
+                w->input_box.base.y = (FM_TOP_BAR_H - 24) / 2;
+                mui_widget_paint(&w->input_box.base, s, px,
+                                 (FM_TOP_BAR_H - 24) / 2);
             }
         }
     } else {
+        /* 地址栏：圆角卡片 + 路径文字 */
+        int ax = x0 + 12, ay = 7;
+        int aw = cw - 24, ah = FM_TOP_BAR_H - 14;
+        mui_fill(s, ax + 1, ay, aw - 2, ah, FM_COL_CARD);
+        mui_fill(s, ax, ay + 1, aw, ah - 2, FM_COL_CARD);
+
         char bar[160];
         snprintf(bar, sizeof(bar), "%s", w->path);
-        int max_chars = (w->cw - 8) / MUI_FONT_W;
+        int max_chars = (aw - 20) / MUI_FONT_W;
         const char *show = bar;
         if (max_chars > 0) {
             int blen = strlen(bar);
             if (blen > max_chars) show = bar + (blen - max_chars);
         }
-        mui_text(s, 4, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                 show, 0xCCCCCC, 0x2A2A3E);
+        mui_text(s, ax + 10, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
+                 show, FM_COL_TEXT_DIM, FM_COL_CARD);
     }
     mui_clip_reset(s);
+}
+
+/* 侧栏快速访问 */
+static const char *fm_nav_label(int i) {
+    switch (i) {
+        case FM_NAV_DESKTOP:  return "\xE6\xA1\x8C\xE9\x9D\xA2";       /* 桌面 */
+        case FM_NAV_PICTURES: return "\xE5\x9B\xBE\xE7\x89\x87";       /* 图片 */
+        case FM_NAV_MUSIC:    return "\xE9\x9F\xB3\xE4\xB9\x90";       /* 音乐 */
+        case FM_NAV_VIDEOS:   return "\xE8\xA7\x86\xE9\xA2\x91";       /* 视频 */
+        default: return "";
+    }
+}
+
+static void fm_nav_dir(struct fm_win *w, int i, char *out, int out_sz) {
+    const char *base = getenv("USERPROFILE");
+    char def[128];
+    if (!base || !base[0]) {
+        snprintf(def, sizeof(def), "SYS:\\USERS\\%s", "test");
+        base = def;
+    }
+    switch (i) {
+        case FM_NAV_PICTURES:
+            snprintf(out, out_sz, "%s\\PICTURES", base); break;
+        case FM_NAV_MUSIC:
+            snprintf(out, out_sz, "%s\\MUSIC", base); break;
+        case FM_NAV_VIDEOS:
+            snprintf(out, out_sz, "%s\\VIDEOS", base); break;
+        default:
+            strncpy(out, g_desktop_path, out_sz - 1);
+            out[out_sz - 1] = '\0';
+            break;
+    }
+}
+
+static void fm_paint_sidebar(struct fm_win *w) {
+    struct mui_surface *s = &w->surf;
+    mui_clip_set(s, 0, 0, FM_SIDEBAR_W, w->ch);
+    mui_fill(s, 0, 0, FM_SIDEBAR_W, w->ch, FM_COL_SIDEBAR);
+    mui_fill(s, FM_SIDEBAR_W - 1, 0, 1, w->ch, FM_COL_BORDER);
+
+    mui_text(s, 16, 14, "\xE5\xBF\xAB\xE9\x80\x9F\xE8\xAE\xBF\xE9\x97\xAE",
+             FM_COL_TEXT_DIM, FM_COL_SIDEBAR);   /* 快速访问 */
+
+    for (int i = 0; i < FM_NAV_COUNT; i++) {
+        int ry = 44 + i * 34;
+        int sel = (w->nav_sel == i);
+        int hover = (w->nav_hover == i);
+        if (sel || hover) {
+            unsigned int bg = sel ? FM_COL_SELECT : FM_COL_HOVER;
+            mui_fill(s, 8, ry, FM_SIDEBAR_W - 16, 28, bg);
+            if (sel) mui_fill(s, 8, ry + 7, 3, 14, FM_COL_ACCENT);
+        }
+        /* 简单的文件夹/图片符号色块 */
+        unsigned int ic = (i == FM_NAV_PICTURES) ? 0x7EC8FF :
+                          (i == FM_NAV_MUSIC) ? 0xC3A6FF :
+                          (i == FM_NAV_VIDEOS) ? 0xFFB86B : 0xF2C96B;
+        mui_fill(s, 20, ry + 9, 12, 10, ic);
+        mui_fill(s, 20, ry + 7, 5, 3, ic);
+        mui_text(s, 42, ry + (28 - MUI_FONT_H) / 2, fm_nav_label(i),
+                 sel ? FM_COL_TEXT : FM_COL_TEXT_DIM,
+                 (sel || hover) ? (sel ? FM_COL_SELECT : FM_COL_HOVER)
+                                : FM_COL_SIDEBAR);
+    }
+    mui_clip_reset(s);
+}
+
+static int fm_nav_hit(struct fm_win *w, int mx, int my) {
+    if (mx < 8 || mx >= FM_SIDEBAR_W - 8) return -1;
+    for (int i = 0; i < FM_NAV_COUNT; i++) {
+        int ry = 44 + i * 34;
+        if (my >= ry && my < ry + 28) return i;
+    }
+    return -1;
 }
 
 static void fm_sync_scroll_value(struct fm_win *w) {
@@ -652,7 +759,11 @@ static void fm_sync_scroll_value(struct fm_win *w) {
 }
 
 static void fm_sync_scroll(struct fm_win *w) {
-    w->list.base.w = w->cw - FM_SCROLL_W;
+    int main_x = FM_SIDEBAR_W;
+    int main_w = w->cw - FM_SIDEBAR_W;
+    w->list.base.x = main_x;
+    w->list.base.y = FM_TOP_BAR_H;
+    w->list.base.w = main_w - FM_SCROLL_W;
     w->list.base.h = w->ch - FM_TOP_BAR_H;
     w->scroll.base.x = w->cw - FM_SCROLL_W;
     w->scroll.base.y = FM_TOP_BAR_H;
@@ -674,22 +785,22 @@ static void fm_scroll_on_change(struct mui_scroll *s) {
 }
 
 static void fm_paint_list(struct fm_win *w) {
-    w->list.base.w = w->cw - FM_SCROLL_W;
+    w->list.base.w = w->cw - FM_SIDEBAR_W - FM_SCROLL_W;
     w->list.base.h = w->ch - FM_TOP_BAR_H;
 
-    mui_clip_set(&w->surf, 0, FM_TOP_BAR_H,
-                 w->cw - FM_SCROLL_W, w->ch - FM_TOP_BAR_H);
-    mui_list_paint(&w->list, &w->surf, 0, FM_TOP_BAR_H);
+    mui_clip_set(&w->surf, FM_SIDEBAR_W, FM_TOP_BAR_H,
+                 w->cw - FM_SCROLL_W, w->ch);
+    mui_list_paint(&w->list, &w->surf, FM_SIDEBAR_W, FM_TOP_BAR_H);
     mui_clip_reset(&w->surf);
 }
 
 static void fm_paint_row(struct fm_win *w, int idx) {
-    w->list.base.w = w->cw - FM_SCROLL_W;
+    w->list.base.w = w->cw - FM_SIDEBAR_W - FM_SCROLL_W;
     w->list.base.h = w->ch - FM_TOP_BAR_H;
 
-    mui_clip_set(&w->surf, 0, FM_TOP_BAR_H,
-                 w->cw - FM_SCROLL_W, w->ch - FM_TOP_BAR_H);
-    mui_list_paint_row(&w->list, &w->surf, 0, FM_TOP_BAR_H, idx);
+    mui_clip_set(&w->surf, FM_SIDEBAR_W, FM_TOP_BAR_H,
+                 w->cw - FM_SCROLL_W, w->ch);
+    mui_list_paint_row(&w->list, &w->surf, FM_SIDEBAR_W, FM_TOP_BAR_H, idx);
     mui_clip_reset(&w->surf);
 }
 
@@ -709,6 +820,8 @@ static void fm_paint_dialog(struct fm_win *w) {
 
 static void fm_redraw(struct fm_win *w) {
     fm_setup_surface(w);
+    mui_fill(&w->surf, 0, 0, w->cw, w->ch, FM_COL_BG);
+    fm_paint_sidebar(w);
     fm_paint_topbar(w);
     fm_paint_list(w);
     fm_paint_scroll(w);
@@ -719,6 +832,7 @@ static void fm_redraw(struct fm_win *w) {
 
 static void fm_redraw_topbar(struct fm_win *w) {
     fm_setup_surface(w);
+    fm_paint_sidebar(w);
     fm_paint_topbar(w);
     fm_publish(w);
 }
@@ -1038,17 +1152,17 @@ static void draw_fm_menu(struct fm_win *w) {
     struct mui_surface *s = &w->surf;
     mui_clip_set(s, w->menu_x, w->menu_y, w->menu_w, w->menu_h);
 
-    mui_fill(s, w->menu_x, w->menu_y, w->menu_w, w->menu_h, 0x2A2A3E);
-    mui_border(s, w->menu_x, w->menu_y, w->menu_w, w->menu_h, 0x5A5A7E);
+    mui_fill(s, w->menu_x, w->menu_y, w->menu_w, w->menu_h, FM_COL_CARD);
+    mui_border(s, w->menu_x, w->menu_y, w->menu_w, w->menu_h, FM_COL_BORDER);
 
     int count = fm_menu_count(w);
     for (int i = 0; i < count; i++) {
         int y = w->menu_y + FM_MENU_PAD + i * FM_MENU_ITEM_H;
-        unsigned int bg = (i == w->menu_hover) ? 0x3A6EA5 : 0x2A2A3E;
+        unsigned int bg = (i == w->menu_hover) ? 0x2F4F63 : FM_COL_CARD;
         if (i == w->menu_hover)
-            mui_fill(s, w->menu_x + 1, y, w->menu_w - 2, FM_MENU_ITEM_H, bg);
-        mui_text(s, w->menu_x + 8, y + (FM_MENU_ITEM_H - MUI_FONT_H) / 2,
-                 fm_menu_label(w, i), 0xFFFFFF, bg);
+            mui_fill(s, w->menu_x + 4, y, w->menu_w - 8, FM_MENU_ITEM_H, bg);
+        mui_text(s, w->menu_x + 12, y + (FM_MENU_ITEM_H - MUI_FONT_H) / 2,
+                 fm_menu_label(w, i), FM_COL_TEXT, bg);
     }
 
     mui_clip_reset(s);
@@ -1960,7 +2074,7 @@ static struct fm_win *open_folder_window(const char *path) {
 
     if (!w->used) {
         memset(w, 0, sizeof(*w));
-        w->cw = 400; w->ch = 300;
+        w->cw = 720; w->ch = 460;
         w->last_click_idx = -1;
         w->menu_target = -1;
         snprintf(w->shm_name, sizeof(w->shm_name), "fm-%d-%d",
@@ -1980,10 +2094,18 @@ static struct fm_win *open_folder_window(const char *path) {
         w->used = 1;
         w->map_size = shm_total_size(w->cw, w->ch);
 
-        mui_list_init(&w->list, 0, FM_TOP_BAR_H,
-                      w->cw - FM_SCROLL_W, w->ch - FM_TOP_BAR_H, FM_ROW_H);
+        mui_list_init(&w->list, FM_SIDEBAR_W, FM_TOP_BAR_H,
+                      w->cw - FM_SIDEBAR_W - FM_SCROLL_W,
+                      w->ch - FM_TOP_BAR_H, FM_ROW_H);
         w->list.scrollbar_w = 0;
         w->list.paint_icon = fm_paint_icon;
+        w->list.bg = FM_COL_BG;
+        w->list.fg = FM_COL_TEXT;
+        w->list.sel_bg = 0x2F4F63;
+        w->list.cur_bg = FM_COL_SELECT;
+        w->list.hover_bg = FM_COL_HOVER;
+        w->list.bar_bg = FM_COL_BG;
+        w->list.bar_fg = 0x5A5A5A;
 
         mui_scroll_init(&w->scroll, w->cw - FM_SCROLL_W, FM_TOP_BAR_H,
                         FM_SCROLL_W, w->ch - FM_TOP_BAR_H);
@@ -2121,7 +2243,7 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
             mui_scroll_by(&w->scroll, (int)ev->code);
             w->scroll_dirty = 0;
             fm_sync_scroll_value(w);
-            w->list.hover = mui_list_hit(&w->list, ev->x, ev->y - FM_TOP_BAR_H);
+            w->list.hover = mui_list_hit(&w->list, ev->x - FM_SIDEBAR_W, ev->y - FM_TOP_BAR_H);
             fm_redraw_scroll(w);
         }
         return;
@@ -2141,8 +2263,8 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
 
             w->path_fresh = 0;
             const char *txt = mui_textbox_get_text(&w->input_box);
-            int prompt_w = 4 + mui_text_width(w->input_prompt);
-            int px = prompt_w + 1;
+            int prompt_w = FM_SIDEBAR_W + 14 + mui_text_width(w->input_prompt);
+            int px = prompt_w + 8;
             int idx = fm_char_index_at(px, ev->x, txt);
 
             w->sel_start = w->mouse_sel_anchor;
@@ -2160,6 +2282,16 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
             }
             return;
         }
+
+        int nav = fm_nav_hit(w, ev->x, ev->y);
+        if (nav != w->nav_hover) {
+            int old = w->nav_hover;
+            w->nav_hover = nav;
+            fm_setup_surface(w);
+            if (old >= 0 || nav >= 0) fm_paint_sidebar(w);
+            fm_publish(w);
+        }
+        if (ev->x < FM_SIDEBAR_W) return;
 
         int over_scroll = (ev->x >= w->cw - FM_SCROLL_W &&
                            ev->y >= FM_TOP_BAR_H);
@@ -2208,7 +2340,7 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
             }
         }
 
-        int hit = mui_list_hit(&w->list, ev->x, ev->y - FM_TOP_BAR_H);
+        int hit = mui_list_hit(&w->list, ev->x - FM_SIDEBAR_W, ev->y - FM_TOP_BAR_H);
         if (hit != w->list.hover) {
             int old = w->list.hover;
             w->list.hover = hit;
@@ -2303,8 +2435,8 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
         w->mouse_sel_dragging = 0;
         if (ev->y < FM_TOP_BAR_H) {
             const char *txt = mui_textbox_get_text(&w->input_box);
-            int prompt_w = 4 + mui_text_width(w->input_prompt);
-            int px = prompt_w + 1;
+            int prompt_w = FM_SIDEBAR_W + 14 + mui_text_width(w->input_prompt);
+            int px = prompt_w + 8;
             int idx = fm_char_index_at(px, ev->x, txt);
             fm_textbox_set_cursor_byte(&w->input_box, idx);
         } else {
@@ -2321,6 +2453,17 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
         else                   fm_redraw(w);
         return;
     }
+
+    /* 侧栏快速访问 */
+    int nav = fm_nav_hit(w, ev->x, ev->y);
+    if (left && nav >= 0) {
+        char dir[128];
+        fm_nav_dir(w, nav, dir, sizeof(dir));
+        w->nav_sel = nav;
+        fm_navigate(w, dir);
+        return;
+    }
+    if (ev->x < FM_SIDEBAR_W) return;
 
     /* 顶部路径栏左键：进入编辑 / 记录拖动锚点 */
     if (ev->y < FM_TOP_BAR_H) {
@@ -2393,7 +2536,7 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
         return;
     }
 
-    int idx = mui_list_hit(&w->list, ev->x, ev->y - FM_TOP_BAR_H);
+    int idx = mui_list_hit(&w->list, ev->x - FM_SIDEBAR_W, ev->y - FM_TOP_BAR_H);
 
     if (right) {
         if (idx >= 0) {

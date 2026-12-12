@@ -13,6 +13,10 @@ const uint8_t *wm_font_glyph(int cp) {
     return ufont_glyph((uint32_t)cp);
 }
 
+const uint8_t *wm_font_glyph_cov(int cp) {
+    return ufont_glyph_cov((uint32_t)cp);
+}
+
 int wm_font_width(int cp) {
     return ufont_width((uint32_t)cp);
 }
