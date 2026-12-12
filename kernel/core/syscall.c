@@ -1188,9 +1188,12 @@ static int sys_fb_map(struct fb_user_info *user_buf) {
         .pitch  = fb->pitch,
         .bpp    = fb->bpp,
         .addr   = FB_USER_BASE,
+        .flags  = (fb->flags & FB_INFO_DIRECT) ? FB_USER_DIRECT : 0,
     };
     if (copy_to_user((uint32_t)user_buf, &info, sizeof(info)) < 0)
         return EFAULT;
+    kprintf("[FB] mapped pid=%u %ux%u flags=0x%x\n",
+            cur->pid, info.width, info.height, info.flags);
     return OK;
 }
 
@@ -1233,6 +1236,21 @@ static int sys_fb_flush(uint32_t x0, uint32_t y0, uint32_t packed) {
     int x1 = (int)(packed >> 16);
     int y1 = (int)(packed & 0xFFFF);
     virtio_gpu_flush_rect((int)x0, (int)y0, x1, y1);
+    return OK;
+}
+
+/* 批量提交脏矩形：每项 4 个 int（x0,y0,x1,y1），最多 16 项。 */
+static int sys_fb_flush_rects(uint32_t uptr, int n) {
+    struct task *cur = get_current_task();
+    if (!cur) return EINVAL;
+    if (!(cur->caps & CAP_DISPLAY)) return EPERM;
+    if (display_get_owner() != cur->pid) return EPERM;
+    if (n <= 0 || n > 16) return EINVAL;
+    if (check_user_range(uptr, (uint32_t)n * 16) < 0) return EFAULT;
+
+    int rects[16 * 4];
+    if (copy_from_user(rects, uptr, (uint32_t)n * 16) < 0) return EFAULT;
+    virtio_gpu_flush_rects(rects, n);
     return OK;
 }
 
@@ -1760,6 +1778,9 @@ void syscall_handler(struct registers *regs) {
             break;
         case SYS_FB_FLUSH:
             ret = sys_fb_flush(arg1, arg2, arg3);
+            break;
+        case SYS_FB_FLUSH_RECTS:
+            ret = sys_fb_flush_rects(arg1, (int)arg2);
             break;
 
 

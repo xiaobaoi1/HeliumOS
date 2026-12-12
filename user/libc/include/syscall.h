@@ -116,6 +116,11 @@ struct dev_event {
 #define SYS_FB_CURSOR_HIDE 134
 #define SYS_FB_CURSOR_SYNC 135
 #define SYS_FB_FLUSH       136
+#define SYS_FB_FLUSH_RECTS 137
+
+struct fb_dirty_rect {
+    int x0, y0, x1, y1;
+};
 
 #define SYS_PTY_OPEN    140
 #define SYS_PTY_READ    141
@@ -441,7 +446,10 @@ struct fb_user_info {
     unsigned int pitch;
     unsigned int bpp;
     unsigned int addr;
+    unsigned int flags;
 };
+
+#define FB_USER_DIRECT   0x01
 
 
 
@@ -798,6 +806,10 @@ static inline int fb_cursor_sync(void) {
 static inline int fb_flush_rect(int x0, int y0, int x1, int y1) {
     return __syscall(SYS_FB_FLUSH, x0, y0,
                      ((x1 & 0xFFFF) << 16) | (y1 & 0xFFFF));
+}
+
+static inline int fb_flush_rects(struct fb_dirty_rect *rects, int n) {
+    return __syscall(SYS_FB_FLUSH_RECTS, (int)rects, n, 0);
 }
 
 

@@ -91,6 +91,7 @@
 #define SYS_FB_CURSOR_HIDE 134
 #define SYS_FB_CURSOR_SYNC 135
 #define SYS_FB_FLUSH      136  /* (x0,y0, (x1<<16)|y1) 提交脏区到 GPU */
+#define SYS_FB_FLUSH_RECTS 137 /* (ptr, n) 批量提交 {x0,y0,x1,y1} 脏矩形 */
 
 /* ========== pty (140~149) ========== */
 #define SYS_PTY_OPEN    140
