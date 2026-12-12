@@ -116,6 +116,11 @@ int fat32_open_file(struct fat32_volume *vol, const char *path,
 
 int fat32_read_file(struct fat32_volume *vol, struct fat32_file *file,
                     uint8_t *buffer, uint32_t offset, uint32_t size);
+
+/* 建立文件起始簇之后的连续簇号表；out 容量至少为
+ * ceil(file_size / cluster_size)。返回簇数，失败返回 <0。 */
+int fat32_build_cluster_map(struct fat32_volume *vol, uint32_t first_cluster,
+                            uint32_t file_size, uint32_t *out, uint32_t cap);
 /* 打开或创建文件（存在则打开，不存在则创建） */
 int fat32_create_file(struct fat32_volume *vol, const char *path,
                       struct fat32_file *file);

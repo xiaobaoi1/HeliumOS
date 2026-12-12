@@ -13,7 +13,7 @@
 #include "syscall.h"
 #endif
 
-#define TTF_CACHE_SLOTS     2048
+#define TTF_CACHE_SLOTS     4096
 #define TTF_MAX_RAW_POINTS  2048
 #define TTF_MAX_EDGES       8192
 #define TTF_MAX_CROSSINGS   2048
@@ -33,7 +33,7 @@ struct ttf_cache_entry {
     uint32_t cp;
     uint8_t  width;
     uint8_t  valid;
-    uint8_t  bits[32];
+    uint8_t  cov[256];   /* 16 行 × 16 像素，8 位覆盖率 */
 };
 
 struct ttf_edge {
@@ -390,13 +390,13 @@ static void emit_glyph(uint16_t gid, const struct ttf_xf *xf, int depth) {
 
 /* ---------------- 光栅化 ---------------- */
 
-static int render_cp(uint32_t cp, uint8_t *bits, int *out_width) {
+static int render_cp(uint32_t cp, uint8_t *cov_out, int *out_width) {
     uint16_t gid = glyph_index(cp);
     if (!gid) return 0;
 
     int wide = cp >= 0x2E80;
     int cell_w = wide ? 16 : 8;
-    memset(bits, 0, 32);
+    memset(cov_out, 0, 256);
     *out_width = cell_w;
 
     uint32_t off = glyph_off(gid);
@@ -485,12 +485,14 @@ static int render_cp(uint32_t cp, uint8_t *bits, int *out_width) {
         }
     }
 
-    int bytes_per_row = cell_w == 16 ? 2 : 1;
+    int bytes_per_row = 16;
     for (int y = 0; y < 16; y++) {
         for (int x = 0; x < cell_w; x++) {
-            if (cov[y][x] >= 8) {
-                bits[y * bytes_per_row + (x >> 3)] |= (uint8_t)(0x80 >> (x & 7));
-            }
+            int n = cov[y][x];             /* 0..16 个 4x 子采样覆盖 */
+            /* 近似 sRGB gamma：提高低覆盖率边缘的亮度，
+             * 避免小字号抗锯齿后发灰、笔画过细。 */
+            int c = 255 - ((16 - n) * (16 - n) * 255 >> 8);
+            cov_out[y * bytes_per_row + x] = (uint8_t)c;
         }
     }
     return 1;
@@ -557,7 +559,7 @@ int ttf_width(uint32_t cp) {
     return cp >= 0x2E80 ? 16 : 8;
 }
 
-const uint8_t *ttf_glyph(uint32_t cp) {
+const uint8_t *ttf_glyph_cov(uint32_t cp) {
     if (!g_font.loaded || cp > 0xFFFF) return NULL;
 
     /* 空格等也需要返回空白字形 */
@@ -565,18 +567,18 @@ const uint8_t *ttf_glyph(uint32_t cp) {
 
     uint32_t h = (cp * 2654435761u) >> 16;
     struct ttf_cache_entry *e = &g_cache[h & (TTF_CACHE_SLOTS - 1)];
-    if (e->valid && e->cp == cp) return e->bits;
+    if (e->valid && e->cp == cp) return e->cov;
 
     int width = 0;
-    uint8_t bits[32];
-    memset(bits, 0, sizeof(bits));
-    if (!render_cp(cp, bits, &width) || width == 0) return NULL;
+    uint8_t cov[256];
+    memset(cov, 0, sizeof(cov));
+    if (!render_cp(cp, cov, &width) || width == 0) return NULL;
 
     e->cp = cp;
     e->width = (uint8_t)width;
     e->valid = 1;
-    memcpy(e->bits, bits, sizeof(bits));
-    return e->bits;
+    memcpy(e->cov, cov, sizeof(cov));
+    return e->cov;
 }
 
 #ifndef TTF_HOST_TEST

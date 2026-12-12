@@ -2,7 +2,6 @@
 #include <pmm.h>
 #include <heap.h>
 #include <fat32.h>
-#include <printf.h>
 #include <string.h>
 #include <errno.h>
 
@@ -60,8 +59,32 @@ void file_map_unref(struct file_mapping *fm) {
             if (fm->pages[i]) pmm_free_page(fm->pages[i]);
         }
         if (fm->pages) kfree(fm->pages);
+        if (fm->clusters) kfree(fm->clusters);
         fm->used = 0;
     }
+}
+
+/* 大字体/图片映射的缺页很分散。若每次都从首簇遍历 FAT 链，
+ * 后部页面会产生大量重复 FAT 读；这里只建立一次簇号表。 */
+static int ensure_cluster_map(struct file_mapping *fm,
+                              struct fat32_volume *fvol) {
+    if (fm->clusters) return 0;
+    uint32_t cluster_size = fvol->bpb.sectors_per_cluster *
+                            fvol->bpb.bytes_per_sector;
+    if (!cluster_size) return -1;
+    uint32_t need = (fm->file_size + cluster_size - 1) / cluster_size;
+    if (need == 0 || need > 65536) return -1;
+
+    fm->clusters = (uint32_t*)kmalloc(need * sizeof(uint32_t));
+    if (!fm->clusters) return -1;
+    if (fat32_build_cluster_map(fvol, fm->first_cluster, fm->file_size,
+                                fm->clusters, need) < 0) {
+        kfree(fm->clusters);
+        fm->clusters = NULL;
+        return -1;
+    }
+    fm->num_clusters = need;
+    return 0;
 }
 
 uint32_t file_map_get_page(struct file_mapping *fm, uint32_t page_idx) {
@@ -87,7 +110,20 @@ uint32_t file_map_get_page(struct file_mapping *fm, uint32_t page_idx) {
         struct fat32_file temp_f = {0};
         temp_f.first_cluster = fm->first_cluster;
         temp_f.file_size = fm->file_size;
-        
+
+        /* 簇表就绪时直接定位到本页所在簇，避免从文件头遍历 FAT。 */
+        if (ensure_cluster_map(fm, fvol) == 0) {
+            uint32_t cluster_size = fvol->bpb.sectors_per_cluster *
+                                    fvol->bpb.bytes_per_sector;
+            uint32_t ci = offset / cluster_size;
+            uint32_t skip = offset % cluster_size;
+            if (ci < fm->num_clusters) {
+                temp_f.first_cluster = fm->clusters[ci];
+                temp_f.file_size = skip + read_sz;
+                offset = skip;
+            }
+        }
+
         fat32_read_file(fvol, &temp_f, (uint8_t*)phys, offset, read_sz);
     }
 

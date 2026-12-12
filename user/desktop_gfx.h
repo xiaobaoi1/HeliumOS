@@ -21,15 +21,16 @@ static unsigned int gfx_lerp(unsigned int a, unsigned int b, int t, int max) {
 static void gfx_draw_text(unsigned int *pixels, int pw, int ph, int px, int py,
                           const char *s, unsigned int fg, unsigned int bg) {
     int transparent = (bg == GFX_BG_TRANSPARENT);
+    int fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
 
     const unsigned char *p = (const unsigned char*)s;
     while (*p) {
         uint32_t cp;
         int n = ufont_utf8_decode(p, &cp);
-        const uint8_t *g = wm_font_glyph((int)cp);
+        const uint8_t *g = wm_font_glyph_cov((int)cp);
         int gw = wm_font_width((int)cp);
         if (!g) {
-            g = wm_font_glyph('?');
+            g = wm_font_glyph_cov('?');
             gw = wm_font_width('?');
         }
         if (!gw) gw = 8;
@@ -37,13 +38,22 @@ static void gfx_draw_text(unsigned int *pixels, int pw, int ph, int px, int py,
             for (int j = 0; j < gw; j++) {
                 int x = px + j, y = py + r;
                 if (x < 0 || x >= pw || y < 0 || y >= ph) continue;
-                int bit;
-                if (gw == 16) bit = g ? (g[r * 2 + (j >> 3)] & (0x80 >> (j & 7))) : 0;
-                else          bit = g ? (g[r] & (0x80 >> j)) : 0;
-                if (bit) {
-                    pixels[y * pw + x] = fg;
-                } else if (!transparent) {
-                    pixels[y * pw + x] = bg;
+                int a = g ? g[r * 16 + j] : 0;
+                unsigned int *dstp = &pixels[y * pw + x];
+                if (!a) {
+                    if (!transparent) *dstp = bg;
+                } else if (a == 255) {
+                    *dstp = fg;
+                } else {
+                    /* 不透明背景时先按 bg 清字格，再做覆盖混合，
+                     * 避免旧文字从抗锯齿边缘透出来。 */
+                    unsigned int dst = transparent ? *dstp : bg;
+                    int dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF;
+                    int db = dst & 0xFF;
+                    int rr = dr + ((fr - dr) * a >> 8);
+                    int gg = dg + ((fgc - dg) * a >> 8);
+                    int bb = db + ((fb - db) * a >> 8);
+                    *dstp = (rr << 16) | (gg << 8) | bb;
                 }
             }
         }

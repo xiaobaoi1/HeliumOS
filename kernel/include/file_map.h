@@ -14,6 +14,8 @@ struct file_mapping {
     uint32_t file_size;
     uint32_t num_pages;
     uint32_t *pages;          /* 物理页数组 */
+    uint32_t *clusters;       /* 文件簇号表（按需建立） */
+    uint32_t  num_clusters;
 };
 
 void file_map_init(void);

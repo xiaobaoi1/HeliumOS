@@ -61,22 +61,31 @@ void mui_border(struct mui_surface *s, int x, int y, int w, int h,
 
 int mui_draw_char(struct mui_surface *s, int x, int y, unsigned int cp,
                   unsigned int fg, unsigned int bg) {
-    const uint8_t *g = mui_font_glyph((int)cp);
+    const uint8_t *g = ufont_glyph_cov(cp);
     int w = mui_font_width((int)cp);
     if (!w) w = MUI_FONT_W;
     mui_fill(s, x, y, w, MUI_FONT_H, bg);
     if (!g) return w;
+
+    int fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
     for (int r = 0; r < MUI_FONT_H; r++) {
-        if (w == 16) {
-            unsigned char hi = g[r * 2], lo = g[r * 2 + 1];
-            for (int j = 0; j < 8; j++) {
-                if (hi & (0x80 >> j)) put_pixel(s, x + j, y + r, fg);
-                if (lo & (0x80 >> j)) put_pixel(s, x + 8 + j, y + r, fg);
+        for (int j = 0; j < w; j++) {
+            int a = g[r * 16 + j];
+            if (!a) continue;
+            int px = x + j, py = y + r;
+            if (px < 0 || py < 0 || px >= s->w || py >= s->h) continue;
+            if (s->clip_on && (px < s->clip_x0 || py < s->clip_y0 ||
+                               px >= s->clip_x1 || py >= s->clip_y1)) continue;
+            if (a == 255) {
+                s->pixels[py * s->w + px] = fg;
+            } else {
+                unsigned int dst = s->pixels[py * s->w + px];
+                int dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
+                int rr = dr + ((fr - dr) * a >> 8);
+                int gg = dg + ((fgc - dg) * a >> 8);
+                int bb = db + ((fb - db) * a >> 8);
+                s->pixels[py * s->w + px] = (rr << 16) | (gg << 8) | bb;
             }
-        } else {
-            unsigned char bits = g[r];
-            for (int j = 0; j < 8; j++)
-                if (bits & (0x80 >> j)) put_pixel(s, x + j, y + r, fg);
         }
     }
     return w;

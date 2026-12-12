@@ -449,6 +449,24 @@ int fat32_open_file(struct fat32_volume *vol, const char *path,
 
 /* ---------- 读文件 ---------- */
 
+int fat32_build_cluster_map(struct fat32_volume *vol, uint32_t first_cluster,
+                            uint32_t file_size, uint32_t *out, uint32_t cap) {
+    if (!vol || !vol->valid || !out || first_cluster < 2) return EINVAL;
+    uint32_t cluster_size = vol->bpb.sectors_per_cluster *
+                            vol->bpb.bytes_per_sector;
+    if (!cluster_size) return EINVAL;
+    uint32_t need = (file_size + cluster_size - 1) / cluster_size;
+    if (need > cap) need = cap;
+
+    uint32_t cluster = first_cluster;
+    for (uint32_t i = 0; i < need; i++) {
+        if (cluster < 2 || cluster >= 0x0FFFFFF8) return EIO;
+        out[i] = cluster;
+        if (i + 1 < need) cluster = get_next_cluster(vol, cluster);
+    }
+    return (int)need;
+}
+
 int fat32_read_file(struct fat32_volume *vol, struct fat32_file *file,
                     uint8_t *buffer, uint32_t offset, uint32_t size) {
     if (!vol || !vol->valid || !file || !buffer) return EINVAL;

@@ -14,6 +14,15 @@ static uint8_t  *g_data;
 static uint32_t  g_used;
 static int       g_ok;
 
+/* hex 回退字形按需转换（每个 cp 只转换一次，缓存槽较小） */
+#define UFONT_CONV_SLOTS 256
+struct ufont_conv {
+    uint32_t cp;
+    uint8_t  cov[256];
+    uint8_t  bits[32];
+};
+static struct ufont_conv *g_conv;
+
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -27,6 +36,9 @@ int ufont_load(void) {
     /* 优先使用运行时 TTF 字体；位图字体作为缺字回退。 */
     int ttf_ok = (ttf_load("SYS:/SYSTEM/FONTS/DEFAULT.TTF") == 0);
 
+    g_conv = (struct ufont_conv*)malloc(sizeof(struct ufont_conv) * UFONT_CONV_SLOTS);
+    if (g_conv) memset(g_conv, 0, sizeof(struct ufont_conv) * UFONT_CONV_SLOTS);
+
     int fd = fs_open("SYS:/SYSTEM/FONTS/UNIFONT-17.HEX", FS_O_RDONLY);
     if (fd < 0) {
         g_ok = ttf_ok;
@@ -35,10 +47,13 @@ int ufont_load(void) {
     g_ptr = (uint8_t**)malloc(UFONT_MAX_CP * sizeof(uint8_t*));
     g_width = (uint8_t*)malloc(UFONT_MAX_CP);
     g_data = (uint8_t*)malloc(UFONT_DATA_MAX);
+    g_conv = (struct ufont_conv*)malloc(sizeof(struct ufont_conv) * UFONT_CONV_SLOTS);
+    if (g_conv) memset(g_conv, 0, sizeof(struct ufont_conv) * UFONT_CONV_SLOTS);
     if (!g_ptr || !g_width || !g_data) {
         if (g_ptr) free(g_ptr);
         if (g_width) free(g_width);
         if (g_data) free(g_data);
+        if (g_conv) free(g_conv);
         fs_close(fd);
         return -1;
     }
@@ -103,10 +118,24 @@ int ufont_load(void) {
 int ufont_loaded(void) { return g_ok; }
 
 const uint8_t *ufont_glyph(uint32_t cp) {
-    /* TTF 优先；缺失字符回退到位图字体。 */
     if (ttf_loaded()) {
-        const uint8_t *g = ttf_glyph(cp);
-        if (g) return g;
+        const uint8_t *cov = ttf_glyph_cov(cp);
+        if (cov && g_conv) {
+            uint32_t h = (cp * 2654435761u) >> 16;
+            struct ufont_conv *c = &g_conv[h & (UFONT_CONV_SLOTS - 1)];
+            if (c->cp != cp) {
+                c->cp = cp;
+                memset(c->bits, 0, sizeof(c->bits));
+                int w = ttf_width(cp);
+                int bpr = w == 16 ? 2 : 1;
+                for (int r = 0; r < 16; r++)
+                    for (int x = 0; x < w; x++)
+                        if (cov[r * 16 + x] >= 180)
+                            c->bits[r * bpr + (x >> 3)] |=
+                                (uint8_t)(0x80 >> (x & 7));
+            }
+            return c->bits;
+        }
     }
     if (!g_ptr || cp >= UFONT_MAX_CP) return NULL;
     return g_ptr[cp];
@@ -119,6 +148,32 @@ int ufont_width(uint32_t cp) {
     }
     if (!g_width || cp >= UFONT_MAX_CP) return 0;
     return g_width[cp];
+}
+
+const uint8_t *ufont_glyph_cov(uint32_t cp) {
+    if (ttf_loaded()) {
+        const uint8_t *c = ttf_glyph_cov(cp);
+        if (c) return c;
+    }
+    if (!g_ptr || !g_conv || cp >= UFONT_MAX_CP) return NULL;
+    const uint8_t *g = g_ptr[cp];
+    if (!g) return NULL;
+
+    uint32_t h = (cp * 2654435761u) >> 16;
+    struct ufont_conv *c = &g_conv[h & (UFONT_CONV_SLOTS - 1)];
+    if (c->cp != cp) {
+        c->cp = cp;
+        memset(c->cov, 0, sizeof(c->cov));
+        int w = g_width[cp];
+        int bpr = w == 16 ? 2 : 1;
+        for (int r = 0; r < 16; r++) {
+            for (int x = 0; x < w; x++) {
+                int bit = (g[r * bpr + (x >> 3)] & (0x80 >> (x & 7)));
+                c->cov[r * 16 + x] = bit ? 255 : 0;
+            }
+        }
+    }
+    return c->cov;
 }
 
 int ufont_utf8_decode(const unsigned char *s, uint32_t *cp) {
