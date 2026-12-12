@@ -22,9 +22,22 @@ static unsigned int  g_W, g_H, g_pitch_px;
 static struct window *g_dragging = NULL;
 static int g_no_present = 0;
 
-/* virtio-gpu 脏区：一次循环内合并后统一提交。 */
-static int g_flush_x0 = 1, g_flush_y0 = 1;
-static int g_flush_x1 = 0, g_flush_y1 = 0;
+/* 交互式缩放状态 */
+static struct window *g_resizing = NULL;
+static int g_rz_edge;
+static int g_rz_mx, g_rz_my;
+static int g_rz_x, g_rz_y, g_rz_w, g_rz_h;
+
+/* virtio-gpu 脏区：一次循环内收集最多 8 个矩形，最后统一提交。
+ * 不能把所有脏区合并成一个包围盒——例如光标在角落、应用在另一角
+ * 刷新时，会退化成整屏传输。 */
+#define MAX_DIRTY_RECTS 8
+static struct fb_dirty_rect g_dirty[MAX_DIRTY_RECTS];
+static int g_dirty_n = 0;
+
+static int rect_area(const struct fb_dirty_rect *r) {
+    return (r->x1 - r->x0) * (r->y1 - r->y0);
+}
 
 static void mark_flush(int x0, int y0, int x1, int y1) {
     if (x0 < 0) x0 = 0;
@@ -32,15 +45,38 @@ static void mark_flush(int x0, int y0, int x1, int y1) {
     if (x1 > (int)g_W) x1 = (int)g_W;
     if (y1 > (int)g_H) y1 = (int)g_H;
     if (x1 <= x0 || y1 <= y0) return;
-    if (g_flush_x1 <= g_flush_x0) {
-        g_flush_x0 = x0; g_flush_y0 = y0;
-        g_flush_x1 = x1; g_flush_y1 = y1;
-    } else {
-        if (x0 < g_flush_x0) g_flush_x0 = x0;
-        if (y0 < g_flush_y0) g_flush_y0 = y0;
-        if (x1 > g_flush_x1) g_flush_x1 = x1;
-        if (y1 > g_flush_y1) g_flush_y1 = y1;
+
+    struct fb_dirty_rect nr;
+    nr.x0 = x0; nr.y0 = y0; nr.x1 = x1; nr.y1 = y1;
+
+    int best = -1, best_grow = 0;
+    for (int i = 0; i < g_dirty_n; i++) {
+        struct fb_dirty_rect *r = &g_dirty[i];
+        int ux0 = r->x0 < x0 ? r->x0 : x0;
+        int uy0 = r->y0 < y0 ? r->y0 : y0;
+        int ux1 = r->x1 > x1 ? r->x1 : x1;
+        int uy1 = r->y1 > y1 ? r->y1 : y1;
+        int grow = (ux1 - ux0) * (uy1 - uy0) - rect_area(r) - rect_area(&nr);
+
+        /* 重叠或相邻的矩形合并几乎不增加面积。 */
+        if (grow <= 4096) {
+            r->x0 = ux0; r->y0 = uy0;
+            r->x1 = ux1; r->y1 = uy1;
+            return;
+        }
+        if (best < 0 || grow < best_grow) { best = i; best_grow = grow; }
     }
+
+    if (g_dirty_n < MAX_DIRTY_RECTS) {
+        g_dirty[g_dirty_n++] = nr;
+        return;
+    }
+
+    struct fb_dirty_rect *r = &g_dirty[best];
+    if (r->x0 > x0) r->x0 = x0;
+    if (r->y0 > y0) r->y0 = y0;
+    if (r->x1 < x1) r->x1 = x1;
+    if (r->y1 < y1) r->y1 = y1;
 }
 
 static int g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1;
@@ -78,13 +114,18 @@ static void fill_rect_buf(unsigned int *buf, int x, int y, int w, int h,
 }
 
 static void blit_back_to_fb(int x0, int y0, int x1, int y1) {
-    if (g_back == g_fb) return;
-
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > (int)g_W) x1 = (int)g_W;
     if (y1 > (int)g_H) y1 = (int)g_H;
     if (x1 <= x0 || y1 <= y0) return;
+
+    /* GPU 直写模式：合成缓冲就是 virtio-gpu 资源内存，
+     * 不需要再整片拷贝，只需记录脏区等待提交。 */
+    if (g_back == g_fb) {
+        mark_flush(x0, y0, x1, y1);
+        return;
+    }
 
     for (int y = y0; y < y1; y++) {
         unsigned int *src = g_back + y * g_pitch_px + x0;
@@ -94,12 +135,50 @@ static void blit_back_to_fb(int x0, int y0, int x1, int y1) {
     mark_flush(x0, y0, x1, y1);
 }
 
+/* 在合成缓冲内整体搬移一个矩形（窗口拖动时使用）。
+ * 逐行 memmove 处理水平重叠，按移动方向选择行序处理垂直重叠。 */
+static void move_rect_back(int sx, int sy, int w, int h, int dx, int dy) {
+    if (!w || !h || (!dx && !dy)) return;
+    if (w > (int)g_W + 2048) w = (int)g_W + 2048;
+    if (h > (int)g_H + 1536) h = (int)g_H + 1536;
+
+    int y_from, y_to, y_step;
+    if (dy > 0) { y_from = h - 1; y_to = -1; y_step = -1; }
+    else        { y_from = 0;     y_to = h;  y_step = 1;  }
+
+    for (int yy = y_from; yy != y_to; yy += y_step) {
+        int syy = sy + yy;
+        int dyy = syy + dy;
+        if (syy < 0 || syy >= (int)g_H) continue;
+        if (dyy < 0 || dyy >= (int)g_H) continue;
+
+        int i0 = 0, i1 = w;
+        if (sx + i0 < 0) i0 = -sx;
+        if (sx + i1 > (int)g_W) i1 = (int)g_W - sx;
+        if (sx + dx + i0 < 0 && -sx - dx > i0) i0 = -sx - dx;
+        if (sx + dx + i1 > (int)g_W && (int)g_W - sx - dx < i1)
+            i1 = (int)g_W - sx - dx;
+        if (i1 <= i0) continue;
+
+        memmove(g_back + dyy * g_pitch_px + sx + dx + i0,
+                g_back + syy * g_pitch_px + sx + i0,
+                (i1 - i0) * 4);
+    }
+}
+
 /* ==================== 窗口 ==================== */
 
 #define MAX_WINDOWS      8
 #define CTRL_BTN_SIZE    16
 #define CTRL_BTN_GAP     4
 #define CTRL_BTN_MARGIN  4
+
+/* 边框缩放：命中区域从窗口边缘向内延伸的像素数。 */
+#define RESIZE_GRIP      5
+#define RZ_LEFT          1
+#define RZ_RIGHT         2
+#define RZ_TOP           4
+#define RZ_BOTTOM        8
 
 struct window {
     uint32_t id;                    /* 稳定窗口 ID，不复用 slot 编号 */
@@ -472,7 +551,7 @@ static void render_win_frame(struct window *w) {
     if (w->kind != WM_KIND_NORMAL) return;
 
     unsigned int title_bg = (w == g_focus) ? COL_TITLE : COL_TITLE_INACTIVE;
-    fill_rect_buf(g_back, w->x + 4, w->y + 5, w->w, w->h, 0x000000);
+    fill_rect_buf(g_back, w->x + 4, w->y + 4, w->w, w->h, 0x000000);
     fill_rect_buf(g_back, w->x, w->y, w->w, TITLE_H, title_bg);
     fill_rect_buf(g_back, w->x, w->y, w->w, 1, 0x3A3A3A);
     fill_rect_buf(g_back, w->x, w->y + TITLE_H - 1, w->w, 1, 0x2A2A2A);
@@ -591,48 +670,64 @@ static void redraw_region(int x0, int y0, int x1, int y1) {
         fill_rect_buf(g_back, x0, y0, x1 - x0, y1 - y0, COL_BG);
     }
 
-    for (int layer = 1; layer <= 4; layer++) {
-        for (int z = 0; z <= g_next_z; z++) {
-            for (int i = 0; i < MAX_WINDOWS; i++) {
-                struct window *w = &g_wins[i];
-                if (!w->used || w->minimized) continue;
-                /* 非前台会话的窗口不参与合成（session 0 为系统会话）。 */
-                if (g_active_session != 0 && w->owner_session != 0 &&
-                    w->owner_session != g_active_session) continue;
-                if (w == g_dragging) continue;
-                if (layer_of(w) != layer) continue;
-                if (w->z != z) continue;
-                if (layer == 1) {
-                    if (w->x + 4 >= x1 || w->x + w->w + 4 <= x0) continue;
-                    if (w->y + 4 >= y1 || w->y + w->h + 4 <= y0) continue;
-                    if (w->alpha > 0 && w->alpha < 255 && g_scratch) {
-                        unsigned int *real_back = g_back;
-                        int bx0 = w->x, by0 = w->y;
-                        int bx1 = w->x + w->w + 4, by1 = w->y + w->h + 4;
-                        if (bx0 < x0) bx0 = x0;
-                        if (by0 < y0) by0 = y0;
-                        if (bx1 > x1) bx1 = x1;
-                        if (by1 > y1) by1 = y1;
-                        for (int yy = by0; yy < by1; yy++)
-                            memcpy(g_scratch + yy * g_pitch_px + bx0,
-                                   real_back + yy * g_pitch_px + bx0,
-                                   (bx1 - bx0) * 4);
-                        g_back = g_scratch;
-                        render_win_frame(w);
-                        blit_shm_to_back(w, x0, y0, x1, y1);
-                        g_back = real_back;
-                        alpha_blit_rect(g_scratch, real_back, g_pitch_px,
-                                        bx0, by0, bx1, by1, w->alpha);
-                        continue;
-                    }
-                    render_win_frame(w);
-                } else {
-                    if (w->x >= x1 || w->x + w->w <= x0) continue;
-                    if (w->y >= y1 || w->y + w->h <= y0) continue;
-                }
-                blit_shm_to_back(w, x0, y0, x1, y1);
-            }
+    /* 按 (layer, z) 排序后合成。旧实现从 z=0 一路扫到 g_next_z，
+     * 而 z 会随焦点切换不断增大，拖动时每帧要空转成千上万次。 */
+    struct window *order[MAX_WINDOWS];
+    int n = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        struct window *w = &g_wins[i];
+        if (!w->used || w->minimized) continue;
+        /* 非前台会话的窗口不参与合成（session 0 为系统会话）。 */
+        if (g_active_session != 0 && w->owner_session != 0 &&
+            w->owner_session != g_active_session) continue;
+        if (w == g_dragging) continue;
+        if (layer_of(w) == 0) continue;         /* 壁纸已单独绘制 */
+        order[n++] = w;
+    }
+    for (int i = 1; i < n; i++) {
+        struct window *key = order[i];
+        int j = i - 1;
+        while (j >= 0 && (layer_of(order[j]) > layer_of(key) ||
+               (layer_of(order[j]) == layer_of(key) &&
+                order[j]->z > key->z))) {
+            order[j + 1] = order[j];
+            j--;
         }
+        order[j + 1] = key;
+    }
+
+    for (int i = 0; i < n; i++) {
+        struct window *w = order[i];
+        int layer = layer_of(w);
+        if (layer == 1) {
+            if (w->x + 4 >= x1 || w->x + w->w + 4 <= x0) continue;
+            if (w->y + 4 >= y1 || w->y + w->h + 4 <= y0) continue;
+            if (w->alpha > 0 && w->alpha < 255 && g_scratch) {
+                unsigned int *real_back = g_back;
+                int bx0 = w->x, by0 = w->y;
+                int bx1 = w->x + w->w + 4, by1 = w->y + w->h + 4;
+                if (bx0 < x0) bx0 = x0;
+                if (by0 < y0) by0 = y0;
+                if (bx1 > x1) bx1 = x1;
+                if (by1 > y1) by1 = y1;
+                for (int yy = by0; yy < by1; yy++)
+                    memcpy(g_scratch + yy * g_pitch_px + bx0,
+                           real_back + yy * g_pitch_px + bx0,
+                           (bx1 - bx0) * 4);
+                g_back = g_scratch;
+                render_win_frame(w);
+                blit_shm_to_back(w, x0, y0, x1, y1);
+                g_back = real_back;
+                alpha_blit_rect(g_scratch, real_back, g_pitch_px,
+                                bx0, by0, bx1, by1, w->alpha);
+                continue;
+            }
+            render_win_frame(w);
+        } else {
+            if (w->x >= x1 || w->x + w->w <= x0) continue;
+            if (w->y >= y1 || w->y + w->h <= y0) continue;
+        }
+        blit_shm_to_back(w, x0, y0, x1, y1);
     }
 
     reset_clip();
@@ -665,6 +760,29 @@ static const unsigned short cursor_bits[CUR_H] = {
     0x8800, 0x0000, 0x0000, 0x0000,
 };
 
+/* 边框缩放光标：0 箭头 / 1 水平 / 2 垂直 / 3 对角 */
+static int g_cursor_shape = 0;
+
+static const unsigned short cursor_bits_h[CUR_H] = {
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x4020, 0xC030, 0xFFF0,
+    0xFFF0, 0xC030, 0x4020, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+};
+static const unsigned short cursor_bits_v[CUR_H] = {
+    0x0000, 0x0000, 0x0600, 0x0F00, 0x1F80, 0x0600, 0x0600, 0x0600,
+    0x0600, 0x0600, 0x1F80, 0x0F00, 0x0600, 0x0000, 0x0000, 0x0000,
+};
+static const unsigned short cursor_bits_d[CUR_H] = {
+    0x0000, 0x0000, 0x0060, 0x00E0, 0x01C0, 0x0380, 0x0700, 0x0E00,
+    0x1C00, 0x3800, 0x7000, 0x6000, 0x0000, 0x0000, 0x0000, 0x0000,
+};
+
+static const unsigned short *cursor_bits_now(void) {
+    if (g_cursor_shape == 1) return cursor_bits_h;
+    if (g_cursor_shape == 2) return cursor_bits_v;
+    if (g_cursor_shape == 3) return cursor_bits_d;
+    return cursor_bits;
+}
+
 static int mouse_x = 0, mouse_y = 0;
 static int mouse_prev_x = -1, mouse_prev_y = -1;
 static unsigned int mouse_save[CUR_W * CUR_H];
@@ -696,8 +814,9 @@ static void mouse_restore(void) {
 
 static void mouse_draw(void) {
     mark_flush(mouse_x, mouse_y, mouse_x + CUR_W, mouse_y + CUR_H);
+    const unsigned short *bits = cursor_bits_now();
     for (int j = 0; j < CUR_H; j++) {
-        unsigned short row = cursor_bits[j];
+        unsigned short row = bits[j];
         int py = mouse_y + j;
         if (py < 0 || py >= (int)g_H) continue;
         for (int i = 0; i < CUR_W; i++) {
@@ -710,6 +829,174 @@ static void mouse_draw(void) {
     }
     mouse_prev_x = mouse_x;
     mouse_prev_y = mouse_y;
+}
+
+/* ==================== 边框缩放 ==================== */
+
+static int resize_edge_at(struct window *w, int mx, int my) {
+    if (!w || w->kind != WM_KIND_NORMAL || w->maximized || w->minimized)
+        return 0;
+    if (mx < w->x || mx >= w->x + w->w || my < w->y || my >= w->y + w->h)
+        return 0;
+
+    int e = 0;
+    if (mx < w->x + RESIZE_GRIP) e |= RZ_LEFT;
+    else if (mx >= w->x + w->w - RESIZE_GRIP) e |= RZ_RIGHT;
+    if (my < w->y + RESIZE_GRIP) e |= RZ_TOP;
+    else if (my >= w->y + w->h - RESIZE_GRIP) e |= RZ_BOTTOM;
+    return e;
+}
+
+static int resize_cursor_for(int edge) {
+    int h = (edge & (RZ_LEFT | RZ_RIGHT)) != 0;
+    int v = (edge & (RZ_TOP | RZ_BOTTOM)) != 0;
+    if (h && v) return 3;
+    if (h) return 1;
+    if (v) return 2;
+    return 0;
+}
+
+/* 拖动边框时实时改变外框尺寸；客户区尺寸在松开鼠标后通过
+ * WM_EV_RESIZE 通知应用重新分配，避免拖动过程中反复重建 shm。 */
+static void apply_resize(int mx, int my) {
+    struct window *w = g_resizing;
+    if (!w || !w->used) { g_resizing = NULL; return; }
+
+    int dx = mx - g_rz_mx;
+    int dy = my - g_rz_my;
+    int nx = g_rz_x, ny = g_rz_y, nw = g_rz_w, nh = g_rz_h;
+
+    if (g_rz_edge & RZ_LEFT)   { nx = g_rz_x + dx; nw = g_rz_w - dx; }
+    if (g_rz_edge & RZ_RIGHT)  nw = g_rz_w + dx;
+    if (g_rz_edge & RZ_TOP)    { ny = g_rz_y + dy; nh = g_rz_h - dy; }
+    if (g_rz_edge & RZ_BOTTOM) nh = g_rz_h + dy;
+
+    int min_cw = w->min_w ? (int)w->min_w : 160;
+    int min_ch = w->min_h ? (int)w->min_h : 90;
+    int min_ow = min_cw + 2 * BORDER;
+    int min_oh = min_ch + TITLE_H + 2 * BORDER;
+    if (nw < min_ow) {
+        if (g_rz_edge & RZ_LEFT) nx = g_rz_x + g_rz_w - min_ow;
+        nw = min_ow;
+    }
+    if (nh < min_oh) {
+        if (g_rz_edge & RZ_TOP) ny = g_rz_y + g_rz_h - min_oh;
+        nh = min_oh;
+    }
+    if (w->max_w && nw > (int)w->max_w + 2 * BORDER) {
+        nw = (int)w->max_w + 2 * BORDER;
+        if (g_rz_edge & RZ_LEFT) nx = g_rz_x + g_rz_w - nw;
+    }
+    if (w->max_h && nh > (int)w->max_h + TITLE_H + 2 * BORDER) {
+        nh = (int)w->max_h + TITLE_H + 2 * BORDER;
+        if (g_rz_edge & RZ_TOP) ny = g_rz_y + g_rz_h - nh;
+    }
+
+    if (nx == w->x && ny == w->y && nw == w->w && nh == w->h) {
+        /* 到达最小/最大尺寸时窗口不再变化，但光标仍要跟随。 */
+        if (mx != mouse_x || my != mouse_y) {
+            mouse_restore();
+            mouse_x = mx;
+            mouse_y = my;
+            mouse_draw();
+        }
+        return;
+    }
+
+    int ox0, oy0, ox1, oy1;
+    win_bbox(w, &ox0, &oy0, &ox1, &oy1);
+    w->x = nx; w->y = ny; w->w = nw; w->h = nh;
+    int nx0, ny0, nx1, ny1;
+    win_bbox(w, &nx0, &ny0, &nx1, &ny1);
+
+    int ux0 = ox0 < nx0 ? ox0 : nx0;
+    int uy0 = oy0 < ny0 ? oy0 : ny0;
+    int ux1 = ox1 > nx1 ? ox1 : nx1;
+    int uy1 = oy1 > ny1 ? oy1 : ny1;
+
+    mouse_restore();
+    g_no_present = 1;
+    redraw_region(ux0, uy0, ux1, uy1);
+    g_no_present = 0;
+    blit_back_to_fb(ux0, uy0, ux1, uy1);
+    mouse_x = mx;
+    mouse_y = my;
+    mouse_draw();
+}
+
+static void finish_resize(void) {
+    struct window *w = g_resizing;
+    g_resizing = NULL;
+    if (!w || !w->used) return;
+
+    int cw = w->w - 2 * BORDER;
+    int ch = w->h - TITLE_H - 2 * BORDER;
+    if (cw != w->cw || ch != w->ch)
+        send_event(w, WM_EV_RESIZE, (uint32_t)cw, 0, 0, (uint32_t)ch);
+}
+
+/* 拖动窗口：把已经合成好的像素整体搬走，只重绘让出来的 L 形条带，
+ * 不再每次重画壁纸、边框和整个客户区。 */
+static void drag_window_move(struct window *w, int nx, int ny, int mx, int my) {
+    mouse_restore();
+
+    int ox0, oy0, ox1, oy1;
+    win_bbox(w, &ox0, &oy0, &ox1, &oy1);
+    int dx = nx - w->x;
+    int dy = ny - w->y;
+
+    move_rect_back(ox0, oy0, w->w + 4, w->h + 4, dx, dy);
+    w->x = nx;
+    w->y = ny;
+
+    int nx0, ny0, nx1, ny1;
+    win_bbox(w, &nx0, &ny0, &nx1, &ny1);
+    int ux0 = ox0 < nx0 ? ox0 : nx0;
+    int uy0 = oy0 < ny0 ? oy0 : ny0;
+    int ux1 = ox1 > nx1 ? ox1 : nx1;
+    int uy1 = oy1 > ny1 ? oy1 : ny1;
+
+    g_dragging = w;
+    g_no_present = 1;
+    if (ny0 > oy0)      redraw_region(ox0, oy0, ox1, ny0);
+    else if (ny1 < oy1) redraw_region(ox0, ny1, ox1, oy1);
+    int cy0 = oy0 > ny0 ? oy0 : ny0;
+    int cy1 = oy1 < ny1 ? oy1 : ny1;
+    if (cy1 > cy0) {
+        if (nx0 > ox0)      redraw_region(ox0, cy0, nx0, cy1);
+        else if (nx1 < ox1) redraw_region(nx1, cy0, ox1, cy1);
+    }
+
+    /* 窗口原先/现在有部分在屏幕外时，像素搬移会带上不可见的陈旧内容，
+     * 这里整窗重绘一次保证内容正确（仅这种情况付出重绘代价）。 */
+    int offscreen = (ox0 < 0 || oy0 < 0 ||
+                     ox1 > (int)g_W || oy1 > (int)g_H ||
+                     nx0 < 0 || ny0 < 0 ||
+                     nx1 > (int)g_W || ny1 > (int)g_H);
+    if (offscreen) {
+        render_win_frame(w);
+        blit_shm_to_back(w, nx0, ny0, nx1, ny1);
+    }
+
+    /* 窗口可能被拖到任务栏/弹出菜单下面：这些高层窗口需要重新压在上面。 */
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        struct window *o = &g_wins[i];
+        if (!o->used || o == w || o->minimized) continue;
+        if (!window_visible(o) || layer_of(o) <= 1) continue;
+        int ix0 = nx0 > o->x ? nx0 : o->x;
+        int iy0 = ny0 > o->y ? ny0 : o->y;
+        int ix1 = nx1 < o->x + o->w ? nx1 : o->x + o->w;
+        int iy1 = ny1 < o->y + o->h ? ny1 : o->y + o->h;
+        if (ix1 > ix0 && iy1 > iy0)
+            redraw_region(ix0, iy0, ix1, iy1);
+    }
+    g_dragging = NULL;
+    g_no_present = 0;
+
+    blit_back_to_fb(ux0, uy0, ux1, uy1);
+    mouse_x = mx;
+    mouse_y = my;
+    mouse_draw();
 }
 
 static struct window *find_by_shm(const char *shm_name) {
@@ -1429,10 +1716,7 @@ static void handle_resize_request(struct wm_resize_request *req) {
     w->map_size = shm_size;
     w->last_seen = 0;
 
-    if (w->x + w->w + 4 > (int)g_W) w->x = g_W - w->w - 4;
-    if (w->y + w->h + 4 > (int)g_H) w->y = g_H - w->h - 4;
-    if (w->x < 0) w->x = 0;
-    if (w->y < 0) w->y = 0;
+    /* 允许窗口位于屏幕外（例如被拖到边缘），不再强制夹回屏幕内。 */
 
     int nx0, ny0, nx1, ny1;
     win_bbox(w, &nx0, &ny0, &nx1, &ny1);
@@ -1509,6 +1793,10 @@ static void route_mouse_move(int mx, int my) {
     }
 
     update_mouse_entered(target, mx, my);
+
+    /* 悬停在窗口边框时切换成缩放光标。 */
+    int edge = target ? resize_edge_at(target, mx, my) : 0;
+    g_cursor_shape = edge ? resize_cursor_for(edge) : 0;
 
     if (target) {
         int cx = mx - cli_x(target);
@@ -1596,6 +1884,25 @@ static void handle_mouse_press(int mx, int my,
                 minimize_window(hit);
                 return;
             }
+        }
+
+        /* 边框/角落缩放优先于标签与标题拖动。 */
+        int edge = resize_edge_at(hit, mx, my);
+        if (edge) {
+            g_resizing = hit;
+            g_rz_edge = edge;
+            g_rz_mx = mx;
+            g_rz_my = my;
+            g_rz_x = hit->x;
+            g_rz_y = hit->y;
+            g_rz_w = hit->w;
+            g_rz_h = hit->h;
+            if (need_full) {
+                mouse_restore();
+                redraw_region(0, 0, g_W, g_H);
+                mouse_draw();
+            }
+            return;
         }
 
         if (my >= hit->y && my < hit->y + TITLE_H && tab_group_of(hit)) {
@@ -1969,19 +2276,26 @@ int main(int argc, char **argv) {
     g_pitch_px = info.pitch / 4;
 
     unsigned int back_size = info.pitch * info.height;
-    unsigned int back_addr = sys_mmap(0, back_size,
-                                  PROT_READ | PROT_WRITE,
-                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if ((int)back_addr <= 0) { printf("wm: back mmap failed\n"); return 1; }
-    g_back = (unsigned int*)back_addr;
+    if (info.flags & FB_USER_DIRECT) {
+        /* virtio-gpu 资源内存是普通可缓存 RAM：直接在上面合成，
+         * 省掉每帧一次整片 g_back → g_fb 拷贝。 */
+        g_back = g_fb;
+        memset(g_back, 0, back_size);
+        printf("wm: direct gpu framebuffer\n");
+    } else {
+        unsigned int back_addr = sys_mmap(0, back_size,
+                                      PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if ((int)back_addr <= 0) { printf("wm: back mmap failed\n"); return 1; }
+        g_back = (unsigned int*)back_addr;
+        memset(g_back, 0, back_size);
+    }
 
     unsigned int scratch_addr = sys_mmap(0, back_size,
                                      PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if ((int)scratch_addr > 0) g_scratch = (unsigned int*)scratch_addr;
 
-    memset(g_back, 0, back_size);
-    fill_rect_buf(g_back, 0, 0, g_W, g_H, COL_BG);
     reset_clip();
 
     /* WM 重启时优先复用旧 inbox pipe：已有客户端的 write handle
@@ -2056,7 +2370,9 @@ int main(int argc, char **argv) {
                                        &drag_win, &drag_dx, &drag_dy);
                 }
                 if (released & WM_BTN_LEFT) {
-                    if (drag_win) {
+                    if (g_resizing) {
+                        finish_resize();
+                    } else if (drag_win) {
                         drag_win = NULL;
                         g_dragging = NULL;
                     } else if (g_mouse_down_win[0]) {
@@ -2104,51 +2420,21 @@ int main(int argc, char **argv) {
         }
 
         if (have_last_mouse) {
-            if (drag_win) {
+            if (g_resizing) {
+                apply_resize(last_mx, last_my);
+            } else if (drag_win) {
                 int nx = last_mx - drag_dx;
                 int ny = last_my - drag_dy;
-                if (nx < 0) nx = 0;
-                if (ny < 0) ny = 0;
-                if (nx + drag_win->w + 4 > (int)g_W)
-                    nx = g_W - drag_win->w - 4;
-                if (ny + drag_win->h + 4 > (int)g_H - dock_height())
-                    ny = g_H - dock_height() - drag_win->h - 4;
+
+                /* 允许窗口拖出屏幕，但始终保留一块标题栏便于再抓回来。 */
+                if (nx > (int)g_W - 48) nx = (int)g_W - 48;
+                if (nx + drag_win->w < 48) nx = 48 - drag_win->w;
+                if (ny > (int)g_H - dock_height() - 8)
+                    ny = (int)g_H - dock_height() - 8;
+                if (ny < -(TITLE_H - 8)) ny = -(TITLE_H - 8);
 
                 if (nx != drag_win->x || ny != drag_win->y) {
-                    mouse_restore();
-
-                    int ox0, oy0, ox1, oy1;
-                    win_bbox(drag_win, &ox0, &oy0, &ox1, &oy1);
-                    drag_win->x = nx;
-                    drag_win->y = ny;
-                    int nx0, ny0, nx1, ny1;
-                    win_bbox(drag_win, &nx0, &ny0, &nx1, &ny1);
-
-                    int ux0 = ox0 < nx0 ? ox0 : nx0;
-                    int uy0 = oy0 < ny0 ? oy0 : ny0;
-                    int ux1 = ox1 > nx1 ? ox1 : nx1;
-                    int uy1 = oy1 > ny1 ? oy1 : ny1;
-
-                    g_dragging = drag_win;
-                    g_no_present = 1;
-
-                    /* 旧窗口和新窗口的并集必须完整重绘。只重绘
-                     * 非交集条带会保留重叠区里的旧边缘；窗口快速
-                     * 下移时会在新窗口的 4px 阴影/边框处留下细线。 */
-                    redraw_region(ux0, uy0, ux1, uy1);
-
-                    set_clip(0, 0, (int)g_W, (int)g_H);
-                    render_win_frame(drag_win);
-                    blit_shm_to_back(drag_win, nx0, ny0, nx1, ny1);
-
-                    g_dragging = NULL;
-                    g_no_present = 0;
-
-                    blit_back_to_fb(ux0, uy0, ux1, uy1);
-
-                    mouse_x = last_mx;
-                    mouse_y = last_my;
-                    mouse_draw();
+                    drag_window_move(drag_win, nx, ny, last_mx, last_my);
                 } else if (last_mx != mouse_x || last_my != mouse_y) {
                     mouse_restore();
                     mouse_x = last_mx;
@@ -2189,7 +2475,6 @@ int main(int argc, char **argv) {
             if (w->minimized) { w->last_seen = *w->counter; shm_clear_pub(w); continue; }
 
             uint32_t c = *w->counter;
-            if (drag_win) { w->last_seen = c; shm_clear_pub(w); continue; }
 
             int pub_empty = 1;
             if (w->shm)
@@ -2205,16 +2490,25 @@ int main(int argc, char **argv) {
 
             int cw = cli_w(w);
             int ch = cli_h(w);
+            /* 交互缩放期间应用仍按旧尺寸发布脏区，必须裁剪到当前可视客户区，
+             * 否则会把内容画到窗口外。 */
+            int vis_w = cw, vis_h = ch;
+            if (w->kind == WM_KIND_NORMAL) {
+                vis_w = w->w - 2 * BORDER;
+                vis_h = w->h - TITLE_H - 2 * BORDER;
+                if (vis_w < 0) vis_w = 0;
+                if (vis_h < 0) vis_h = 0;
+            }
 
             if (dx0 == SHM_DIRTY_EMPTY || dx1 <= dx0 || dy1 <= dy0) {
-                dx0 = 0; dy0 = 0; dx1 = cw; dy1 = ch;
+                dx0 = 0; dy0 = 0; dx1 = vis_w; dy1 = vis_h;
             }
-            if (dx0 >= (uint32_t)cw || dy0 >= (uint32_t)ch) {
+            if (dx0 >= (uint32_t)vis_w || dy0 >= (uint32_t)vis_h) {
                 w->shm->pub_x0 = SHM_DIRTY_EMPTY;
                 continue;
             }
-            if (dx1 > (uint32_t)cw) dx1 = cw;
-            if (dy1 > (uint32_t)ch) dy1 = ch;
+            if (dx1 > (uint32_t)vis_w) dx1 = vis_w;
+            if (dy1 > (uint32_t)vis_h) dy1 = vis_h;
             if (dx1 <= dx0 || dy1 <= dy0) {
                 w->shm->pub_x0 = SHM_DIRTY_EMPTY;
                 continue;
@@ -2264,10 +2558,9 @@ int main(int argc, char **argv) {
 
         if (mouse_hidden) mouse_draw();
 
-        if (g_flush_x1 > g_flush_x0 && g_flush_y1 > g_flush_y0) {
-            fb_flush_rect(g_flush_x0, g_flush_y0, g_flush_x1, g_flush_y1);
-            g_flush_x0 = g_flush_y0 = 1;
-            g_flush_x1 = g_flush_y1 = 0;
+        if (g_dirty_n > 0) {
+            fb_flush_rects(g_dirty, g_dirty_n);
+            g_dirty_n = 0;
         }
 
         static int check_cnt = 0;

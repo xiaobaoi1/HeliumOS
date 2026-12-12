@@ -10,5 +10,8 @@
 int  virtio_gpu_init(void);
 int  virtio_gpu_active(void);
 void virtio_gpu_flush_rect(int x0, int y0, int x1, int y1);
+/* 批量提交脏矩形：rects 为 n 组 {x0,y0,x1,y1}。
+ * 每个矩形单独 TRANSFER，最后对并集做一次 RESOURCE_FLUSH。 */
+void virtio_gpu_flush_rects(const int *rects, int n);
 
 #endif

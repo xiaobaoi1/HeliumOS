@@ -22,8 +22,8 @@
 #define VIRTIO_DEV_GPU_MOD   0x1050
 #define VIRTIO_DEV_VGA       0x1110
 
-#define VGPU_W   1024
-#define VGPU_H   768
+#define VGPU_W   1920
+#define VGPU_H   1080
 #define VGPU_PITCH (VGPU_W * 4)
 #define VGPU_BYTES (VGPU_PITCH * VGPU_H)
 #define VGPU_RESOURCE_ID 1
@@ -517,6 +517,7 @@ static int vg_finish_init(void) {
     fb->height = VGPU_H;
     fb->pitch = VGPU_PITCH;
     fb->bpp = 32;
+    fb->flags |= FB_INFO_DIRECT;
     fb->phys = g_fb_phys;
     fb->virt = g_fb_virt;
     fb->back = (uint32_t *)kmap(back_phys, VGPU_BYTES);
@@ -568,14 +569,7 @@ int virtio_gpu_active(void) {
     return g_active;
 }
 
-void virtio_gpu_flush_rect(int x0, int y0, int x1, int y1) {
-    if (!g_active) return;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > VGPU_W) x1 = VGPU_W;
-    if (y1 > VGPU_H) y1 = VGPU_H;
-    if (x1 <= x0 || y1 <= y0) return;
-
+static void vg_transfer_rect(int x0, int y0, int x1, int y1) {
     struct vg_transfer t;
     vg_cmd_hdr(&t.hdr, VGPU_CMD_TRANSFER_TO_HOST_2D);
     t.rect.x = (uint32_t)x0;
@@ -585,10 +579,52 @@ void virtio_gpu_flush_rect(int x0, int y0, int x1, int y1) {
     t.offset = (uint64_t)y0 * VGPU_PITCH + (uint64_t)x0 * 4;
     t.resource_id = VGPU_RESOURCE_ID;
     vg_submit(&t, sizeof(t));
+}
 
+static void vg_present_rect(int x0, int y0, int x1, int y1) {
     struct vg_flush f;
     vg_cmd_hdr(&f.hdr, VGPU_CMD_RESOURCE_FLUSH);
-    f.rect = t.rect;
+    f.rect.x = (uint32_t)x0;
+    f.rect.y = (uint32_t)y0;
+    f.rect.w = (uint32_t)(x1 - x0);
+    f.rect.h = (uint32_t)(y1 - y0);
     f.resource_id = VGPU_RESOURCE_ID;
     vg_submit(&f, sizeof(f));
+}
+
+static int vg_clip_rect(int *x0, int *y0, int *x1, int *y1) {
+    if (*x0 < 0) *x0 = 0;
+    if (*y0 < 0) *y0 = 0;
+    if (*x1 > VGPU_W) *x1 = VGPU_W;
+    if (*y1 > VGPU_H) *y1 = VGPU_H;
+    return *x1 > *x0 && *y1 > *y0;
+}
+
+void virtio_gpu_flush_rect(int x0, int y0, int x1, int y1) {
+    if (!g_active) return;
+    if (!vg_clip_rect(&x0, &y0, &x1, &y1)) return;
+
+    vg_transfer_rect(x0, y0, x1, y1);
+    vg_present_rect(x0, y0, x1, y1);
+}
+
+void virtio_gpu_flush_rects(const int *rects, int n) {
+    if (!g_active || !rects || n <= 0) return;
+
+    int ux0 = VGPU_W, uy0 = VGPU_H, ux1 = 0, uy1 = 0;
+    for (int i = 0; i < n; i++) {
+        int x0 = rects[i * 4 + 0];
+        int y0 = rects[i * 4 + 1];
+        int x1 = rects[i * 4 + 2];
+        int y1 = rects[i * 4 + 3];
+        if (!vg_clip_rect(&x0, &y0, &x1, &y1)) continue;
+
+        vg_transfer_rect(x0, y0, x1, y1);
+        if (x0 < ux0) ux0 = x0;
+        if (y0 < uy0) uy0 = y0;
+        if (x1 > ux1) ux1 = x1;
+        if (y1 > uy1) uy1 = y1;
+    }
+    if (ux1 > ux0 && uy1 > uy0)
+        vg_present_rect(ux0, uy0, ux1, uy1);
 }

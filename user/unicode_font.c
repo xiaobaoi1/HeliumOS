@@ -1,4 +1,5 @@
 #include "unicode_font.h"
+#include "ttf_font.h"
 #include "syscall.h"
 #include "stdlib.h"
 #include "string.h"
@@ -22,8 +23,15 @@ static int hexval(char c) {
 
 int ufont_load(void) {
     if (g_ok) return 0;
+
+    /* 优先使用运行时 TTF 字体；位图字体作为缺字回退。 */
+    int ttf_ok = (ttf_load("SYS:/SYSTEM/FONTS/DEFAULT.TTF") == 0);
+
     int fd = fs_open("SYS:/SYSTEM/FONTS/UNIFONT-17.HEX", FS_O_RDONLY);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        g_ok = ttf_ok;
+        return g_ok ? 0 : -1;
+    }
     g_ptr = (uint8_t**)malloc(UFONT_MAX_CP * sizeof(uint8_t*));
     g_width = (uint8_t*)malloc(UFONT_MAX_CP);
     g_data = (uint8_t*)malloc(UFONT_DATA_MAX);
@@ -88,19 +96,28 @@ int ufont_load(void) {
         }
     }
     fs_close(fd);
-    g_ok = loaded > 0;
+    g_ok = ttf_ok || loaded > 0;
     return g_ok ? 0 : -1;
 }
 
 int ufont_loaded(void) { return g_ok; }
 
 const uint8_t *ufont_glyph(uint32_t cp) {
-    if (!g_ok || cp >= UFONT_MAX_CP) return NULL;
+    /* TTF 优先；缺失字符回退到位图字体。 */
+    if (ttf_loaded()) {
+        const uint8_t *g = ttf_glyph(cp);
+        if (g) return g;
+    }
+    if (!g_ptr || cp >= UFONT_MAX_CP) return NULL;
     return g_ptr[cp];
 }
 
 int ufont_width(uint32_t cp) {
-    if (!g_ok || cp >= UFONT_MAX_CP) return 0;
+    if (ttf_loaded()) {
+        int w = ttf_width(cp);
+        if (w) return w;
+    }
+    if (!g_width || cp >= UFONT_MAX_CP) return 0;
     return g_width[cp];
 }
 

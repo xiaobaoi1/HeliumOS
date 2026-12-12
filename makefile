@@ -125,8 +125,10 @@ USER_CFLAGS = -m32 -ffreestanding -fno-pic -fno-stack-protector \
               -Iuser/ -Iuser/libc/include -I$(THIRD_PARTY) \
               -I$(THIRD_PARTY)/bearssl/inc -MMD -MP
 
+UFONT_OBJS = $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/ttf_font.o
+
 METHYLUI_DIR  = user/methylui
-METHYLUI_OBJS = $(BUILD_DIR)/unicode_font.o \
+METHYLUI_OBJS = $(UFONT_OBJS) \
                 $(BUILD_DIR)/methylui/mui_font.o \
                 $(BUILD_DIR)/methylui/mui_surface.o \
                 $(BUILD_DIR)/methylui/mui_clip.o \
@@ -253,7 +255,7 @@ $(ISO): $(KERNEL_ELF)
 	@echo "ISO 镜像生成成功: $(ISO)"
 
 # ==================== 硬盘镜像（用于测试文件系统写入） ====================
-$(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)/TCC.ELF
+$(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)/TCC.ELF $(THIRD_PARTY)/fonts/msyh-16.hex $(THIRD_PARTY)/fonts/simhei.ttf
 	@echo "正在创建 FAT32 硬盘镜像 (需要 sudo 权限)..."
 	sudo umount /mnt/build 2>/dev/null || true
 	sudo losetup -d /dev/loop22 2>/dev/null || true
@@ -276,7 +278,8 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	    /mnt/build/SHARE/EXAMPLES /mnt/build/USERS /mnt/build/TMP; \
 	sudo cp $(KERNEL_ELF) /mnt/build/boot/; \
 	sudo cp $(THIRD_PARTY)/fonts/unifont.hex /mnt/build/SYSTEM/FONTS/UNIFONT.HEX; \
-	sudo cp $(THIRD_PARTY)/fonts/unifont-17.0.03.hex /mnt/build/SYSTEM/FONTS/UNIFONT-17.HEX; \
+	sudo cp $(THIRD_PARTY)/fonts/msyh-16.hex /mnt/build/SYSTEM/FONTS/UNIFONT-17.HEX; \
+	sudo cp $(THIRD_PARTY)/fonts/simhei.ttf /mnt/build/SYSTEM/FONTS/DEFAULT.TTF; \
 	for app in $(SYSTEM_APPS); do \
 	    sudo cp $(BUILD_DIR)/$$app.ELF /mnt/build/SYSTEM/BIN/$$app; \
 	done; \
@@ -339,7 +342,7 @@ run: run-disk
 
 # 旧式 ISO 启动入口，保留用于兼容
 run-iso: $(ISO)
-	$(QEMU) -cdrom $(ISO) -serial stdio
+	$(QEMU) -cdrom $(ISO) -serial stdio -vga virtio
 
 # 运行硬盘镜像（测试文件系统时使用）
 run-disk: $(DISK_IMG)
@@ -348,19 +351,22 @@ run-disk: $(DISK_IMG)
 	        -serial stdio -m 1024 \
 	        -netdev user,id=n0 -device rtl8139,netdev=n0 \
 	        -audiodev none,id=snd -device AC97,audiodev=snd \
+	        -vga virtio \
 	        -machine q35
 
 run-tcp: $(DISK_IMG)
 	$(QEMU) -drive file=$(DISK_IMG),format=raw -serial stdio -m 1024 \
 	        -netdev user,id=n0,hostfwd=tcp::12345-:12345 \
 	        -device rtl8139,netdev=n0 \
-	        -audiodev none,id=snd -device AC97,audiodev=snd
+	        -audiodev none,id=snd -device AC97,audiodev=snd \
+	        -vga virtio
 
 # debug
 debug-disk: $(DISK_IMG)
 	$(QEMU) -drive file=$(DISK_IMG),format=raw -serial stdio -m 1024 \
 	        -netdev user,id=n0 -device rtl8139,netdev=n0 \
-	        -audiodev none,id=snd -device AC97,audiodev=snd -s -S
+	        -audiodev none,id=snd -device AC97,audiodev=snd \
+	        -vga virtio -s -S
 # ==================== 清理 ====================
 clean:
 	rm -rf $(BUILD_DIR) $(ISO) $(DISK_IMG)
@@ -427,12 +433,12 @@ $(BUILD_DIR)/lib%.so: user/lib/lib%.c
 
 # ---------- 链接 ----------
 
-EXTRA_OBJS_wm      := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
+EXTRA_OBJS_wm      := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS)
 EXTRA_OBJS_about   := $(METHYLUI_OBJS)
 EXTRA_OBJS_photos  := $(BUILD_DIR)/image.o
-EXTRA_OBJS_taskmgr := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
-EXTRA_OBJS_calc    := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/math_lib.o
-EXTRA_OBJS_netsurf := $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/bearssl/libbearssl.a
+EXTRA_OBJS_taskmgr := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS)
+EXTRA_OBJS_calc    := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS) $(BUILD_DIR)/math_lib.o
+EXTRA_OBJS_netsurf := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS) $(BUILD_DIR)/bearssl/libbearssl.a
 EXTRA_OBJS_desktop := $(BUILD_DIR)/wm_font.o $(METHYLUI_OBJS) $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o
 EXTRA_OBJS_test_mui_draw := $(METHYLUI_OBJS)
 EXTRA_OBJS_test_mui_button := $(METHYLUI_OBJS)
@@ -441,14 +447,14 @@ EXTRA_OBJS_kilo :=
 EXTRA_OBJS_methylate := $(METHYLUI_OBJS)
 EXTRA_OBJS_settings := $(METHYLUI_OBJS)
 EXTRA_OBJS_gallery := $(METHYLUI_OBJS)
-EXTRA_OBJS_term      := $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o \
+EXTRA_OBJS_term      := $(UFONT_OBJS) $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o \
                         $(BUILD_DIR)/methylui/mui_font.o \
                         $(BUILD_DIR)/methylui/mui_surface.o \
                         $(BUILD_DIR)/methylui/mui_widget.o \
 						$(BUILD_DIR)/methylui/mui_scroll.o \
                         $(BUILD_DIR)/methylui/mui_draw.o \
                         $(BUILD_DIR)/methylui/mui_textbox.o
-EXTRA_OBJS_7zgui   := $(SEVENZ_OBJS) $(BUILD_DIR)/wm_font.o $(BUILD_DIR)/unicode_font.o
+EXTRA_OBJS_7zgui   := $(SEVENZ_OBJS) $(BUILD_DIR)/wm_font.o $(UFONT_OBJS)
 
 # 统一链接规则（二次展开拿 EXTRA_OBJS_<stem>）
 $(BUILD_DIR)/math_lib.o: user/lib/libmath.c user/libc/include/math.h
