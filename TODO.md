@@ -248,3 +248,126 @@
 - [ ] U12：resize 失败路径的 shm 清理/ack
 - [ ] K1/K2：TCP 流控和 accept 队列泄漏
 - [ ] K6：`kfree` double-free 检测（加固，暂缓）
+
+---
+
+## 2026-12-13 窗口透明度批次（`fix/wm-alpha`）
+
+> 现象：半透明窗口拖动几次后直接变成不透明；拖动/重绘时残留旧画面（残影）。
+> 根因：合成缓冲里的半透明窗口是"窗口像素 × 桌面"混合后的结果，但有两处
+> 快路径把它当成不透明像素处理 —— (1) 应用发布脏区且未被遮挡时直接
+> `memcpy` 进合成缓冲；(2) 拖动时 `move_rect_back` 整块搬移已合成的像素。
+> 前者覆盖掉混好的桌面（透明度丢失），后者把旧位置下的桌面一起搬走（残影）。
+
+- [x] W1：删除窗口渲染拆分 `render_win_decor`（只画外框）与 `render_win_frame`（外框+黑底），客户区合成独立进行
+- [x] W2：`blit_shm_to_back` 增加 alpha 参数；应用缓冲小于窗口时按同 alpha 补黑底条带
+- [x] W3：应用脏区快路径对半透明窗口改走 `redraw_region` 完整合成，修复透明度丢失
+- [x] W4：`drag_window_move` 对半透明窗口走旧/新位置完整重绘，修复拖动残影
+- [x] W5：新建窗口首次绘制走完整合成（半透明窗口不再以不透明黑框出现），并把 `set_focus` 提到绘制前
+- [x] W6：`wm_set_alpha_request` 新增 `content_alpha`（`WM_ALPHA_SAME` 表示与外框一致），WM 状态快照版本升到 2
+- [x] W7：`photos` 支持 `photos <文件> [外框alpha] [内容alpha]`，`desktop_wm.h` 增加 `wm_set_window_alpha_ex`
+
+### 拖动性能批次（同一分支）
+
+- [x] W8：拖动开始时把"外框装饰 + 客户区内容"按各自 alpha 预乘成一张 ARGB 图层（`g_drag_layer`），拖动中每个位置只做一次 src-over 混合；旧位置用 `redraw_region` 擦除（`g_dragging` 跳过窗口自身）
+- [x] W9：缓存失效条件：松手 / 窗口销毁 / 尺寸或 alpha 变化 / 部分离屏时直接回退完整重绘
+- [x] W10：快速路径下重新压回覆盖窗口之上的 dock / 菜单（无边框窗口直接按 alpha 贴图）
+
+---
+
+## 2026-12-13 桌面/Shell 体验批次
+
+### 1. 任务栏与开始按钮
+
+- [x] D1：移除托盘网络信号图标（`draw_tray_icon_network`），托盘整块只开音量面板
+- [x] D2：开始按钮改为 Win11 四格徽标图标（`fm_icon_start`，18px）
+
+### 2. Shell：Get-ChildItem
+
+- [x] S1：删除 `ls`（含 `-l`），新增 `Get-ChildItem`，别名 `gci` / `dir` / `childitem`（大小写不敏感）
+- [x] S2：支持 `-Path` / `-LiteralPath` / `-Filter <wildcard>` / `-Recurse` / `-Depth <n>` /
+      `-File` / `-Directory` / `-Name` / `-Force`，输出对齐 `Directory: / Mode / LastWriteTime / Length / Name` 表头
+- [x] S3：`-Filter` 支持 `*` `?` 通配符；默认隐藏隐藏属性项，`-Force` 显示
+
+### 3. File 窗口（浏览 + 搜索）
+
+- [x] F1：`tools/svg2icons.py` 把 A:\DecoProj\icons 的 SVG 光栅化成 `user/fm_icons.h`
+      （自写路径/圆弧/渐变光栅化，8x 超采样，0xAARRGGBB）
+- [x] F2：顶栏拆成导航栏（40px）+ 命令栏（36px）：后退/前进/上一级/刷新 + 地址卡片 + 搜索卡片
+- [x] F3：命令栏按钮：新建 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 共享，带图标与可用态灰化，窄窗口自动只留图标
+- [x] F4：目录历史栈（`hist[]`），后退/前进按栈回放；`fm_navigate` 统一入栈
+- [x] F5：侧栏加"此电脑"，五项都用图标
+- [x] F6：搜索：导航栏右侧搜索框，按当前目录递归搜索（最多 64 条，`*`/`?` 通配），
+      结果可打开/复制/删除/重命名，Esc 或右侧 × 退出
+- [x] F7：搜索态下 `fm_item_path` / `fm_collect_selection` 使用绝对路径，其它操作保持原语义
+
+### 4. 全局热键
+
+- [x] H1：WM 拦截 `Ctrl+Alt+R` / `Ctrl+Alt+E`，加 `WM_MOD_GLOBAL` 后转发给桌面（不要求桌面在焦点）
+- [x] H2：桌面侧 `Ctrl+Alt+R` 打开运行框，`Ctrl+Alt+E` 新开 File 窗口
+
+### 5. 个性化壁纸
+
+- [x] P1：设置-个性化新增"壁纸"卡片：默认渐变 + `SYS:\SHARE` 与 `%USERPROFILE%\PICTURES` 里的 BMP
+- [x] P2：选择后写入 `%USERPROFILE%\WALLPAPER.CFG`（路径或 `DEFAULT`）
+- [x] P3：桌面启动时读取配置，并每 500ms 轮询一次，变化即重载壁纸
+
+---
+
+## 2026-12-13 文字与合成架构（对照 docs/text_render_roadmap.md）
+
+### 阶段 0：ABI 冻结
+
+- [x] `user/libtext/text.h`：`glyph_key`(+`glyph_metrics`/`text_cell`/`text_run`) 定稿，全部固定宽度
+- [x] `_Static_assert` 锁定 key=12B / metrics=16B / cell=20B 及字段偏移，x64 布局不变
+
+### 阶段 1：文字引擎
+
+- [x] `ttf_font.c` 重写为"解析 + 展平 + 光栅化"内核，`ttf_render_glyph(cp,ppem,mode,xshift4,...)` 参数化
+- [x] LEGACY / GRAY / LCD 三种输出形态；LEGACY 曲线参数不变，保证升级前后像素一致
+- [x] advance 来自 `hmtx`（`ttf_advance_16_16`），不再硬编码 8/16
+- [x] `kern` 表（format 0）查对：`ttf_kern_16_16`
+- [x] `libtext/font.c`：4-way 集相联缓存，键含 face/cp/ppem/mode/phase，LRU 淘汰
+- [x] 回退链显式化：DEFAULT.TTF → UNIFONT-17.HEX（按需加载）→ 内嵌 tofu
+- [x] `unicode_font.c` 退化为适配层，删掉 coverage 的重复缓存
+- [x] `text_shape()` 输出 16.16 分数定位
+
+### 阶段 2：字形图集
+
+- [x] `libtext/atlas.c`：1024×1024 8bpp、shelf 装箱、满时整代回收（统计记 evictions）
+- [x] 度量与位图同槽（`text_cache_entry` 只存 key + 图集坐标 + metrics）
+- [x] LCD 三相位掩膜（phase 0/1/2 各自一个 key），`xshift4` 子像素偏移
+- [x] 三通道 gamma LUT（`text_set_gamma`）
+- [x] `text_draw_run()` / `text_draw_text()`，稳态只查图集
+- [x] 命中/未命中/淘汰/光栅化计数（`text_get_stats`）
+- [x] 迁移 5 处 coverage 调用点到 stride 接口（mui/wm/desktop_gfx/term）
+
+### 阶段 3：libdraw
+
+- [x] `draw_target`（clip 栈、opaque/预乘两种目标）+ `draw_push_clip/pop`
+- [x] 图元：`draw_fill_rect` / `fill_round_rect` / `fill_frame` / `line` / `image_argb(_alpha)`
+- [x] 统一预乘 ARGB src-over；历史直通表面用 `draw_target_init_legacy` 退化为不透明
+- [x] 迁移：`mui_draw_char`、`fm_blit_icon` / `panel_blit_icon`、WM `fill_rect_buf` / 标题文字、`gfx_draw_text`
+- [x] 离屏图层：`draw_layer_begin/composite`
+
+### 阶段 4：合成器（部分）
+
+- [x] `libdraw/cmd.h/.c`：`draw_cmd_list` 命令列表（fill/text/glyph/end）+ 客户端记录 + 执行端
+- [x] `wm_proto.h` `WM_FLAG_CMD`；`shm_layout.h` `shm_total_size_cmd`/`shm_cmd_area`
+- [x] WM：CMD 窗口在 `blit_shm_to_back` 里执行命令（客户区坐标 + 偏移 + 裁剪），强制走完整合成
+- [x] `wm_state` 版本 3 记录 `cmd_mode`，WM 重启后仍能恢复
+- [x] `user/drawcmd_test.c`：整窗只用命令绘制（验证路径）
+- [ ] 字形图集改系统共享 shm + 按 key 引用计数（跨进程原子认领，缺编译/运行环境未落地）
+
+### 阶段 5：后端抽象
+
+- [x] `strcut draw_backend { name, present, flush, fill_rect }` + `draw_backend_bind_cpu`
+- [x] CPU backend：行拷贝上屏 + 脏区回调（复用 `mark_flush`）
+- [x] WM 的 `blit_back_to_fb` 改走 backend，不再直接写 fb
+
+### 阶段 6：体验补齐（除运行时 SVG）
+
+- [x] `%USERPROFILE%\TEXT.CFG`：`lcd=` / `gamma=r,g,b` / `dpi=`，`text_init` 自动读取
+- [x] 设置-个性化新增文字渲染胶囊：灰度 / ClearType、96/120 DPI，写入配置
+- [x] `text_ppem_from_points`、`text_hit_index`、`text_caret_x`（从 run 度量做命中/光标）
+- [ ] 运行时 SVG 渲染器接入 libdraw（本批推迟，理由见路线图备注）

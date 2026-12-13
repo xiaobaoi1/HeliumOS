@@ -13,6 +13,8 @@ const uint8_t *ufont_glyph(uint32_t cp);
  * TTF 命中时返回抗锯齿覆盖率；回退 hex 时把 1bpp 扩展为 0/255。
  * 返回 NULL 表示没有字形。 */
 const uint8_t *ufont_glyph_cov(uint32_t cp);
+/* 迁移期接口：cov 直接指向字形图集，stride 由参数返回（不再固定 16）。 */
+const uint8_t *ufont_glyph_cell(uint32_t cp, int *stride, int *w, int *h);
 /* 返回 cp 的像素宽度；0 表示未加载、超范围或未知宽度，
  * 调用方必须自行 fallback（通常 8px 或 '?' 的宽度）。 */
 

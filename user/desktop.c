@@ -21,6 +21,8 @@ extern char **environ;
 #include "methylui/mui_textbox.h"
 #include "methylui/mui_scroll.h"
 #include "methylui/mui_dialog.h"
+#include "fm_icons.h"
+#include "libdraw/draw.h"
 #include "ime.h"
 
 static inline uint64_t tsc_now(void) {
@@ -51,6 +53,12 @@ static inline uint64_t tsc_now(void) {
 
 #define MAX_DESK_FILES   256
 #define CLIP_MAX         32
+
+/* 剪贴板：命令栏和右键菜单共用 */
+static char g_clip_paths[CLIP_MAX][256];
+static int  g_clip_count = 0;
+static int  g_clip_cut = 0;
+
 #define ICON_EDIT_MAX    256
 #define ICON_CELL_W      80
 #define ICON_CELL_H      80
@@ -66,6 +74,12 @@ static uint32_t g_tick = 0;
 static unsigned int *g_wall_pixels;
 static int g_wall_bmp_state = 0;
 static unsigned int *g_wall_bmp_cache = NULL;
+
+/* 个性化壁纸：配置写在 %USERPROFILE%\WALLPAPER.CFG，内容是一个 BMP 路径，
+ * 或 "DEFAULT" 表示回到内置渐变。设置程序写入，桌面每 500ms 轮询一次。 */
+static char g_wall_bmp_path[256] = "SYS:/SHARE/BACKGROUND.BMP";
+static char g_wall_cfg_path[256] = "";
+static char g_wall_cfg_seen[256] = "";
 static struct shm_hdr *g_wall_hdr;
 static char g_wall_shm[16];
 static int g_wall_ev = -1;
@@ -140,6 +154,8 @@ static int desktop_is_archive_file(const char *path);
 static void fm_path_join(const char *dir, const char *name, char *out,
                          int out_size);
 static void refresh_all_file_windows(void);
+static void fm_run_search(struct fm_win *w, const char *query);
+static void fm_hist_push(struct fm_win *w, const char *path);
 static int name_has_ext_ci(const char *name, const char *ext);
 static int fm_rename_path(const char *src, const char *dst);
 static void desktop_sync_dialog_rename(struct mui_dialog *dialog);
@@ -390,7 +406,9 @@ static void redraw_selection_changed(const uint8_t *old_sel) {
 }
 
 #define MAX_FM_WINDOWS 4
-#define FM_TOP_BAR_H 40
+#define FM_NAV_H     40              /* 导航栏：后退/前进/上级/刷新 + 地址 + 搜索 */
+#define FM_CMD_H     36              /* 命令栏：图标 + 文字按钮 */
+#define FM_TOP_BAR_H (FM_NAV_H + FM_CMD_H)
 #define FM_ROW_H     30
 
 /* 资源管理器配色（WinUI 3 风格深色） */
@@ -415,15 +433,34 @@ static void redraw_selection_changed(const uint8_t *old_sel) {
 #define FM_INPUT_PATH    1
 #define FM_INPUT_NEWDIR  3
 #define FM_INPUT_NEWFILE 4
+#define FM_INPUT_SEARCH  5
 
 #define FM_SCROLL_W      10
+
+/* 导航栏按钮与命令栏按钮 */
+#define FM_NAV_BTN       28
+#define FM_NAV_BTN_GAP   4
+#define FM_NAV_PAD       8
+#define FM_HIST_MAX      16
+#define FM_SEARCH_MAX    64
+
+/* 命令栏按钮下标 */
+#define FM_CMD_NEW       0
+#define FM_CMD_COPY      1
+#define FM_CMD_CUT       2
+#define FM_CMD_PASTE     3
+#define FM_CMD_RENAME    4
+#define FM_CMD_DELETE    5
+#define FM_CMD_SHARE     6
+#define FM_CMD_COUNT     7
 
 /* 侧栏快速访问项 */
 #define FM_NAV_DESKTOP  0
 #define FM_NAV_PICTURES  1
 #define FM_NAV_MUSIC     2
 #define FM_NAV_VIDEOS    3
-#define FM_NAV_COUNT     4
+#define FM_NAV_COUNT     5
+#define FM_NAV_THISPC    4
 
 struct fm_win {
     int used;
@@ -456,6 +493,20 @@ struct fm_win {
 
     int nav_sel;          /* 侧栏选中项 */
     int nav_hover;        /* 侧栏悬停项 */
+
+    /* ========== 导航栏 / 命令栏 / 搜索状态 ========== */
+    char hist[FM_HIST_MAX][128];
+    int  hist_n;               /* 历史条目数 */
+    int  hist_i;               /* 当前条目下标 */
+    int  hist_replay;          /* 1 = 正在回放历史，不再入栈 */
+    int  nav_btn_hover;        /* 0..3 = 后退/前进/上级/刷新，-1 = 无 */
+    int  cmd_btn_hover;        /* FM_CMD_*，-1 = 无 */
+    int  search_mode;          /* 1 = 列表显示搜索结果 */
+    int  search_count;
+    char search_paths[FM_SEARCH_MAX][256];
+    int  search_is_dir[FM_SEARCH_MAX];
+    char search_query[64];
+    /* ================================================ */
 
     int  esc_state;
     int  esc_len;
@@ -590,90 +641,337 @@ static void fm_textbox_set_cursor_byte(struct mui_textbox *tb, int target_bytes)
     }
 }
 
+/* ---------- 图标 / 圆角 / 按钮几何 ---------- */
+
+static int fm_isqrt(int v) {
+    int r = 0;
+    while ((r + 1) * (r + 1) <= v) r++;
+    return r;
+}
+
+/* 圆角矩形填充：四角用 1px 台阶近似（够圆且不用浮点）。 */
+static void fm_round_fill(struct mui_surface *s, int x, int y, int w, int h,
+                          int r, unsigned int col) {
+    if (w <= 0 || h <= 0) return;
+    if (r <= 0 || w <= 2 * r || h <= 2 * r) {
+        mui_fill(s, x, y, w, h, col);
+        return;
+    }
+    mui_fill(s, x + r, y, w - 2 * r, h, col);
+    mui_fill(s, x, y + r, r, h - 2 * r, col);
+    mui_fill(s, x + w - r, y + r, r, h - 2 * r, col);
+    for (int j = 0; j < r; j++) {
+        int k = r - j - 1;
+        int inset = r - fm_isqrt(r * r - k * k);
+        if (inset >= r) continue;
+        mui_fill(s, x + inset, y + j, r - inset, 1, col);
+        mui_fill(s, x + w - r + inset, y + j, r - inset, 1, col);
+        mui_fill(s, x + inset, y + h - 1 - j, r - inset, 1, col);
+        mui_fill(s, x + w - r + inset, y + h - 1 - j, r - inset, 1, col);
+    }
+}
+
+/* fm_icons.h 里是 0xAARRGGBB；统一走 libdraw 的图像合成，scale 用于灰化。 */
+static void fm_blit_icon(struct mui_surface *s, int x, int y,
+                         const uint32_t *px, int size, unsigned int scale) {
+    struct draw_target t;
+    draw_target_init_legacy(&t, s->pixels, s->w, s->h, s->w);
+    if (s->clip_on)
+        draw_push_clip(&t, s->clip_x0, s->clip_y0, s->clip_x1, s->clip_y1);
+    draw_image_argb_alpha(&t, x, y, px, size, size, size, scale);
+}
+
+static int fm_nav_btn_x(int idx) {
+    return FM_SIDEBAR_W + FM_NAV_PAD + idx * (FM_NAV_BTN + FM_NAV_BTN_GAP);
+}
+
+static int fm_nav_btn_at(int mx, int my) {
+    if (my < 2 || my >= FM_NAV_H - 2) return -1;
+    for (int i = 0; i < 4; i++) {
+        int bx = fm_nav_btn_x(i);
+        if (mx >= bx && mx < bx + FM_NAV_BTN) return i;
+    }
+    return -1;
+}
+
+static int fm_search_w(struct fm_win *w) {
+    int sw = (w->cw - FM_SIDEBAR_W) / 3;
+    if (sw < 108) sw = 108;
+    if (sw > 190) sw = 190;
+    return sw;
+}
+
+static void fm_addr_rect(struct fm_win *w, int *x, int *y, int *aw, int *ah) {
+    int x0 = fm_nav_btn_x(3) + FM_NAV_BTN + 10;
+    int x1 = w->cw - fm_search_w(w) - 20;
+    if (x1 - x0 < 60) {
+        /* 窗口被压得很窄：地址栏退化成整行，别再和按钮/搜索框挤。 */
+        x0 = FM_SIDEBAR_W + 8;
+        x1 = w->cw - 8;
+        if (x1 - x0 < 40) x1 = x0 + 40;
+    }
+    *x = x0;
+    *y = (FM_NAV_H - 26) / 2;
+    *aw = x1 - x0;
+    *ah = 26;
+}
+
+static void fm_search_rect(struct fm_win *w, int *x, int *y, int *sw, int *sh) {
+    int width = fm_search_w(w);
+    *x = w->cw - width - 10;
+    *y = (FM_NAV_H - 26) / 2;
+    *sw = width;
+    *sh = 26;
+}
+
+static const char *fm_cmd_label(int idx) {
+    switch (idx) {
+        case FM_CMD_NEW:    return "\xE6\x96\xB0\xE5\xBB\xBA";              /* 新建 */
+        case FM_CMD_COPY:   return "\xE5\xA4\x8D\xE5\x88\xB6";              /* 复制 */
+        case FM_CMD_CUT:    return "\xE5\x89\xAA\xE5\x88\x87";              /* 剪切 */
+        case FM_CMD_PASTE:  return "\xE7\xB2\x98\xE8\xB4\xB4";              /* 粘贴 */
+        case FM_CMD_RENAME: return "\xE9\x87\x8D\xE5\x91\xBD\xE5\x90\x8D";  /* 重命名 */
+        case FM_CMD_DELETE: return "\xE5\x88\xA0\xE9\x99\xA4";              /* 删除 */
+        case FM_CMD_SHARE:  return "\xE5\x85\xB1\xE4\xBA\xAB";              /* 共享 */
+        default: return "";
+    }
+}
+
+static const uint32_t *fm_cmd_icon(int idx) {
+    switch (idx) {
+        case FM_CMD_NEW:    return fm_icon_new;
+        case FM_CMD_COPY:   return fm_icon_copy;
+        case FM_CMD_CUT:    return fm_icon_cut;
+        case FM_CMD_PASTE:  return fm_icon_paste;
+        case FM_CMD_RENAME: return fm_icon_rename;
+        case FM_CMD_DELETE: return fm_icon_delete;
+        default:            return fm_icon_share;
+    }
+}
+
+/* 按钮宽度：左 8 + 图标 16 + 间距 5 + 文字 + 右 8 */
+#define FM_CMD_ICON_W  (8 + 16 + 5)
+#define FM_CMD_PAD_R   8
+#define FM_CMD_GAP     6
+
+/* 宽度够就图标 + 文字，不够就只留图标（窄窗口）。 */
+static int fm_cmd_labels_fit(struct fm_win *w) {
+    int need = FM_SIDEBAR_W + 8;
+    for (int i = 0; i < FM_CMD_COUNT; i++)
+        need += FM_CMD_ICON_W + mui_text_width(fm_cmd_label(i)) +
+                FM_CMD_PAD_R + FM_CMD_GAP;
+    return need <= w->cw;
+}
+
+static int fm_cmd_btn_w(struct fm_win *w, int idx) {
+    if (!fm_cmd_labels_fit(w)) return 30;
+    return FM_CMD_ICON_W + mui_text_width(fm_cmd_label(idx)) + FM_CMD_PAD_R;
+}
+
+static void fm_cmd_btn_rect(struct fm_win *w, int idx, int *x, int *y,
+                            int *bw, int *bh) {
+    int labels = fm_cmd_labels_fit(w);
+    int cx = FM_SIDEBAR_W + 8;
+    for (int i = 0; i < idx; i++)
+        cx += (labels ? (FM_CMD_ICON_W + mui_text_width(fm_cmd_label(i)) +
+                         FM_CMD_PAD_R)
+                      : 30) + FM_CMD_GAP;
+    *x = cx;
+    *y = FM_NAV_H + 4;
+    *bw = fm_cmd_btn_w(w, idx);
+    *bh = FM_CMD_H - 8;
+}
+
+static int fm_cmd_btn_at(struct fm_win *w, int mx, int my) {
+    if (my < FM_NAV_H || my >= FM_TOP_BAR_H) return -1;
+    for (int i = 0; i < FM_CMD_COUNT; i++) {
+        int x, y, bw, bh;
+        fm_cmd_btn_rect(w, i, &x, &y, &bw, &bh);
+        if (mx >= x && mx < x + bw && my >= y && my < y + bh) return i;
+    }
+    return -1;
+}
+
+/* 命令栏按钮当前是否可用（决定是否灰化）。 */
+static int fm_cmd_enabled(struct fm_win *w, int idx) {
+    int sel = mui_list_selected_count(&w->list);
+    switch (idx) {
+        case FM_CMD_NEW:    return 1;
+        case FM_CMD_PASTE:  return g_clip_count > 0;
+        case FM_CMD_COPY:
+        case FM_CMD_CUT:    return sel > 0;
+        case FM_CMD_RENAME:
+        case FM_CMD_DELETE:
+        case FM_CMD_SHARE:  return sel > 0;
+        default: return 1;
+    }
+}
+
+/* 在卡片里画地址/搜索输入框（含全选高亮与插入光标）。 */
+static void fm_draw_input(struct fm_win *w, int x, int y, int width, int height) {
+    struct mui_surface *s = &w->surf;
+    int prompt_w = mui_text_width(w->input_prompt);
+    int px = x + prompt_w;
+    int tw = width - prompt_w;
+    if (tw < MUI_FONT_W * 2) return;
+
+    mui_clip_set(s, x, y, x + width, y + height);
+    if (prompt_w > 0)
+        mui_text(s, x, y + (height - MUI_FONT_H) / 2, w->input_prompt,
+                 FM_COL_TEXT, FM_COL_CARD);
+
+    w->input_box.base.w = tw;
+    w->input_box.base.h = height;
+
+    int has_sel = (w->path_fresh ||
+                   (w->sel_active && w->sel_start != w->sel_end));
+    if (!has_sel) {
+        w->input_box.base.focused = 1;
+        w->input_box.base.dirty = 1;
+        w->input_box.base.x = px;
+        w->input_box.base.y = y + 1;
+        mui_widget_paint(&w->input_box.base, s, px, y + 1);
+        mui_clip_reset(s);
+        return;
+    }
+
+    const char *txt = mui_textbox_get_text(&w->input_box);
+    int sel_a, sel_b;
+    if (w->path_fresh) {
+        sel_a = 0;
+        sel_b = (int)strlen(txt);
+    } else {
+        sel_a = w->sel_start;
+        sel_b = w->sel_end;
+        if (sel_a > sel_b) { int t = sel_a; sel_a = sel_b; sel_b = t; }
+    }
+
+    int ty = y + (height - MUI_FONT_H) / 2;
+    mui_text(s, px, ty, txt, FM_COL_TEXT, FM_COL_CARD);
+
+    int cx0 = px + fm_text_prefix_width(txt, sel_a);
+    int cx1 = px + fm_text_prefix_width(txt, sel_b);
+    if (cx1 > cx0) {
+        mui_fill(s, cx0, y + 3, cx1 - cx0, height - 6, 0x2A5A7A);
+        mui_clip_set(s, cx0, y + 3, cx1, y + height - 3);
+        mui_text(s, px, ty, txt, 0xFFFFFF, 0x2A5A7A);
+        mui_clip_set(s, x, y, x + width, y + height);
+    }
+    if (cx1 + 2 < px + tw)
+        mui_fill(s, cx1, y + 4, 2, height - 8, FM_COL_TEXT);
+    mui_clip_reset(s);
+}
+
 static void fm_paint_topbar(struct fm_win *w) {
     struct mui_surface *s = &w->surf;
     int x0 = FM_SIDEBAR_W;
     int cw = w->cw - x0;
+    if (cw <= 0) return;
 
     mui_clip_set(s, x0, 0, w->cw, FM_TOP_BAR_H);
     mui_fill(s, x0, 0, cw, FM_TOP_BAR_H, FM_COL_TOPBAR);
+    mui_fill(s, x0, FM_NAV_H - 1, cw, 1, FM_COL_BORDER);
     mui_fill(s, x0, FM_TOP_BAR_H - 1, cw, 1, FM_COL_BORDER);
 
-    if (w->status[0]) {
-        mui_text(s, x0 + 14, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                 w->status, 0xFFC040, FM_COL_TOPBAR);
-    } else if (w->input_mode != FM_INPUT_NONE) {
-        mui_text(s, x0 + 14, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                 w->input_prompt, FM_COL_TEXT, FM_COL_TOPBAR);
+    /* 导航按钮：后退 / 前进 / 上一级 / 刷新 */
+    static const uint32_t *const nav_icons[4] = {
+        fm_icon_back, fm_icon_forward, fm_icon_up, fm_icon_refresh
+    };
+    int disabled[4];
+    disabled[0] = !(w->hist_i > 0);
+    disabled[1] = !(w->hist_i + 1 < w->hist_n);
+    disabled[2] = (strcmp(w->path, "SYS:\\") == 0) || (strlen(w->path) <= 4);
+    disabled[3] = 0;
 
-        int px = x0 + 14 + mui_text_width(w->input_prompt);
-        int tw = w->cw - px - 14;
-        if (tw >= MUI_FONT_W) {
-            w->input_box.base.w = tw;
-            w->input_box.base.h = FM_TOP_BAR_H;
-            w->input_box.base.focused = 1;
-            w->input_box.base.dirty = 1;
+    for (int i = 0; i < 4; i++) {
+        int bx = fm_nav_btn_x(i);
+        int by = (FM_NAV_H - FM_NAV_BTN) / 2;
+        if (w->nav_btn_hover == i && !disabled[i])
+            fm_round_fill(s, bx, by, FM_NAV_BTN, FM_NAV_BTN, 5, FM_COL_HOVER);
+        fm_blit_icon(s, bx + (FM_NAV_BTN - FM_ICON_SIZE) / 2,
+                     by + (FM_NAV_BTN - FM_ICON_SIZE) / 2,
+                     nav_icons[i], FM_ICON_SIZE, disabled[i] ? 80 : 255);
+    }
 
-            int has_sel = (w->path_fresh ||
-                           (w->sel_active && w->sel_start != w->sel_end));
+    /* 地址栏 / 状态 / 路径编辑 */
+    int ax, ay, aw, ah;
+    fm_addr_rect(w, &ax, &ay, &aw, &ah);
+    fm_round_fill(s, ax, ay, aw, ah, 6, FM_COL_CARD);
 
-            if (has_sel) {
-                const char *txt = mui_textbox_get_text(&w->input_box);
-                int sel_a, sel_b;
-                if (w->path_fresh) {
-                    sel_a = 0;
-                    sel_b = (int)strlen(txt);
-                } else {
-                    sel_a = w->sel_start;
-                    sel_b = w->sel_end;
-                    if (sel_a > sel_b) { int t = sel_a; sel_a = sel_b; sel_b = t; }
-                }
+    if (w->status[0] && w->input_mode == FM_INPUT_NONE) {
+        mui_clip_set(s, ax + 2, ay, ax + aw - 2, ay + ah);
+        mui_text(s, ax + 10, ay + (ah - MUI_FONT_H) / 2, w->status,
+                 0xFFC040, FM_COL_CARD);
+        mui_clip_reset(s);
+        mui_clip_set(s, x0, 0, w->cw, FM_TOP_BAR_H);
+    } else if (w->input_mode == FM_INPUT_PATH ||
+               w->input_mode == FM_INPUT_NEWDIR ||
+               w->input_mode == FM_INPUT_NEWFILE) {
+        fm_draw_input(w, ax + 10, ay, aw - 20, ah);
+    } else {
+        /* 面包屑式路径：太长就显示尾部 */
+        const char *show = w->path;
+        int avail = aw - 20;
+        if (mui_text_width(show) > avail) {
+            int blen = (int)strlen(show);
+            int cut = 0;
+            while (cut < blen && mui_text_width(show + cut) > avail - 3) cut++;
+            show = show + cut;
+        }
+        mui_clip_set(s, ax + 4, ay, ax + aw - 4, ay + ah);
+        mui_text(s, ax + 10, ay + (ah - MUI_FONT_H) / 2, show,
+                 FM_COL_TEXT_DIM, FM_COL_CARD);
+        mui_clip_reset(s);
+    }
 
-                int y0 = 8;
-                int y1 = FM_TOP_BAR_H - 8;
+    /* 搜索框 */
+    int sx, sy, sw, sh;
+    fm_search_rect(w, &sx, &sy, &sw, &sh);
+    fm_round_fill(s, sx, sy, sw, sh, 6, FM_COL_CARD);
+    fm_blit_icon(s, sx + 8, sy + (sh - FM_ICON_SIZE) / 2,
+                 fm_icon_search, FM_ICON_SIZE, w->search_mode ? 255 : 190);
 
-                mui_fill(s, px, 6, tw, FM_TOP_BAR_H - 12, FM_COL_CARD);
-                mui_text(s, px + 8, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                         txt, FM_COL_TEXT, FM_COL_CARD);
-
-                int char_x0 = px + 8 + fm_text_prefix_width(txt, sel_a);
-                int char_x1 = px + 8 + fm_text_prefix_width(txt, sel_b);
-                if (char_x1 > char_x0) {
-                    mui_fill(s, char_x0, y0, char_x1 - char_x0, y1 - y0,
-                             0x2A5A7A);
-                    mui_clip_set(s, char_x0, y0, char_x1, y1);
-                    mui_text(s, px + 8, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                             txt, 0xFFFFFF, 0x2A5A7A);
-                    mui_clip_set(s, x0, 0, w->cw, FM_TOP_BAR_H);
-                }
-
-                if (char_x1 + 2 < px + tw)
-                    mui_fill(s, char_x1, y0 + 1, 2, y1 - y0 - 2, FM_COL_TEXT);
-            } else {
-                w->input_box.base.x = px;
-                w->input_box.base.y = (FM_TOP_BAR_H - 24) / 2;
-                mui_widget_paint(&w->input_box.base, s, px,
-                                 (FM_TOP_BAR_H - 24) / 2);
+    if (w->input_mode == FM_INPUT_SEARCH) {
+        fm_draw_input(w, sx + 8 + FM_ICON_SIZE + 6, sy,
+                      sw - (8 + FM_ICON_SIZE + 6) - 8, sh);
+    } else {
+        const char *txt = w->search_mode && w->search_query[0]
+                          ? w->search_query
+                          : "\xE6\x90\x9C\xE7\xB4\xA2";          /* 搜索 */
+        unsigned int col = (w->search_mode && w->search_query[0])
+                           ? FM_COL_TEXT : FM_COL_TEXT_DIM;
+        mui_clip_set(s, sx + FM_ICON_SIZE + 12, sy,
+                     sx + sw - (w->search_mode ? 24 : 8), sy + sh);
+        mui_text(s, sx + 8 + FM_ICON_SIZE + 6, sy + (sh - MUI_FONT_H) / 2,
+                 txt, col, FM_COL_CARD);
+        mui_clip_reset(s);
+        /* 搜索中：右侧一个清除按钮 */
+        if (w->search_mode) {
+            int cx = sx + sw - 16, cy = sy + sh / 2;
+            for (int k = 0; k < 6; k++) {
+                mui_fill(s, cx + k, cy - 3 + k, 1, 1, FM_COL_TEXT_DIM);
+                mui_fill(s, cx + 5 - k, cy - 3 + k, 1, 1, FM_COL_TEXT_DIM);
             }
         }
-    } else {
-        /* 地址栏：圆角卡片 + 路径文字 */
-        int ax = x0 + 12, ay = 7;
-        int aw = cw - 24, ah = FM_TOP_BAR_H - 14;
-        mui_fill(s, ax + 1, ay, aw - 2, ah, FM_COL_CARD);
-        mui_fill(s, ax, ay + 1, aw, ah - 2, FM_COL_CARD);
-
-        char bar[160];
-        snprintf(bar, sizeof(bar), "%s", w->path);
-        int max_chars = (aw - 20) / MUI_FONT_W;
-        const char *show = bar;
-        if (max_chars > 0) {
-            int blen = strlen(bar);
-            if (blen > max_chars) show = bar + (blen - max_chars);
-        }
-        mui_text(s, ax + 10, (FM_TOP_BAR_H - MUI_FONT_H) / 2,
-                 show, FM_COL_TEXT_DIM, FM_COL_CARD);
     }
+
+    /* 命令栏 */
+    int labels = fm_cmd_labels_fit(w);
+    for (int i = 0; i < FM_CMD_COUNT; i++) {
+        int bx, by, bw, bh;
+        fm_cmd_btn_rect(w, i, &bx, &by, &bw, &bh);
+        int enabled = fm_cmd_enabled(w, i);
+        unsigned int bg = (w->cmd_btn_hover == i && enabled)
+                          ? FM_COL_HOVER : FM_COL_TOPBAR;
+        if (w->cmd_btn_hover == i && enabled)
+            fm_round_fill(s, bx, by, bw, bh, 5, bg);
+        fm_blit_icon(s, bx + 8, by + (bh - FM_ICON_SIZE) / 2,
+                     fm_cmd_icon(i), FM_ICON_SIZE, enabled ? 255 : 80);
+        if (labels)
+            mui_text(s, bx + 8 + 16 + 5, by + (bh - MUI_FONT_H) / 2,
+                     fm_cmd_label(i), enabled ? FM_COL_TEXT : FM_COL_TEXT_DIM, bg);
+    }
+
     mui_clip_reset(s);
 }
 
@@ -684,6 +982,7 @@ static const char *fm_nav_label(int i) {
         case FM_NAV_PICTURES: return "\xE5\x9B\xBE\xE7\x89\x87";       /* 图片 */
         case FM_NAV_MUSIC:    return "\xE9\x9F\xB3\xE4\xB9\x90";       /* 音乐 */
         case FM_NAV_VIDEOS:   return "\xE8\xA7\x86\xE9\xA2\x91";       /* 视频 */
+        case FM_NAV_THISPC:   return "\xE6\xAD\xA4\xE7\x94\xB5\xE8\x84\x91"; /* 此电脑 */
         default: return "";
     }
 }
@@ -702,6 +1001,8 @@ static void fm_nav_dir(struct fm_win *w, int i, char *out, int out_sz) {
             snprintf(out, out_sz, "%s\\MUSIC", base); break;
         case FM_NAV_VIDEOS:
             snprintf(out, out_sz, "%s\\VIDEOS", base); break;
+        case FM_NAV_THISPC:
+            snprintf(out, out_sz, "SYS:\\"); break;
         default:
             strncpy(out, g_desktop_path, out_sz - 1);
             out[out_sz - 1] = '\0';
@@ -722,21 +1023,17 @@ static void fm_paint_sidebar(struct fm_win *w) {
         int ry = 44 + i * 34;
         int sel = (w->nav_sel == i);
         int hover = (w->nav_hover == i);
+        unsigned int bg = sel ? FM_COL_SELECT : (hover ? FM_COL_HOVER : FM_COL_SIDEBAR);
         if (sel || hover) {
-            unsigned int bg = sel ? FM_COL_SELECT : FM_COL_HOVER;
-            mui_fill(s, 8, ry, FM_SIDEBAR_W - 16, 28, bg);
+            fm_round_fill(s, 8, ry, FM_SIDEBAR_W - 16, 28, 5,
+                          sel ? FM_COL_SELECT : FM_COL_HOVER);
             if (sel) mui_fill(s, 8, ry + 7, 3, 14, FM_COL_ACCENT);
         }
-        /* 简单的文件夹/图片符号色块 */
-        unsigned int ic = (i == FM_NAV_PICTURES) ? 0x7EC8FF :
-                          (i == FM_NAV_MUSIC) ? 0xC3A6FF :
-                          (i == FM_NAV_VIDEOS) ? 0xFFB86B : 0xF2C96B;
-        mui_fill(s, 20, ry + 9, 12, 10, ic);
-        mui_fill(s, 20, ry + 7, 5, 3, ic);
+        fm_blit_icon(s, 18, ry + 6,
+                     i == FM_NAV_THISPC ? fm_icon_monitor : fm_icon_folder,
+                     FM_ICON_SIZE, sel ? 255 : 220);
         mui_text(s, 42, ry + (28 - MUI_FONT_H) / 2, fm_nav_label(i),
-                 sel ? FM_COL_TEXT : FM_COL_TEXT_DIM,
-                 (sel || hover) ? (sel ? FM_COL_SELECT : FM_COL_HOVER)
-                                : FM_COL_SIDEBAR);
+                 sel ? FM_COL_TEXT : FM_COL_TEXT_DIM, bg);
     }
     mui_clip_reset(s);
 }
@@ -979,6 +1276,12 @@ static void fm_path_parent(const char *path, char *out, int out_size) {
 }
 
 static void fm_item_path(struct fm_win *w, int idx, char *out, int out_size) {
+    /* 搜索结果里存的是绝对路径（来自不同目录），其它情况按当前目录拼。 */
+    if (w->search_mode && idx >= 0 && idx < w->search_count) {
+        strncpy(out, w->search_paths[idx], out_size - 1);
+        out[out_size - 1] = '\0';
+        return;
+    }
     fm_path_join(w->path, w->list.items[idx].text, out, out_size);
 }
 
@@ -1092,20 +1395,16 @@ static int fm_copy_recursive(const char *src, const char *dst) {
     return 0;
 }
 
-static char g_clip_paths[CLIP_MAX][256];
-static int  g_clip_count = 0;
-static int  g_clip_cut = 0;
-
 static int fm_collect_selection(struct fm_win *w, char paths[][256], int max) {
     int n = 0;
     for (int i = 0; i < w->list.count && n < max; i++) {
         if (w->list.selected[i]) {
-            fm_path_join(w->path, w->list.items[i].text, paths[n], 256);
+            fm_item_path(w, i, paths[n], 256);
             n++;
         }
     }
     if (n == 0 && w->list.cursor >= 0 && w->list.cursor < w->list.count) {
-        fm_path_join(w->path, w->list.items[w->list.cursor].text, paths[0], 256);
+        fm_item_path(w, w->list.cursor, paths[0], 256);
         n = 1;
     }
     return n;
@@ -1208,6 +1507,10 @@ static void fm_input_reset(struct fm_win *w) {
 static struct fs_entry_info g_fm_tmp[128];
 
 static void fm_load_items(struct fm_win *w) {
+    if (w->search_mode) {
+        fm_run_search(w, w->search_query);
+        return;
+    }
     int n = fs_read_dir(w->path, g_fm_tmp, 128);
     mui_list_clear(&w->list);
     for (int i = 0; i < n; i++) {
@@ -1370,6 +1673,9 @@ static void fm_navigate(struct fm_win *w, const char *path) {
     w->menu_open = 0;
     w->esc_state = 0;
     w->drag_candidate = 0;
+    w->search_mode = 0;
+    w->search_count = 0;
+    w->search_query[0] = '\0';
     fm_input_reset(w);
     fm_load_items(w);
     mui_list_clear_selection(&w->list);
@@ -1377,6 +1683,7 @@ static void fm_navigate(struct fm_win *w, const char *path) {
     w->list.top = 0;
     w->list.hover = -1;
     fm_sync_scroll(w);
+    if (!w->hist_replay) fm_hist_push(w, w->path);
     fm_redraw(w);
 }
 
@@ -1385,6 +1692,151 @@ static void fm_go_parent(struct fm_win *w) {
     fm_path_parent(w->path, parent, sizeof(parent));
     if (strcmp(parent, w->path) == 0) return;
     fm_navigate(w, parent);
+}
+
+static void fm_hist_push(struct fm_win *w, const char *path) {
+    if (!path || !path[0]) return;
+    if (w->hist_n > 0 && w->hist_i >= 0 && w->hist_i < w->hist_n &&
+        strcmp(w->hist[w->hist_i], path) == 0)
+        return;
+
+    /* 有"前进"历史时被新导航截断 */
+    int keep = (w->hist_n == 0) ? 0 : (w->hist_i + 1);
+    if (keep < 0) keep = 0;
+    if (keep >= FM_HIST_MAX) keep = FM_HIST_MAX - 1;
+    w->hist_n = keep;
+    w->hist_i = keep;
+
+    if (w->hist_n >= FM_HIST_MAX) {
+        for (int i = 1; i < FM_HIST_MAX; i++)
+            memcpy(w->hist[i - 1], w->hist[i], sizeof(w->hist[0]));
+        w->hist_n = FM_HIST_MAX - 1;
+        w->hist_i = w->hist_n;
+    }
+    strncpy(w->hist[w->hist_n], path, sizeof(w->hist[0]) - 1);
+    w->hist[w->hist_n][sizeof(w->hist[0]) - 1] = '\0';
+    w->hist_n++;
+    w->hist_i = w->hist_n - 1;
+}
+
+static void fm_hist_go(struct fm_win *w, int step) {
+    int target = w->hist_i + step;
+    if (target < 0 || target >= w->hist_n) return;
+    char path[128];
+    strncpy(path, w->hist[target], sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    w->hist_i = target;
+    w->hist_replay = 1;
+    fm_navigate(w, path);
+    w->hist_replay = 0;
+}
+
+/* ---------- 搜索 ---------- */
+
+static int fm_search_wild(const char *pat, const char *s) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return 1;
+            for (;;) {
+                if (fm_search_wild(pat, s)) return 1;
+                if (!*s) return 0;
+                s++;
+            }
+        }
+        if (!*s) return 0;
+        char pc = *pat, sc = *s;
+        if (pc >= 'A' && pc <= 'Z') pc = (char)(pc + 32);
+        if (sc >= 'A' && sc <= 'Z') sc = (char)(sc + 32);
+        if (pc != '?' && pc != sc) return 0;
+        pat++; s++;
+    }
+    return *s == '\0';
+}
+
+/* 名字里含 query（不区分大小写）就算命中。 */
+static int fm_search_match(const char *name, const char *query) {
+    if (!query || !query[0]) return 1;
+    if (strchr(query, '*') || strchr(query, '?'))
+        return fm_search_wild(query, name);
+
+    int n = (int)strlen(query);
+    for (const char *p = name; *p; p++) {
+        int i = 0;
+        while (i < n && p[i]) {
+            char a = p[i], b = query[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+            i++;
+        }
+        if (i == n) return 1;
+    }
+    return 0;
+}
+
+static void fm_search_walk(struct fm_win *w, const char *dir,
+                           const char *query, int depth) {
+    if (depth > 8 || w->search_count >= FM_SEARCH_MAX) return;
+
+    int fd = fs_opendir(dir);
+    if (fd < 0) return;
+
+    struct dirent ent;
+    int rc;
+    while ((rc = fs_readdir(fd, &ent)) == 1) {
+        if (!ent.name[0]) continue;
+        if (strcmp(ent.name, ".") == 0 || strcmp(ent.name, "..") == 0) continue;
+        if (ent.attributes & 0x02) continue;          /* 跳过隐藏项 */
+        if (w->search_count >= FM_SEARCH_MAX) break;
+        if (fm_search_match(ent.name, query)) {
+            int idx = w->search_count++;
+            fm_path_join(dir, ent.name, w->search_paths[idx],
+                         sizeof(w->search_paths[idx]));
+            w->search_is_dir[idx] = (ent.attributes & 0x10) != 0;
+        }
+    }
+    fs_closedir(fd);
+
+    /* 第二遍：递归进子目录 */
+    fd = fs_opendir(dir);
+    if (fd < 0) return;
+    while ((rc = fs_readdir(fd, &ent)) == 1) {
+        if (!(ent.attributes & 0x10)) continue;
+        if (strcmp(ent.name, ".") == 0 || strcmp(ent.name, "..") == 0) continue;
+        if (ent.attributes & 0x02) continue;
+        if (w->search_count >= FM_SEARCH_MAX) break;
+        char sub[256];
+        fm_path_join(dir, ent.name, sub, sizeof(sub));
+        fm_search_walk(w, sub, query, depth + 1);
+    }
+    fs_closedir(fd);
+}
+
+/* 用当前窗口目录作为根做递归搜索，结果填进列表。 */
+static void fm_run_search(struct fm_win *w, const char *query) {
+    strncpy(w->search_query, query ? query : "", sizeof(w->search_query) - 1);
+    w->search_query[sizeof(w->search_query) - 1] = '\0';
+    w->search_count = 0;
+    mui_list_clear(&w->list);
+
+    if (w->search_query[0]) {
+        fm_search_walk(w, w->path, w->search_query, 0);
+        for (int i = 0; i < w->search_count; i++) {
+            const char *name = fm_path_base(w->search_paths[i]);
+            int fallback = w->search_is_dir[i] ? MUI_LIST_ICON_DIR :
+                           (check_elf_magic(w->search_paths[i])
+                                ? MUI_LIST_ICON_EXEC : MUI_LIST_ICON_FILE);
+            mui_list_set_item(&w->list, i, name,
+                              icon_for_path(w->search_paths[i], fallback));
+        }
+    }
+    w->list.count = w->search_count;
+    w->list.cursor = -1;
+    w->list.top = 0;
+    w->list.hover = -1;
+    mui_list_clear_selection(&w->list);
+    fm_sync_scroll(w);
 }
 
 static void fm_input_begin(struct fm_win *w, int mode, const char *prompt) {
@@ -1427,8 +1879,15 @@ static void fm_input_commit(struct fm_win *w) {
 
     fm_input_reset(w);
 
-    if (mode == FM_INPUT_NONE || name[0] == '\0') {
+    if (mode == FM_INPUT_NONE || (name[0] == '\0' && mode != FM_INPUT_SEARCH)) {
         fm_redraw_topbar(w);
+        return;
+    }
+
+    if (mode == FM_INPUT_SEARCH) {
+        w->search_mode = (name[0] != '\0');
+        fm_run_search(w, name);
+        fm_redraw(w);
         return;
     }
 
@@ -1585,9 +2044,62 @@ static void fm_paste(struct fm_win *w) {
     fm_redraw(w);
 }
 
+/* 命令栏按钮动作。 */
+static void fm_cmd_click(struct fm_win *w, int idx) {
+    if (!fm_cmd_enabled(w, idx)) return;
+    if (w->input_mode != FM_INPUT_NONE) fm_input_reset(w);
+
+    switch (idx) {
+        case FM_CMD_NEW:
+            fm_input_begin(w, FM_INPUT_NEWDIR, "New folder: ");
+            fm_redraw(w);
+            break;
+        case FM_CMD_COPY:
+        case FM_CMD_CUT: {
+            int n = fm_collect_selection(w, g_clip_paths, CLIP_MAX);
+            if (n > 0) {
+                g_clip_count = n;
+                g_clip_cut = (idx == FM_CMD_CUT);
+                fm_set_status(w, (idx == FM_CMD_CUT) ? "Cut" : "Copied");
+            } else {
+                fm_set_status(w, "Nothing selected");
+            }
+            fm_redraw(w);
+            break;
+        }
+        case FM_CMD_PASTE:
+            fm_paste(w);
+            break;
+        case FM_CMD_RENAME: {
+            int sel = w->list.cursor;
+            if (sel < 0 || sel >= w->list.count || !w->list.selected[sel]) {
+                sel = -1;
+                for (int i = 0; i < w->list.count; i++)
+                    if (w->list.selected[i]) { sel = i; break; }
+            }
+            if (sel >= 0 && sel < w->list.count) {
+                char full[256], dir[256];
+                fm_item_path(w, sel, full, sizeof(full));
+                fm_path_parent(full, dir, sizeof(dir));
+                mui_dialog_open_rename(&w->dialog, dir, w->list.items[sel].text);
+                fm_redraw(w);
+            }
+            break;
+        }
+        case FM_CMD_DELETE:
+            fm_delete_selected(w);
+            break;
+        case FM_CMD_SHARE:
+            fm_set_status(w, "Sharing is not available yet");
+            fm_redraw(w);
+            break;
+        default:
+            break;
+    }
+}
+
 #define DRAG_MAX 32
-static char g_drag_paths[DRAG_MAX][256];
-static int  g_drag_count = 0;
+static char g_drag_paths[DRAG_MAX][256];static int  g_drag_count = 0;
 static int  g_drag_active = 0;
 static int  g_drag_armed = 0;
 static int  g_drag_src_fm = -1;
@@ -1999,8 +2511,21 @@ static void fm_handle_key(struct fm_win *w, int key, unsigned int mods) {
         w->esc_was_ui = (w->input_mode != FM_INPUT_NONE || w->menu_open);
         w->path_fresh = 0;
         w->sel_active = 0;
-        if (w->input_mode != FM_INPUT_NONE) fm_input_reset(w);
-        else if (w->menu_open) { w->menu_open = 0; }
+        if (w->input_mode != FM_INPUT_NONE) {
+            int was_search = (w->input_mode == FM_INPUT_SEARCH);
+            fm_input_reset(w);
+            if (was_search && w->search_mode) {
+                w->search_mode = 0;
+                w->search_query[0] = '\0';
+                fm_refresh(w);
+            }
+        } else if (w->menu_open) {
+            w->menu_open = 0;
+        } else if (w->search_mode) {
+            w->search_mode = 0;
+            w->search_query[0] = '\0';
+            fm_refresh(w);
+        }
         fm_redraw(w);
         return;
     }
@@ -2263,8 +2788,9 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
 
             w->path_fresh = 0;
             const char *txt = mui_textbox_get_text(&w->input_box);
-            int prompt_w = FM_SIDEBAR_W + 14 + mui_text_width(w->input_prompt);
-            int px = prompt_w + 8;
+            int ax, ay, aw, ah;
+            fm_addr_rect(w, &ax, &ay, &aw, &ah);
+            int px = ax + 10 + mui_text_width(w->input_prompt);
             int idx = fm_char_index_at(px, ev->x, txt);
 
             w->sel_start = w->mouse_sel_anchor;
@@ -2281,6 +2807,30 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
                 fm_redraw_menu(w);
             }
             return;
+        }
+
+        /* 顶栏按钮悬停 */
+        if (ev->y < FM_TOP_BAR_H) {
+            int nb = fm_nav_btn_at(ev->x, ev->y);
+            int cb = fm_cmd_btn_at(w, ev->x, ev->y);
+            if (nb != w->nav_btn_hover || cb != w->cmd_btn_hover) {
+                w->nav_btn_hover = nb;
+                w->cmd_btn_hover = cb;
+                fm_redraw_topbar(w);
+            }
+            if (w->list.hover >= 0) {
+                int hold = w->list.hover;
+                w->list.hover = -1;
+                fm_setup_surface(w);
+                fm_paint_row(w, hold);
+                fm_publish(w);
+            }
+            return;
+        }
+        if (w->nav_btn_hover >= 0 || w->cmd_btn_hover >= 0) {
+            w->nav_btn_hover = -1;
+            w->cmd_btn_hover = -1;
+            fm_redraw_topbar(w);
         }
 
         int nav = fm_nav_hit(w, ev->x, ev->y);
@@ -2351,6 +2901,11 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
 
     if (ev->type == WM_EV_MOUSE_LEAVE) {
         fm_setup_surface(w);
+        if (w->nav_btn_hover >= 0 || w->cmd_btn_hover >= 0) {
+            w->nav_btn_hover = -1;
+            w->cmd_btn_hover = -1;
+            fm_paint_topbar(w);
+        }
         int old = w->list.hover;
         w->list.hover = -1;
         if (old >= 0) fm_paint_row(w, old);
@@ -2435,8 +2990,9 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
         w->mouse_sel_dragging = 0;
         if (ev->y < FM_TOP_BAR_H) {
             const char *txt = mui_textbox_get_text(&w->input_box);
-            int prompt_w = FM_SIDEBAR_W + 14 + mui_text_width(w->input_prompt);
-            int px = prompt_w + 8;
+            int ax, ay, aw, ah;
+            fm_addr_rect(w, &ax, &ay, &aw, &ah);
+            int px = ax + 10 + mui_text_width(w->input_prompt);
             int idx = fm_char_index_at(px, ev->x, txt);
             fm_textbox_set_cursor_byte(&w->input_box, idx);
         } else {
@@ -2465,11 +3021,60 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
     }
     if (ev->x < FM_SIDEBAR_W) return;
 
-    /* 顶部路径栏左键：进入编辑 / 记录拖动锚点 */
+    /* 顶栏：导航按钮 / 命令按钮 / 搜索框 / 地址栏 */
     if (ev->y < FM_TOP_BAR_H) {
-        if (left) {
-            int was_editing = (w->input_mode == FM_INPUT_PATH);
+        if (!left) return;
 
+        /* 导航按钮：后退 / 前进 / 上一级 / 刷新 */
+        int nb = fm_nav_btn_at(ev->x, ev->y);
+        if (nb >= 0 && ev->x >= FM_SIDEBAR_W) {
+            if (w->input_mode != FM_INPUT_NONE) fm_input_reset(w);
+            w->status[0] = '\0';
+            if (nb == 0)      fm_hist_go(w, -1);
+            else if (nb == 1) fm_hist_go(w, 1);
+            else if (nb == 2) fm_go_parent(w);
+            else {
+                fm_refresh(w);
+                fm_redraw(w);
+            }
+            return;
+        }
+
+        /* 命令栏按钮 */
+        int cb = fm_cmd_btn_at(w, ev->x, ev->y);
+        if (cb >= 0) {
+            fm_cmd_click(w, cb);
+            return;
+        }
+
+        /* 搜索框 */
+        int sx, sy, sw, sh;
+        fm_search_rect(w, &sx, &sy, &sw, &sh);
+        if (ev->x >= sx && ev->x < sx + sw &&
+            ev->y >= sy && ev->y < sy + sh) {
+            if (w->search_mode && ev->x >= sx + sw - 22) {
+                w->search_mode = 0;
+                w->search_query[0] = '\0';
+                fm_refresh(w);
+                fm_redraw(w);
+                return;
+            }
+            fm_input_begin(w, FM_INPUT_SEARCH, "");
+            if (w->search_query[0])
+                mui_textbox_set_text(&w->input_box, w->search_query);
+            mui_textbox_cursor_end(&w->input_box);
+            w->path_fresh = 1;
+            w->sel_active = 0;
+            fm_redraw_topbar(w);
+            return;
+        }
+
+        /* 地址栏：进入路径编辑 / 定位光标 */
+        int ax, ay, aw, ah;
+        fm_addr_rect(w, &ax, &ay, &aw, &ah);
+        if (ev->x >= ax && ev->x < ax + aw &&
+            ev->y >= ay && ev->y < ay + ah) {
+            int was_editing = (w->input_mode == FM_INPUT_PATH);
             if (!was_editing) {
                 if (w->input_mode != FM_INPUT_NONE) {
                     fm_input_reset(w);
@@ -2484,8 +3089,7 @@ static void handle_fm_event(struct fm_win *w, struct wm_event *ev) {
                 w->mouse_sel_fresh_enter = 1;
             } else {
                 const char *txt = mui_textbox_get_text(&w->input_box);
-                int prompt_w = 4 + mui_text_width(w->input_prompt);
-                int px = prompt_w + 1;
+                int px = ax + 10 + mui_text_width(w->input_prompt);
                 int idx = fm_char_index_at(px, ev->x, txt);
                 w->mouse_sel_anchor = idx;
                 w->sel_start = idx;
@@ -2685,8 +3289,7 @@ fail:
 static void ensure_wall_bmp(void) {
     if (g_wall_bmp_state != 0) return;
 
-    if (decode_bmp_to_fullscreen("SYS:/SHARE/BACKGROUND.BMP",
-                                 &g_wall_bmp_cache) == 0) {
+    if (decode_bmp_to_fullscreen(g_wall_bmp_path, &g_wall_bmp_cache) == 0) {
         g_wall_bmp_state = 1;
         dprintf(2, "desktop: wallpaper loaded from BMP\n");
     } else {
@@ -2727,6 +3330,80 @@ static void draw_wallpaper(void) {
 
     shm_mark_rect(g_wall_hdr, 0, 0, g_W, g_H);
     shm_publish(g_wall_hdr);
+}
+
+/* ---------- 个性化壁纸配置 ---------- */
+
+static void wall_cfg_init(void) {
+    const char *home = getenv("USERPROFILE");
+    char fallback[128];
+    if (!home || !home[0]) {
+        snprintf(fallback, sizeof(fallback), "SYS:\\USERS\\%s", "test");
+        home = fallback;
+    }
+    snprintf(g_wall_cfg_path, sizeof(g_wall_cfg_path), "%s\\WALLPAPER.CFG", home);
+}
+
+/* 读配置到 out；返回 1 表示读到了非空内容。 */
+static int wall_cfg_read(char *out, int out_sz) {
+    if (g_wall_cfg_path[0] == '\0') wall_cfg_init();
+    if (g_wall_cfg_path[0] == '\0') return 0;
+
+    int fd = fs_open(g_wall_cfg_path, FS_O_RDONLY);
+    if (fd < 0) return 0;
+    int n = fs_read(fd, out, out_sz - 1);
+    fs_close(fd);
+    if (n <= 0) return 0;
+    out[n] = '\0';
+
+    int end = n;
+    while (end > 0 && (out[end - 1] == '\n' || out[end - 1] == '\r' ||
+                       out[end - 1] == ' ' || out[end - 1] == '\t'))
+        out[--end] = '\0';
+    if (!out[0]) return 0;
+    for (char *p = out; *p; p++)
+        if (*p == '/') *p = '\\';
+    return 1;
+}
+
+static void wall_apply_path(const char *path) {
+    if (!path || !path[0]) return;
+    if (g_wall_bmp_cache) { free(g_wall_bmp_cache); g_wall_bmp_cache = NULL; }
+    g_wall_bmp_state = 0;
+
+    if (strcmp(path, "DEFAULT") == 0) {
+        strncpy(g_wall_bmp_path, "SYS:/SHARE/BACKGROUND.BMP",
+                sizeof(g_wall_bmp_path) - 1);
+        g_wall_bmp_state = 2;          /* 强制走渐变 */
+    } else {
+        strncpy(g_wall_bmp_path, path, sizeof(g_wall_bmp_path) - 1);
+        g_wall_bmp_path[sizeof(g_wall_bmp_path) - 1] = '\0';
+    }
+    draw_wallpaper();
+}
+
+/* 每 500ms 看一眼配置文件；内容变了就换壁纸。 */
+static void wall_poll_config(void) {
+    char buf[256];
+    if (!wall_cfg_read(buf, sizeof(buf))) return;
+    if (strcmp(buf, g_wall_cfg_seen) == 0) return;
+    strncpy(g_wall_cfg_seen, buf, sizeof(g_wall_cfg_seen) - 1);
+    g_wall_cfg_seen[sizeof(g_wall_cfg_seen) - 1] = '\0';
+    wall_apply_path(buf);
+}
+
+/* 启动时先应用已保存的壁纸，避免先闪一下默认图。 */
+static void wall_config_boot(void) {
+    char buf[256];
+    if (!wall_cfg_read(buf, sizeof(buf))) return;
+    strncpy(g_wall_cfg_seen, buf, sizeof(g_wall_cfg_seen) - 1);
+    g_wall_cfg_seen[sizeof(g_wall_cfg_seen) - 1] = '\0';
+    if (strcmp(buf, "DEFAULT") == 0) {
+        g_wall_bmp_state = 2;
+        return;
+    }
+    strncpy(g_wall_bmp_path, buf, sizeof(g_wall_bmp_path) - 1);
+    g_wall_bmp_path[sizeof(g_wall_bmp_path) - 1] = '\0';
 }
 
 static void desk_dialog_redraw(void) {
@@ -2896,6 +3573,17 @@ static void wall_drag_begin(void) {
 static void handle_wall_event(struct wm_event *ev) {
     if (ev->type == WM_EV_KEY) {
         int key = (int)ev->code;
+
+        /* WM 拦下来的全局热键（Ctrl+Alt+R / Ctrl+Alt+E），桌面不在焦点也能用。 */
+        if (ev->extra & WM_MOD_GLOBAL) {
+            if (key == 'r' || key == 'R') {
+                desktop_open_run_dialog();
+            } else if (key == 'e' || key == 'E') {
+                if (g_menu_visible) close_menu_request();
+                open_folder_window(g_desktop_path);
+            }
+            return;
+        }
 
         if (!g_desk_dialog.active && (ev->extra & WM_MOD_WIN)) {
             if (key == 'r' || key == 'R') {
@@ -3152,14 +3840,6 @@ static int panel_volume_x(void) {
     return x > 0 ? x : 0;
 }
 
-/* 系统托盘图标：网络信号（三根柱） */
-static void draw_tray_icon_network(int x, int y) {
-    static const int h[3] = { 4, 7, 10 };
-    for (int i = 0; i < 3; i++)
-        gfx_fill_rect(g_panel_pixels, g_W, PANEL_H,
-                      x + i * 4, y + 10 - h[i], 3, h[i], COL_PANEL_FG);
-}
-
 /* 系统托盘图标：音量（扬声器 + 声波） */
 static void draw_tray_icon_volume(int x, int y) {
     gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x, y + 4, 4, 6, COL_PANEL_FG);
@@ -3179,13 +3859,13 @@ static void draw_volume_region(void) {
     /* 托盘左分隔线 */
     gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, x0, 6, 1, PANEL_H - 12, 0x3A3A50);
 
+    /* 托盘只保留音量图标（网络信号图标已移除），后面跟百分比读数。 */
     int ix = x0 + 10, iy = (PANEL_H - 10) / 2;
-    draw_tray_icon_network(ix, iy);
-    draw_tray_icon_volume(ix + 22, iy);
+    draw_tray_icon_volume(ix, iy);
 
     char text[24];
     snprintf(text, sizeof(text), "%d%%", g_volume);
-    gfx_draw_text(g_panel_pixels, g_W, PANEL_H, x0 + 42,
+    gfx_draw_text(g_panel_pixels, g_W, PANEL_H, x0 + 24,
                   (PANEL_H - 16) / 2, text, COL_PANEL_FG, COL_PANEL);
 }
 
@@ -3209,9 +3889,17 @@ static void draw_clock_region(void) {
     }
 }
 
+/* 任务栏像素缓冲上的图标合成（stride = g_W）。 */
+static void panel_blit_icon(int x, int y, const uint32_t *px, int size) {
+    struct draw_target t;
+    draw_target_init_legacy(&t, g_panel_pixels, (int)g_W, PANEL_H, (int)g_W);
+    draw_image_argb(&t, x, y, px, size, size, size);
+}
+
 static void draw_panel(void) {
     gfx_fill_rect(g_panel_pixels, g_W, PANEL_H, 0, 0, g_W, PANEL_H, COL_PANEL);
-    gfx_draw_text(g_panel_pixels, g_W, PANEL_H, 8, (PANEL_H - 16) / 2, "\xE5\xBC\x80\xE5\xA7\x8B", COL_PANEL_FG, COL_PANEL);
+    /* 开始按钮：Win11 风格四格徽标（原来是一行"开始"文字） */
+    panel_blit_icon(12, (PANEL_H - 18) / 2, fm_icon_start, 18);
     draw_window_items();
     draw_volume_region();
     draw_clock_region();
@@ -3499,7 +4187,7 @@ static void open_photo_file(const char *path) {
     struct spawn_params sp = {
         .size = sizeof(sp), .in_fd = SPAWN_FD_INHERIT, .out_fd = SPAWN_FD_INHERIT,
         .err_fd = SPAWN_FD_INHERIT, .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
-        .in_pty = -1, .out_pty = -1, .err_pty = -1, .flags = 0, .envp = 0,
+        .in_pty = -1, .out_pty = -1, .err_pty = -1, .flags = 0, .envp = (uint32_t)environ,
         .out_pid = 0, .child_class = CLASS_USER, .child_caps = 0,
     };
     proc_spawn("SYS:/APPS/PHOTOS", argv, &sp);
@@ -4058,11 +4746,8 @@ static void handle_panel_event(struct wm_event *ev) {
     if (ev->type == WM_EV_MOUSE_DOWN && (ev->code & WM_BTN_LEFT)) {
         if (ev->x >= panel_volume_x() &&
             ev->x < g_W - CLOCK_W) {
-            /* 托盘：网络图标打开设置，其余区域打开音量 */
-            if (ev->x < panel_volume_x() + 30)
-                spawn_settings();
-            else
-                open_volume_menu();
+            /* 托盘只剩音量图标（网络图标已移除），整块区域打开音量面板 */
+            open_volume_menu();
             return;
         }
         if (ev->x < WIN_ITEM_X0) { open_start_menu(); return; }
@@ -4137,6 +4822,7 @@ int main(int argc, char **argv) {
     dprintf(2, "[MARK] desk_wall_create: %llu\n", tsc_now() - t0);
 
     desk_load_files();
+    wall_config_boot();
     draw_wallpaper();
     dprintf(2, "[MARK] desk_wall_draw: %llu\n", tsc_now() - t0);
 
@@ -4200,6 +4886,7 @@ int main(int argc, char **argv) {
         if (++clock_tick >= 500) {
             clock_tick = 0;
             update_clock();
+            wall_poll_config();
             int current_volume = audio_get_volume();
             if (current_volume >= 0 && current_volume <= 100 &&
                 current_volume != g_volume) {

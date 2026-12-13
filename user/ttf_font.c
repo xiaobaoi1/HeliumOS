@@ -1,11 +1,18 @@
-/* 运行时 TrueType（glyf）字体引擎。
+/* 运行时 TrueType（glyf）内核：解析 + 轮廓展平 + 扫描线光栅化。
  *
- * 为保持现有 UI 的 16 行位图排版，本引擎把任意 TTF 字形光栅化为：
- *   - 半角（cp < 0x2E80）：8x16，1bpp
- *   - 全角（cp >= 0x2E80）：16x16，1bpp
- * 使用 16.16 定点数与 4x4 超采样，不依赖浮点，适合内核外的用户态库。
+ * 本文件不含缓存、不含回退。字形缓存键（face/cp/ppem/mode/phase）、回退链、
+ * 排版都在 libtext/font.c；这里只提供"给我一个字符和 ppem，返回覆盖率位图"。
+ *
+ * 两种输出形态：
+ *   LEGACY —— 16 行固定单元（半角 8 宽、全角 16 宽），墨迹居中。历史 UI 依赖
+ *             这一形态（mui/wm/desktop_gfx 都按 16 行、stride 16 取用），
+ *             所以曲线与缩放参数保持不变，保证升级前后像素一致。
+ *   GRAY/LCD —— 按 ppem 渲染，宽度取墨迹、基线在 ascent 处，配合 hmtx advance。
+ *
+ * 全部 16.16 定点 + 4x4 超采样，不依赖浮点，可在用户态 freestanding 环境运行。
  */
 #include "ttf_font.h"
+#include "libtext/text.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -13,7 +20,6 @@
 #include "syscall.h"
 #endif
 
-#define TTF_CACHE_SLOTS     4096
 #define TTF_MAX_RAW_POINTS  2048
 #define TTF_MAX_EDGES       8192
 #define TTF_MAX_CROSSINGS   2048
@@ -22,18 +28,13 @@
 struct ttf_font {
     const uint8_t *data;
     uint32_t size;
-    uint32_t head, maxp, hhea, hmtx, cmap, loca, glyf;
+    uint32_t head, maxp, hhea, hmtx, cmap, loca, glyf, kern;
     uint32_t cmap_sub;
+    uint32_t kern_pairs;      /* format 0 二元组数组偏移 */
+    uint16_t kern_npairs;
     uint16_t upem, num_glyphs, num_hmetrics, loca_format;
-    int16_t ascent;
+    int16_t ascent, descent;
     int loaded;
-};
-
-struct ttf_cache_entry {
-    uint32_t cp;
-    uint8_t  width;
-    uint8_t  valid;
-    uint8_t  cov[256];   /* 16 行 × 16 像素，8 位覆盖率 */
 };
 
 struct ttf_edge {
@@ -46,7 +47,6 @@ struct ttf_xf {
 };
 
 static struct ttf_font g_font;
-static struct ttf_cache_entry g_cache[TTF_CACHE_SLOTS];
 
 static int32_t g_raw_x[TTF_MAX_RAW_POINTS];
 static int32_t g_raw_y[TTF_MAX_RAW_POINTS];
@@ -58,8 +58,12 @@ static int g_edge_n;
 static int32_t g_cross[TTF_MAX_CROSSINGS];
 static int8_t  g_cross_dir[TTF_MAX_CROSSINGS];
 
+/* 覆盖计数（每像素 0..16 个 4x4 子采样），只在本文件的渲染入口内使用 */
+static uint8_t g_cov_cnt[TEXT_MAX_CELL][TEXT_MAX_CELL + 2];
+
 static int32_t g_xscale, g_yscale;  /* 16.16 */
 static int32_t g_xoff, g_yoff;
+static int g_xshift4;               /* 子像素水平偏移（1/4 像素） */
 static int32_t g_ascent;
 static int g_cell_w;
 
@@ -148,19 +152,18 @@ static void edge_push(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     if (g_edge_n >= TTF_MAX_EDGES) return;
     if (y0 == y1) return;
     struct ttf_edge *e = &g_edges[g_edge_n++];
-    e->x0 = (int16_t)x0; e->y0 = (int16_t)y0;
-    e->x1 = (int16_t)x1; e->y1 = (int16_t)y1;
+    e->x0 = (int16_t)(x0 + g_xshift4); e->y0 = (int16_t)y0;
+    e->x1 = (int16_t)(x1 + g_xshift4); e->y1 = (int16_t)y1;
 }
 
 /* 字体的三个控制点（字体单位）→ 4x 像素，展平成折线边 */
 static void emit_quad(int32_t x0, int32_t y0, int32_t cx, int32_t cy,
                       int32_t x1, int32_t y1) {
-    int32_t ax, ay, bx, by, dx, dy, ex, ey;
+    int32_t ax, ay, bx, by, dx, dy;
     map_point(x0, y0, &ax, &ay);
     map_point(cx, cy, &bx, &by);
     map_point(x1, y1, &dx, &dy);
     ax *= 4; ay *= 4; bx *= 4; by *= 4; dx *= 4; dy *= 4;
-    (void)ex; (void)ey;
 
     /* 根据控制点距离选择细分段数 */
     int32_t rough = (bx - ax) + (by - ay) + (bx - dx) + (by - dy);
@@ -388,60 +391,120 @@ static void emit_glyph(uint16_t gid, const struct ttf_xf *xf, int depth) {
     else parse_composite(g, xf, depth);
 }
 
-/* ---------------- 光栅化 ---------------- */
+/* ---------------- hmtx / kern / 度量 ---------------- */
 
-static int render_cp(uint32_t cp, uint8_t *cov_out, int *out_width) {
+static uint16_t hmtx_units(uint16_t gid) {
+    if (!g_font.hmtx || g_font.num_hmetrics == 0) return 0;
+    uint16_t i = (gid < g_font.num_hmetrics) ? gid
+                                             : (uint16_t)(g_font.num_hmetrics - 1);
+    return rd16(g_font.hmtx + i * 4);
+}
+
+int ttf_upem(void) { return g_font.loaded ? g_font.upem : 0; }
+
+/* ---------------- 32 位定点乘除 ----------------
+ * 用户态程序由 ld 直接链接、不挂 libgcc，所以这里不能出现 64 位除法
+ * （会拉进 __divdi3）。下面用 32 位长除拼出 (a*b/c) 的 16.16 结果，
+ * 前提：|a| < 2^16、|b| <= 1024、c > 0 —— ttf 的 units/ppem/upem 都满足。
+ */
+static int32_t fixed_frac16(int32_t r, int32_t c) {
+    int32_t out = 0;
+    for (int i = 0; i < 16; i++) {
+        r <<= 1;                 /* r < c <= 65535，左移后仍装得下 */
+        out <<= 1;
+        if (r >= c) { r -= c; out |= 1; }
+    }
+    return out;
+}
+
+static int32_t fixed_muldiv16(int32_t a, int32_t b, int32_t c) {
+    if (c <= 0 || !a || !b) return 0;
+    int neg = 0;
+    if (a < 0) { a = -a; neg = !neg; }
+    if (b < 0) { b = -b; neg = !neg; }
+
+    int32_t prod = a * b;               /* <= 25e6，int32 装得下 */
+    int32_t q = prod / c;
+    int32_t frac = fixed_frac16(prod % c, c);
+    if (q > 32767) q = 32767;           /* 现实中不会发生，防移位溢出 */
+    int32_t v = (q << 16) + frac;
+    return neg ? -v : v;
+}
+
+int ttf_ascent_px(uint16_t ppem) {
+    if (!g_font.loaded || !g_font.upem) return 0;
+    int v = ((int)g_font.ascent * (int)ppem) / (int)g_font.upem;
+    return v > 0 ? v : 0;
+}
+
+int ttf_descent_px(uint16_t ppem) {
+    if (!g_font.loaded || !g_font.upem) return 0;
+    int d = -(int)g_font.descent;
+    if (d < 0) d = 0;
+    return (d * (int)ppem) / (int)g_font.upem;
+}
+
+int32_t ttf_advance_16_16(uint32_t cp, uint16_t ppem) {
+    if (!g_font.loaded || !g_font.upem || ppem == 0) return 0;
     uint16_t gid = glyph_index(cp);
     if (!gid) return 0;
+    int32_t units = (int32_t)hmtx_units(gid);
+    if (units <= 0) units = (int32_t)(g_font.upem / 2);   /* 无 hmtx：半角兜底 */
+    return fixed_muldiv16(units, (int32_t)ppem, (int32_t)g_font.upem);
+}
 
-    int wide = cp >= 0x2E80;
-    int cell_w = wide ? 16 : 8;
-    memset(cov_out, 0, 256);
-    *out_width = cell_w;
+int32_t ttf_kern_16_16(uint32_t left_cp, uint32_t right_cp, uint16_t ppem) {
+    if (!g_font.loaded || !g_font.kern || !g_font.kern_pairs || ppem == 0)
+        return 0;
+    uint16_t a = glyph_index(left_cp);
+    uint16_t b = glyph_index(right_cp);
+    if (!a || !b) return 0;
 
-    uint32_t off = glyph_off(gid);
-    uint32_t off2 = glyph_off((uint16_t)(gid + 1));
-    if (off2 <= off) return 1;          /* 空格等无轮廓字形 */
+    uint32_t base = g_font.kern_pairs;
+    int lo = 0, hi = (int)g_font.kern_npairs - 1;
+    while (lo <= hi) {              /* 表内按 (left<<16|right) 升序 */
+        int mid = (lo + hi) / 2;
+        uint32_t off = base + (uint32_t)mid * 6;
+        uint16_t l = rd16(off), r = rd16(off + 2);
+        uint32_t key = ((uint32_t)l << 16) | r;
+        uint32_t want = ((uint32_t)a << 16) | b;
+        if (key == want) {
+            int16_t v = rds16(off + 4);
+            return fixed_muldiv16(v, (int32_t)ppem, (int32_t)g_font.upem);
+        }
+        if (key < want) lo = mid + 1;
+        else            hi = mid - 1;
+    }
+    return 0;
+}
 
-    uint32_t g = g_font.glyf + off;
-    int16_t xmin = rds16(g + 2), ymin = rds16(g + 4);
-    int16_t xmax = rds16(g + 6), ymax = rds16(g + 8);
-    (void)ymin; (void)ymax;
-    if (xmax <= xmin) return 1;
+uint16_t ttf_gid(uint32_t cp) { return glyph_index(cp); }
 
-    int32_t bbox_w = xmax - xmin;
-    if (bbox_w < 1) bbox_w = 1;
+int ttf_has_cp(uint32_t cp) {
+    if (!g_font.loaded) return 0;
+    return glyph_index(cp) != 0;
+}
 
-    int32_t base = ((wide ? 16 : 14) << 16) / (int32_t)g_font.upem;
-    int32_t xscale = base;
-    if (((int64_t)bbox_w * xscale >> 16) > cell_w)
-        xscale = (int32_t)((cell_w << 16) / bbox_w);
+/* ---------------- 光栅化 ---------------- */
 
-    int32_t yscale = base;
-    int32_t inkw = (int32_t)(((int64_t)bbox_w * xscale) >> 16);
-    if (inkw > cell_w) inkw = cell_w;
-    int32_t xoff = (cell_w - inkw) / 2 -
-                   (int32_t)(((int64_t)xmin * xscale) >> 16);
+/* 把 g_cov_cnt 里的计数转成覆盖率并写入调用方缓冲区。 */
+static void emit_coverage(uint8_t *cov, int stride, int w, int h) {
+    for (int y = 0; y < h; y++) {
+        uint8_t *dst = cov + y * stride;
+        for (int x = 0; x < w; x++) {
+            int n = g_cov_cnt[y][x];       /* 0..16 个 4x4 子采样覆盖 */
+            /* 近似 sRGB gamma：提高低覆盖率边缘亮度，让笔画不过细 */
+            dst[x] = (uint8_t)(255 - ((16 - n) * (16 - n) * 255 >> 8));
+        }
+    }
+}
 
-    g_xscale = xscale;
-    g_yscale = yscale;
-    g_xoff = xoff;
-    g_yoff = 0;
-    g_ascent = g_font.ascent;
-    g_cell_w = cell_w;
-    g_edge_n = 0;
+/* 扫描线填充：sub_rows 行 × 4x 超采样列。 */
+static void scan_fill(int w, int h) {
+    int sub_rows = h * 4;
+    int max_x = w * 4;
 
-    g_raw_on[0] = 1;
-    emit_glyph(gid, &xf_identity, 0);
-
-    if (!g_edge_n) return 1;
-
-    /* 4x4 超采样覆盖 */
-    uint8_t cov[16][16];
-    memset(cov, 0, sizeof(cov));
-    int max_x = cell_w * 4;
-
-    for (int sy = 0; sy < 64; sy++) {
+    for (int sy = 0; sy < sub_rows; sy++) {
         int n = 0;
         for (int i = 0; i < g_edge_n; i++) {
             int32_t y0 = g_edges[i].y0, y1 = g_edges[i].y1;
@@ -458,7 +521,7 @@ static int render_cp(uint32_t cp, uint8_t *cov_out, int *out_width) {
         }
         if (n < 2) continue;
 
-        /* 按 x 排序（插入排序，单扫描线交点通常很少） */
+        /* 按 x 排序（单扫描线交点通常很少，插入排序足够） */
         for (int i = 1; i < n; i++) {
             int32_t kx = g_cross[i];
             int8_t kd = g_cross_dir[i];
@@ -474,37 +537,135 @@ static int render_cp(uint32_t cp, uint8_t *cov_out, int *out_width) {
 
         int wind = 0;
         int row = sy >> 2;
+        if (row < 0 || row >= h) continue;
         for (int i = 0; i + 1 < n; i++) {
             wind += g_cross_dir[i];
             if (wind == 0) continue;
             int32_t a = g_cross[i], b = g_cross[i + 1];
             if (a < 0) a = 0;
             if (b > max_x) b = max_x;
-            for (int32_t x4 = a; x4 < b; x4++)
-                cov[row][x4 >> 2]++;
+            for (int32_t x4 = a; x4 < b; x4++) {
+                int cx = (int)(x4 >> 2);
+                if (cx >= 0 && cx < TEXT_MAX_CELL) {
+                    uint8_t v = g_cov_cnt[row][cx];
+                    if (v < 16) g_cov_cnt[row][cx] = (uint8_t)(v + 1);
+                }
+            }
+        }
+    }
+}
+
+int ttf_render_glyph(uint32_t cp, uint16_t ppem, uint8_t mode, int xshift4,
+                     uint8_t *cov, int stride, int max_w, int max_h,
+                     int *out_w, int *out_h, int *out_bx, int *out_by,
+                     int32_t *out_adv) {
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (out_bx) *out_bx = 0;
+    if (out_by) *out_by = 0;
+    if (out_adv) *out_adv = 0;
+    if (!g_font.loaded) return 0;
+
+    uint16_t gid = glyph_index(cp);
+    if (!gid) return 0;
+
+    int legacy = (mode == TTF_LEGACY_MODE);
+    int wide = cp >= 0x2E80;
+    int cell_w = legacy ? (wide ? 16 : 8) : 0;
+    int cell_h = legacy ? 16 : 0;
+    int32_t xscale, yscale, xoff;
+    int32_t adv16 = ttf_advance_16_16(cp, ppem);
+
+    uint32_t off = glyph_off(gid);
+    uint32_t off2 = glyph_off((uint16_t)(gid + 1));
+    int blank = (off2 <= off);          /* 空格等无轮廓字形 */
+
+    int16_t xmin = 0, xmax = 0;
+    if (!blank) {
+        uint32_t g = g_font.glyf + off;
+        xmin = rds16(g + 2);
+        xmax = rds16(g + 6);
+    }
+
+    g_xshift4 = legacy ? 0 : (xshift4 & 3);
+
+    if (legacy) {
+        int32_t base = ((wide ? 16 : 14) << 16) / (int32_t)g_font.upem;
+        int32_t bbox_w = xmax - xmin;
+        if (bbox_w < 1) bbox_w = 1;
+        xscale = base;
+        if (bbox_w && ((int64_t)bbox_w * xscale >> 16) > cell_w)
+            xscale = (int32_t)((cell_w << 16) / bbox_w);
+        yscale = base;
+        int32_t inkw = (int32_t)(((int64_t)bbox_w * xscale) >> 16);
+        if (inkw > cell_w) inkw = cell_w;
+        xoff = (cell_w - inkw) / 2 - (int32_t)(((int64_t)xmin * xscale) >> 16);
+    } else {
+        if (ppem < 6) ppem = 6;
+        if (ppem > TEXT_MAX_PPEM) ppem = TEXT_MAX_PPEM;
+        /* ppem 已被钳到 TEXT_MAX_PPEM 以内，ppem<<16 不会溢出 */
+        xscale = yscale = (int32_t)(((uint32_t)ppem << 16) / (uint32_t)g_font.upem);
+        if (xscale <= 0) xscale = yscale = 1 << 16;
+
+        int asc = ttf_ascent_px(ppem);
+        int desc = ttf_descent_px(ppem);
+        cell_h = asc + desc;
+        if (cell_h < ppem) cell_h = ppem;
+        if (cell_h > max_h) cell_h = max_h;
+        if (cell_h <= 0) cell_h = 1;
+
+        int32_t bx = (int32_t)(((int64_t)xmin * xscale) >> 16);
+        int32_t ex = (int32_t)(((int64_t)xmax * xscale) >> 16);
+        cell_w = (int)(ex - bx);
+        if (cell_w <= 0) cell_w = 1;
+        if (g_xshift4) cell_w += 1;      /* 子像素右移留一列，避免削边 */
+        if (cell_w > max_w) cell_w = max_w;
+        xoff = -bx;
+        if (out_bx) *out_bx = (int16_t)bx;
+        if (out_by) {
+            /* 位图顶部就在 ascent 处，所以顶边相对基线的偏移 = ascent */
+            *out_by = (int16_t)asc;
         }
     }
 
-    int bytes_per_row = 16;
-    for (int y = 0; y < 16; y++) {
-        for (int x = 0; x < cell_w; x++) {
-            int n = cov[y][x];             /* 0..16 个 4x 子采样覆盖 */
-            /* 近似 sRGB gamma：提高低覆盖率边缘的亮度，
-             * 避免小字号抗锯齿后发灰、笔画过细。 */
-            int c = 255 - ((16 - n) * (16 - n) * 255 >> 8);
-            cov_out[y * bytes_per_row + x] = (uint8_t)c;
-        }
-    }
+    if (cell_w <= 0 || cell_h <= 0 || cell_w > TEXT_MAX_CELL ||
+        cell_h > TEXT_MAX_CELL || cell_w > max_w || cell_h > max_h)
+        return 0;
+
+    g_xscale = xscale;
+    g_yscale = yscale;
+    g_xoff = xoff;
+    g_yoff = 0;
+    g_ascent = g_font.ascent;
+    g_cell_w = cell_w;
+    g_edge_n = 0;
+
+    /* 先清零输出（含空白字形）；整行都清，避免缓存里残留上一个字形的列 */
+    for (int y = 0; y < cell_h; y++)
+        memset(cov + y * stride, 0, (size_t)stride);
+
+    if (out_w) *out_w = cell_w;
+    if (out_h) *out_h = cell_h;
+    if (out_adv) *out_adv = adv16;
+
+    if (blank) return 1;
+
+    memset(g_cov_cnt, 0, sizeof(g_cov_cnt));
+    g_raw_on[0] = 1;
+    emit_glyph(gid, &xf_identity, 0);
+    if (!g_edge_n) return 1;
+
+    scan_fill(cell_w, cell_h);
+    emit_coverage(cov, stride, cell_w, cell_h);
     return 1;
 }
 
-/* ---------------- 对外接口 ---------------- */
+/* ---------------- 加载 ---------------- */
 
 int ttf_load_memory(const uint8_t *data, uint32_t size) {
     if (!data || size < 12) return -1;
 
     memset(&g_font, 0, sizeof(g_font));
-    memset(g_cache, 0, sizeof(g_cache));
 
     uint32_t base = 0;
     if (memcmp(data, "ttcf", 4) == 0) {
@@ -531,6 +692,7 @@ int ttf_load_memory(const uint8_t *data, uint32_t size) {
     g_font.cmap = find_table(dir, num, "cmap");
     g_font.loca = find_table(dir, num, "loca");
     g_font.glyf = find_table(dir, num, "glyf");
+    g_font.kern = find_table(dir, num, "kern");
     if (!g_font.head || !g_font.maxp || !g_font.hhea ||
         !g_font.cmap || !g_font.loca || !g_font.glyf)
         return -1;
@@ -539,11 +701,35 @@ int ttf_load_memory(const uint8_t *data, uint32_t size) {
     g_font.loca_format = rds16(g_font.head + 50);
     g_font.num_glyphs = rd16(g_font.maxp + 4);
     g_font.ascent = rds16(g_font.hhea + 4);
+    g_font.descent = rds16(g_font.hhea + 6);
     g_font.num_hmetrics = rd16(g_font.hhea + 34);
     if (!g_font.upem || !g_font.num_glyphs) return -1;
 
     g_font.cmap_sub = find_cmap4();
     if (!g_font.cmap_sub) return -1;
+
+    /* kern：找第一个水平、format 0、非 minimum 的子表 */
+    if (g_font.kern) {
+        uint16_t ntab = rd16(g_font.kern + 2);
+        uint32_t st = g_font.kern + 4;
+        for (uint16_t i = 0; i < ntab; i++) {
+            uint16_t len = rd16(st + 2);
+            uint16_t cov = rd16(st + 4);
+            int fmt = (cov >> 8) & 0xFF;
+            int horizontal = (cov & 0x0001) != 0;
+            int minimum = (cov & 0x0002) != 0;
+            if (fmt == 0 && horizontal && !minimum) {
+                uint16_t np = rd16(st + 6);
+                if (np > 0) {
+                    g_font.kern_pairs = st + 14;
+                    g_font.kern_npairs = np;
+                }
+                break;
+            }
+            if (!len) break;
+            st += len;
+        }
+    }
 
     g_font.loaded = 1;
     return 0;
@@ -551,34 +737,6 @@ int ttf_load_memory(const uint8_t *data, uint32_t size) {
 
 int ttf_loaded(void) {
     return g_font.loaded;
-}
-
-int ttf_width(uint32_t cp) {
-    if (!g_font.loaded || cp > 0xFFFF) return 0;
-    if (!glyph_index(cp)) return 0;
-    return cp >= 0x2E80 ? 16 : 8;
-}
-
-const uint8_t *ttf_glyph_cov(uint32_t cp) {
-    if (!g_font.loaded || cp > 0xFFFF) return NULL;
-
-    /* 空格等也需要返回空白字形 */
-    if (!glyph_index(cp)) return NULL;
-
-    uint32_t h = (cp * 2654435761u) >> 16;
-    struct ttf_cache_entry *e = &g_cache[h & (TTF_CACHE_SLOTS - 1)];
-    if (e->valid && e->cp == cp) return e->cov;
-
-    int width = 0;
-    uint8_t cov[256];
-    memset(cov, 0, sizeof(cov));
-    if (!render_cp(cp, cov, &width) || width == 0) return NULL;
-
-    e->cp = cp;
-    e->width = (uint8_t)width;
-    e->valid = 1;
-    memcpy(e->cov, cov, sizeof(cov));
-    return e->cov;
 }
 
 #ifndef TTF_HOST_TEST
@@ -593,7 +751,7 @@ int ttf_load(const char *path) {
     }
 
     /* 优先用文件映射：页缓存可被多个进程共享，且按需缺页，
-     * 比每个进程读入整份 9MB 字体快得多。 */
+     * 比每个进程读入整份字体快得多。 */
     uint32_t map_len = (st.size + 0xFFF) & ~0xFFFu;
     unsigned int addr = sys_mmap(0, map_len, PROT_READ,
                                  MAP_PRIVATE | MAP_FILE, fd, 0);

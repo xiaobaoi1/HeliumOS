@@ -125,7 +125,10 @@ USER_CFLAGS = -m32 -ffreestanding -fno-pic -fno-stack-protector \
               -Iuser/ -Iuser/libc/include -I$(THIRD_PARTY) \
               -I$(THIRD_PARTY)/bearssl/inc -MMD -MP
 
-UFONT_OBJS = $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/ttf_font.o
+UFONT_OBJS = $(BUILD_DIR)/unicode_font.o $(BUILD_DIR)/ttf_font.o \
+              $(BUILD_DIR)/libtext/font.o $(BUILD_DIR)/libtext/atlas.o \
+              $(BUILD_DIR)/libdraw/draw.o $(BUILD_DIR)/libdraw/cmd.o \
+              $(BUILD_DIR)/libdraw/backend.o
 
 METHYLUI_DIR  = user/methylui
 METHYLUI_OBJS = $(UFONT_OBJS) \
@@ -158,7 +161,8 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			dhcpclient desktop test_raw kilo test_malloc_loop \
 			grep find hexdump test_mui_draw test_mui_button test_mui_form \
 			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
-            media logon authd devmgr drvprobe test_thread settings gallery
+            media logon authd devmgr drvprobe test_thread settings gallery texttest \
+            drawcmd_test
 
 # SYS:/ 目录分组。构建镜像时按职责复制，而不是把所有程序摊在根目录。
 SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr devmgr \
@@ -171,7 +175,7 @@ SYSTEM_TESTS = test testkill sleeper argtest test_write test_fault test_env \
                test_mmap test_stack test_dns test_input test_pty \
                test_namedpipe test_perm test_createwin test_ansi test_raw \
                test_malloc_loop test_mui_draw test_mui_button test_mui_form \
-               test_dl test_libc test_malloc_big test_thread
+               test_dl test_libc test_malloc_big test_thread texttest drawcmd_test
 
 # 需要 POSIX 兼容层的应用
 PHOTO_PY ?= /mnt/d/Local/Python314/python.exe
@@ -408,6 +412,14 @@ $(BUILD_DIR)/methylui/%.o: $(METHYLUI_DIR)/%.c
 	@mkdir -p $(BUILD_DIR)/methylui
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/libtext/%.o: user/libtext/%.c
+	@mkdir -p $(BUILD_DIR)/libtext
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/libdraw/%.o: user/libdraw/%.c
+	@mkdir -p $(BUILD_DIR)/libdraw
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/%.o: user/%.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
@@ -435,7 +447,7 @@ $(BUILD_DIR)/lib%.so: user/lib/lib%.c
 
 EXTRA_OBJS_wm      := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS)
 EXTRA_OBJS_about   := $(METHYLUI_OBJS)
-EXTRA_OBJS_photos  := $(BUILD_DIR)/image.o
+EXTRA_OBJS_photos  := $(BUILD_DIR)/image.o $(BUILD_DIR)/wm_font.o $(UFONT_OBJS)
 EXTRA_OBJS_taskmgr := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS)
 EXTRA_OBJS_calc    := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS) $(BUILD_DIR)/math_lib.o
 EXTRA_OBJS_netsurf := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS) $(BUILD_DIR)/bearssl/libbearssl.a
@@ -455,6 +467,8 @@ EXTRA_OBJS_term      := $(UFONT_OBJS) $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o
                         $(BUILD_DIR)/methylui/mui_draw.o \
                         $(BUILD_DIR)/methylui/mui_textbox.o
 EXTRA_OBJS_7zgui   := $(SEVENZ_OBJS) $(BUILD_DIR)/wm_font.o $(UFONT_OBJS)
+EXTRA_OBJS_texttest := $(UFONT_OBJS)
+EXTRA_OBJS_drawcmd_test := $(UFONT_OBJS)
 
 # 统一链接规则（二次展开拿 EXTRA_OBJS_<stem>）
 $(BUILD_DIR)/math_lib.o: user/lib/libmath.c user/libc/include/math.h
