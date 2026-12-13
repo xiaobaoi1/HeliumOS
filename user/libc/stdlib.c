@@ -157,6 +157,37 @@ uint64_t __umoddi3(uint64_t n, uint64_t d) {
     return n - __udivdi3(n, d) * d;
 }
 
+/* ---------- 64 位有符号除法（GCC 对 int64_t 的 / 和 % 生成这几个调用） ----------
+ * 之前只实现了无符号版，signed long long 的除法会在链接期报
+ * undefined reference to `__divdi3`。这里按符号位转成无符号做，
+ * 再按规则还原符号（C 的除法向零取整、余数跟被除数同号）。 */
+static uint64_t i64_abs_u(uint64_t v, int neg) {
+    return neg ? (~v + 1u) : v;
+}
+
+int64_t __divdi3(int64_t n, int64_t d) {
+    int nn = (n < 0), dn = (d < 0);
+    uint64_t un = i64_abs_u((uint64_t)n, nn);
+    uint64_t ud = i64_abs_u((uint64_t)d, dn);
+    uint64_t q = __udivdi3(un, ud);
+    return (nn != dn) ? -(int64_t)q : (int64_t)q;
+}
+
+int64_t __moddi3(int64_t n, int64_t d) {
+    int nn = (n < 0), dn = (d < 0);
+    uint64_t un = i64_abs_u((uint64_t)n, nn);
+    uint64_t ud = i64_abs_u((uint64_t)d, dn);
+    uint64_t r = __umoddi3(un, ud);
+    return nn ? -(int64_t)r : (int64_t)r;
+}
+
+/* 少数编译器版本会直接调用这个名字（同时求商与余数） */
+uint64_t __udivmoddi4(uint64_t n, uint64_t d, uint64_t *rem) {
+    uint64_t q = __udivdi3(n, d);
+    if (rem) *rem = n - q * d;
+    return q;
+}
+
 char *realpath(const char *path, char *resolved_path) {
     if (!path || !resolved_path) return NULL;
     /* HeliumOS: 路径已是绝对路径，直接拷贝，不做规范化 */

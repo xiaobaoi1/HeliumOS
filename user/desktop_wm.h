@@ -52,14 +52,22 @@ static int wm_create_window(const char *title, int kind, int x, int y, int w, in
     return 0;
 }
 
-static int wm_set_window_alpha(const char *shm_name, uint32_t alpha) {
+/* alpha 作用于标题栏/边框，content_alpha 作用于客户区。
+ * 传 WM_ALPHA_SAME 表示与 alpha 一致。0 或 255 都是不透明。 */
+static int wm_set_window_alpha_ex(const char *shm_name, uint32_t alpha,
+                                  uint32_t content_alpha) {
     struct wm_set_alpha_request req;
     memset(&req, 0, sizeof(req));
     req.magic = WM_MAGIC;
     req.type = WM_REQ_SET_ALPHA;
     req.owner_pid = proc_getpid();
     req.alpha = alpha > 255 ? 255 : alpha;
+    req.content_alpha = content_alpha;
     strncpy(req.shm_name, shm_name, sizeof(req.shm_name) - 1);
     return pipe_write(g_inbox_w, &req, sizeof(req)) == sizeof(req) ? 0 : -1;
+}
+
+static int wm_set_window_alpha(const char *shm_name, uint32_t alpha) {
+    return wm_set_window_alpha_ex(shm_name, alpha, WM_ALPHA_SAME);
 }
 #endif

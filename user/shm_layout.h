@@ -42,4 +42,16 @@ static inline uint32_t shm_total_size(int w, int h) {
     return SHM_HDR_SIZE + (uint32_t)w * (uint32_t)h * 4;
 }
 
+/* CMD 模式：在像素区之后再放一份绘制命令列表（见 libdraw/cmd.h）。
+ * 像素区仍然保留，应用可以只写命令、完全不碰像素。 */
+#define SHM_CMD_AREA_SIZE 12352u    /* 192 条 64 字节命令 + 16 字节头 */
+
+static inline uint32_t shm_total_size_cmd(int w, int h) {
+    return shm_total_size(w, h) + SHM_CMD_AREA_SIZE;
+}
+
+static inline void *shm_cmd_area(void *base, int w, int h) {
+    return (uint8_t *)base + shm_total_size(w, h);
+}
+
 #endif

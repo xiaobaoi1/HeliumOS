@@ -202,7 +202,8 @@ static void fill_rect(int x, int y, int w, int h, unsigned int rgb) {
 static void draw_char_at(int px, int py, uint32_t cp,
                          uint32_t fg, uint32_t bg) {
     int width = ufont_width(cp);
-    const unsigned char *g = ufont_glyph_cov(cp);
+    int cov_stride = 16, gw = 0, gh = 0;
+    const unsigned char *g = ufont_glyph_cell(cp, &cov_stride, &gw, &gh);
     if (!width) width = CELL_W;
 
     fill_rect(px, py, width, FONT_H, bg);
@@ -210,9 +211,9 @@ static void draw_char_at(int px, int py, uint32_t cp,
     if (!g) return;
 
     int fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
-    for (int r = 0; r < FONT_H; r++) {
-        for (int j = 0; j < width; j++) {
-            int a = g[r * 16 + j];
+    for (int r = 0; r < FONT_H && r < gh; r++) {
+        for (int j = 0; j < width && j < gw; j++) {
+            int a = g[(size_t)r * cov_stride + j];
             if (!a) continue;
             if (a == 255) {
                 put_pixel(px + j, py + r, fg);

@@ -10,6 +10,9 @@
 #include "wm_font.h"
 #include "unicode_font.h"
 #include "shm_layout.h"
+#include "libdraw/draw.h"
+#include "libdraw/cmd.h"
+#include "libdraw/backend.h"
 
 static void mouse_restore(void);
 static void mouse_draw(void);
@@ -18,9 +21,25 @@ static void mouse_draw(void);
 static unsigned int *g_fb;
 static unsigned int *g_back;
 static unsigned int *g_scratch;                /* 半透明窗口离屏合成 */
+static unsigned int *g_drag_layer;             /* 拖动缓存（预乘 ARGB） */
 static unsigned int  g_W, g_H, g_pitch_px;
 static struct window *g_dragging = NULL;
 static int g_no_present = 0;
+
+/* 拖动图层缓存：拖动开始时把"外框装饰 + 客户区内容"按各自 alpha 预乘成
+ * 一张 ARGB 图层，拖动过程中每个位置只做一次 src-over 混合。
+ * mmap 失败时保持 NULL，自动退回逐帧完整重绘。 */
+static int  g_dc_valid;
+static struct window *g_dc_win;
+static int  g_dc_ox, g_dc_oy;                  /* 烘焙时的窗口原点 */
+static int  g_dc_x0, g_dc_y0, g_dc_x1, g_dc_y1;/* 图层有效区（屏幕坐标） */
+static int  g_dc_w, g_dc_h, g_dc_cw, g_dc_ch;
+static uint32_t g_dc_alpha, g_dc_calpha;
+
+static void drag_cache_invalidate(void) {
+    g_dc_valid = 0;
+    g_dc_win = NULL;
+}
 
 /* 交互式缩放状态 */
 static struct window *g_resizing = NULL;
@@ -97,22 +116,21 @@ static void put_pixel_buf(unsigned int *buf, int x, int y, unsigned int rgb) {
     buf[y * g_pitch_px + x] = rgb;
 }
 
+/* 装饰填充统一走 libdraw：直通 RGB 表面按 opaque 目标包装，
+ * clip 沿用 WM 自己的 g_clip_*，像素结果与原来的手写循环一致。 */
 static void fill_rect_buf(unsigned int *buf, int x, int y, int w, int h,
                            unsigned int rgb) {
-    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
-    if (x0 < g_clip_x0) x0 = g_clip_x0;
-    if (y0 < g_clip_y0) y0 = g_clip_y0;
-    if (x1 > g_clip_x1) x1 = g_clip_x1;
-    if (y1 > g_clip_y1) y1 = g_clip_y1;
-    if (x1 <= x0 || y1 <= y0) return;
-
-    for (int j = y0; j < y1; j++) {
-        unsigned int *row = buf + j * g_pitch_px;
-        for (int i = x0; i < x1; i++)
-            row[i] = rgb;
-    }
+    struct draw_target t;
+    draw_target_init_legacy(&t, buf, (int)g_W, (int)g_H, (int)g_pitch_px);
+    t.clip[0][0] = g_clip_x0;
+    t.clip[0][1] = g_clip_y0;
+    t.clip[0][2] = g_clip_x1;
+    t.clip[0][3] = g_clip_y1;
+    draw_fill_rect(&t, x, y, w, h, draw_opaque(rgb));
 }
 
+/* 上屏统一走渲染后端：CPU 后端做行拷贝 + 脏区提交，
+ * 将来的 GPU 后端只需要换掉 present/flush 实现，WM 不用改。 */
 static void blit_back_to_fb(int x0, int y0, int x1, int y1) {
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
@@ -120,19 +138,9 @@ static void blit_back_to_fb(int x0, int y0, int x1, int y1) {
     if (y1 > (int)g_H) y1 = (int)g_H;
     if (x1 <= x0 || y1 <= y0) return;
 
-    /* GPU 直写模式：合成缓冲就是 virtio-gpu 资源内存，
-     * 不需要再整片拷贝，只需记录脏区等待提交。 */
-    if (g_back == g_fb) {
-        mark_flush(x0, y0, x1, y1);
-        return;
-    }
-
-    for (int y = y0; y < y1; y++) {
-        unsigned int *src = g_back + y * g_pitch_px + x0;
-        unsigned int *dst = g_fb   + y * g_pitch_px + x0;
-        memcpy(dst, src, (x1 - x0) * 4);
-    }
-    mark_flush(x0, y0, x1, y1);
+    const struct draw_backend *b = draw_backend_current();
+    b->present(g_back, g_fb, (int)g_pitch_px, x0, y0, x1, y1);
+    b->flush(x0, y0, x1, y1);
 }
 
 /* 在合成缓冲内整体搬移一个矩形（窗口拖动时使用）。
@@ -211,7 +219,10 @@ struct window {
     int closing;
     uint32_t close_tick;
     uint32_t cursor;
-    uint32_t alpha;                     /* 0/255 = 不透明；否则按字节 alpha 混合 */
+    int cmd_mode;                       /* 1 = 客户区用绘制命令列表 */
+    struct draw_cmd_list *cmds;
+    uint32_t alpha;                     /* 外框（标题栏/边框）不透明度 */
+    uint32_t content_alpha;             /* 客户区不透明度，可与外框不同 */
     int tab_seq;                        /* 同组 tab 顺序号，越小越靠左 */
     char ev_name[16];                   /* WM 重启后重新打开 event pipe */
 };
@@ -220,7 +231,8 @@ struct window {
 
 #define WM_STATE_NAME   "wm-state"
 #define WM_STATE_MAGIC  0x574D5354u
-#define WM_STATE_VERSION 1u
+/* 3: 增加 CMD 模式标记 */
+#define WM_STATE_VERSION 3u
 
 struct wm_state_entry {
     uint32_t used;
@@ -234,6 +246,8 @@ struct wm_state_entry {
     uint32_t z;
     uint32_t cursor;
     uint32_t alpha;
+    uint32_t content_alpha;
+    uint32_t cmd_mode;
     int32_t  tab_seq;
     char     shm_name[16];
     char     ev_name[16];
@@ -329,6 +343,13 @@ static void update_mouse_entered(struct window *target, int mx, int my) {
 
 /* ---------- 窗口内容 blit ---------- */
 
+/* alpha 语义：0 与 255 都表示不透明（兼容旧客户端传 0 关闭透明），
+ * 1..254 为实际混合系数。 */
+static unsigned int eff_alpha(uint32_t a) {
+    if (a == 0 || a >= 255) return 255;
+    return a;
+}
+
 static void shm_clear_pub(struct window *w) {
     if (!w || !w->shm) return;
     w->shm->pub_x0 = SHM_DIRTY_EMPTY;
@@ -337,24 +358,63 @@ static void shm_clear_pub(struct window *w) {
     w->shm->pub_y1 = 0;
 }
 
-static void blit_shm_to_back(struct window *w, int rx0, int ry0, int rx1, int ry1) {
+/* 用指定 alpha 把一个纯色矩形混合到缓冲区（用于半透明黑底）。 */
+static void blend_rect_buf(unsigned int *buf, int x, int y, int w, int h,
+                           unsigned int rgb, unsigned int a) {
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (x0 < g_clip_x0) x0 = g_clip_x0;
+    if (y0 < g_clip_y0) y0 = g_clip_y0;
+    if (x1 > g_clip_x1) x1 = g_clip_x1;
+    if (y1 > g_clip_y1) y1 = g_clip_y1;
+    if (x1 <= x0 || y1 <= y0) return;
+    if (a >= 255) { fill_rect_buf(buf, x0, y0, x1 - x0, y1 - y0, rgb); return; }
+
+    unsigned int sr = (rgb >> 16) & 255;
+    unsigned int sg = (rgb >> 8) & 255;
+    unsigned int sb = rgb & 255;
+    for (int j = y0; j < y1; j++) {
+        unsigned int *p = buf + j * g_pitch_px + x0;
+        for (int i = x0; i < x1; i++) {
+            unsigned int d = *p;
+            unsigned int r = (sr * a + ((d >> 16) & 255) * (255 - a)) / 255;
+            unsigned int g = (sg * a + ((d >> 8) & 255) * (255 - a)) / 255;
+            unsigned int b = (sb * a + (d & 255) * (255 - a)) / 255;
+            *p++ = (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
+/* 把窗口客户区内容合成到 back。a 为客户区整体不透明度，
+ * 255 时走 memcpy 快路径。 */
+static void blit_shm_to_back(struct window *w, int rx0, int ry0, int rx1, int ry1,
+                             unsigned int a) {
     int cw = cli_w(w);
     int ch = cli_h(w);
     int cx = cli_x(w);
     int cy = cli_y(w);
 
-    int vis_w = cw;
-    int vis_h = ch;
+    int max_w = cw;
+    int max_h = ch;
     if (w->kind == WM_KIND_NORMAL) {
-        int max_w = w->w - 2 * BORDER;
-        int max_h = w->h - TITLE_H - 2 * BORDER;
-        if (vis_w > max_w) vis_w = max_w;
-        if (vis_h > max_h) vis_h = max_h;
+        /* 交互缩放中窗口框可能比应用缓冲大，可视客户区以窗口框为准。 */
+        max_w = w->w - 2 * BORDER;
+        max_h = w->h - TITLE_H - 2 * BORDER;
     } else {
-        if (vis_w > w->w) vis_w = w->w;
-        if (vis_h > w->h) vis_h = w->h;
+        max_w = w->w;
+        max_h = w->h;
     }
+    if (max_w <= 0 || max_h <= 0) return;
+
+    int vis_w = cw < max_w ? cw : max_w;
+    int vis_h = ch < max_h ? ch : max_h;
     if (vis_w <= 0 || vis_h <= 0) return;
+
+    /* 应用缓冲还没跟上窗口尺寸时，多出来的条带按同一 alpha 铺黑底；
+     * 否则半透明窗口会整块透出桌面，看起来像内容没画。 */
+    if (max_w > vis_w)
+        blend_rect_buf(g_back, cx + vis_w, cy, max_w - vis_w, vis_h, 0, a);
+    if (max_h > vis_h)
+        blend_rect_buf(g_back, cx, cy + vis_h, max_w, max_h - vis_h, 0, a);
 
     int x0 = cx;
     int x1 = cx + vis_w;
@@ -371,12 +431,19 @@ static void blit_shm_to_back(struct window *w, int rx0, int ry0, int rx1, int ry
     if (y1 > ry1) y1 = ry1;
     if (x1 <= x0 || y1 <= y0) return;
 
+    /* CMD 模式：把应用的绘制命令直接执行到合成缓冲里。
+     * 命令坐标是客户区坐标，这里加 (cx, cy) 偏移并受重绘区裁剪。 */
+    if (w->cmd_mode && w->cmds) {
+        struct draw_target t;
+        draw_target_init_legacy(&t, g_back, (int)g_W, (int)g_H, (int)g_pitch_px);
+        draw_push_clip(&t, x0, y0, x1, y1);
+        draw_cmd_execute(w->cmds, &t, cx, cy);
+        return;
+    }
+
     int sx = x0 - cx;
     int sy = y0 - cy;
-    /* NORMAL 窗口的半透明由 redraw_region 外围的 scratch 处理，
-     * 这里只对 DOCK/POPUP 做逐像素 alpha 混合。 */
-    int blend = (w->kind != WM_KIND_NORMAL && w->alpha > 0 && w->alpha < 255);
-    unsigned int a = w->alpha;
+    int blend = (a < 255);
 
     for (int y = y0; y < y1; y++) {
         unsigned int *dst = g_back + y * g_pitch_px + x0;
@@ -494,24 +561,14 @@ static int tab_fit_count(int start, int limit) {
 /* ---------- 窗口装饰 ---------- */
 
 static void draw_glyph_alpha(int x, int y, int gw, uint32_t fg,
-                             const uint8_t *cov) {
-    int fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
-    for (int r = 0; r < FONT_H; r++) {
-        for (int j = 0; j < gw; j++) {
-            int a = cov[r * 16 + j];
-            if (!a) continue;
-            int px = x + j, py = y + r;
-            if (px < 0 || py < 0 || px >= (int)g_W || py >= (int)g_H) continue;
-            unsigned int *dstp = g_back + py * g_pitch_px + px;
-            if (a == 255) { *dstp = fg; continue; }
-            unsigned int dst = *dstp;
-            int dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
-            int rr = dr + ((fr - dr) * a >> 8);
-            int gg = dg + ((fgc - dg) * a >> 8);
-            int bb = db + ((fb - db) * a >> 8);
-            *dstp = (rr << 16) | (gg << 8) | bb;
-        }
-    }
+                             const uint8_t *cov, int cov_stride) {
+    struct draw_target t;
+    draw_target_init_legacy(&t, g_back, (int)g_W, (int)g_H, (int)g_pitch_px);
+    t.clip[0][0] = g_clip_x0;
+    t.clip[0][1] = g_clip_y0;
+    t.clip[0][2] = g_clip_x1;
+    t.clip[0][3] = g_clip_y1;
+    draw_cell_glyph(&t, x, y, gw, FONT_H, cov, cov_stride, draw_opaque(fg), 255);
 }
 
 static void draw_tab_text(int x, int y, int limit, const char *s) {
@@ -519,12 +576,12 @@ static void draw_tab_text(int x, int y, int limit, const char *s) {
     while (*p) {
         uint32_t cp;
         int n = ufont_utf8_decode(p, &cp);
-        const uint8_t *g = wm_font_glyph_cov((int)cp);
-        int gw = wm_font_width((int)cp);
-        if (!g) { g = wm_font_glyph_cov('?'); gw = wm_font_width('?'); }
+        int gstride = 16, gw = 0, gh = 0;
+        const uint8_t *g = wm_font_glyph_cell((int)cp, &gstride, &gw, &gh);
+        if (!g) g = wm_font_glyph_cell('?', &gstride, &gw, &gh);
         if (!gw) gw = FONT_W;
         if (x + gw > limit) break;
-        if (g) draw_glyph_alpha(x, y, gw, 0xFFFFFF, g);
+        if (g) draw_glyph_alpha(x, y, gw, 0xFFFFFF, g, gstride);
         x += gw; p += n;
     }
 }
@@ -564,21 +621,23 @@ static void draw_tab_bar(struct window *w) {
     }
 }
 
-static void render_win_frame(struct window *w) {
+/* 只画外框装饰：阴影、标题栏、边框、tab 栏与控制按钮。
+ * 不写客户区，这样客户区可以透出桌面（半透明内容），
+ * 也可以由调用方另行合成应用像素。 */
+static void render_win_decor(struct window *w) {
     if (w->kind != WM_KIND_NORMAL) return;
 
     unsigned int title_bg = (w == g_focus) ? COL_TITLE : COL_TITLE_INACTIVE;
-    fill_rect_buf(g_back, w->x + 4, w->y + 4, w->w, w->h, 0x000000);
+    /* 阴影只画窗口本体右侧/下方的 4px 条带。以前是往 (x+4,y+4) 铺一整块
+     * 黑底再让窗口盖住它，客户区一旦透明，那块黑底就会把桌面挡掉。 */
+    fill_rect_buf(g_back, w->x + w->w, w->y, 4, w->h + 4, 0x000000);
+    fill_rect_buf(g_back, w->x, w->y + w->h, w->w + 4, 4, 0x000000);
     fill_rect_buf(g_back, w->x, w->y, w->w, TITLE_H, title_bg);
     fill_rect_buf(g_back, w->x, w->y, w->w, 1, 0x3A3A3A);
     fill_rect_buf(g_back, w->x, w->y + TITLE_H - 1, w->w, 1, 0x2A2A2A);
     fill_rect_buf(g_back, w->x, w->y + w->h - BORDER, w->w, BORDER, COL_BORDER);
     fill_rect_buf(g_back, w->x, w->y, BORDER, w->h, COL_BORDER);
     fill_rect_buf(g_back, w->x + w->w - BORDER, w->y, BORDER, w->h, COL_BORDER);
-
-    int actual_cw = w->w - 2 * BORDER;
-    int actual_ch = w->h - TITLE_H - 2 * BORDER;
-    fill_rect_buf(g_back, cli_x(w), cli_y(w), actual_cw, actual_ch, 0x000000);
 
     if (tab_group_of(w)) draw_tab_bar(w);
     else draw_title_text(w);
@@ -595,6 +654,17 @@ static void render_win_frame(struct window *w) {
     draw_ctrl_close(bx_close, by, close_col);
 }
 
+/* 不透明窗口：装饰 + 客户区黑底一次画完。 */
+static void render_win_frame(struct window *w) {
+    if (w->kind != WM_KIND_NORMAL) return;
+
+    render_win_decor(w);
+
+    int actual_cw = w->w - 2 * BORDER;
+    int actual_ch = w->h - TITLE_H - 2 * BORDER;
+    fill_rect_buf(g_back, cli_x(w), cli_y(w), actual_cw, actual_ch, 0x000000);
+}
+
 static void draw_title_text(struct window *w) {
     if (!wm_font_loaded()) return;
 
@@ -606,15 +676,15 @@ static void draw_title_text(struct window *w) {
     while (*p) {
         uint32_t cp;
         int n = ufont_utf8_decode(p, &cp);
-        const uint8_t *g = wm_font_glyph_cov((int)cp);
-        int gw = wm_font_width((int)cp);
-        if (!g) { g = wm_font_glyph_cov('?'); gw = wm_font_width('?'); }
+        int gstride = 16, gw = 0, gh = 0;
+        const uint8_t *g = wm_font_glyph_cell((int)cp, &gstride, &gw, &gh);
+        if (!g) g = wm_font_glyph_cell('?', &gstride, &gw, &gh);
         if (!gw) gw = FONT_W;
         if (tx + gw > tx_limit) break;
         if (g) {
             draw_glyph_alpha(tx, ty, gw,
                              (w == g_focus) ? COL_TITLE_FG
-                                            : COL_TITLE_FG_INACTIVE, g);
+                                            : COL_TITLE_FG_INACTIVE, g, gstride);
         }
         tx += gw;
         p += n;
@@ -713,7 +783,15 @@ static void redraw_region(int x0, int y0, int x1, int y1) {
         if (layer == 1) {
             if (w->x + 4 >= x1 || w->x + w->w + 4 <= x0) continue;
             if (w->y + 4 >= y1 || w->y + w->h + 4 <= y0) continue;
-            if (w->alpha > 0 && w->alpha < 255 && g_scratch) {
+
+            unsigned int fa = eff_alpha(w->alpha);
+            unsigned int ca = eff_alpha(w->content_alpha);
+
+            if (fa < 255 && g_scratch) {
+                /* 外框半透明：先把装饰画到桌面快照（g_scratch）上，
+                 * 再整体按外框 alpha 混合回合成缓冲。客户区在快照里
+                 * 仍是桌面本身，混合时是恒等变换，不会重复压暗，
+                 * 客户区透明度交给下面的内容合成单独处理。 */
                 unsigned int *real_back = g_back;
                 int bx0 = w->x, by0 = w->y;
                 int bx1 = w->x + w->w + 4, by1 = w->y + w->h + 4;
@@ -726,19 +804,22 @@ static void redraw_region(int x0, int y0, int x1, int y1) {
                            real_back + yy * g_pitch_px + bx0,
                            (bx1 - bx0) * 4);
                 g_back = g_scratch;
-                render_win_frame(w);
-                blit_shm_to_back(w, x0, y0, x1, y1);
+                render_win_decor(w);
                 g_back = real_back;
                 alpha_blit_rect(g_scratch, real_back, g_pitch_px,
-                                bx0, by0, bx1, by1, w->alpha);
-                continue;
+                                bx0, by0, bx1, by1, fa);
+            } else {
+                /* 外框不透明（或没有离屏缓冲）：装饰直接画在背面缓冲上。 */
+                render_win_decor(w);
             }
-            render_win_frame(w);
-        } else {
-            if (w->x >= x1 || w->x + w->w <= x0) continue;
-            if (w->y >= y1 || w->y + w->h <= y0) continue;
+            blit_shm_to_back(w, x0, y0, x1, y1, ca);
+            continue;
         }
-        blit_shm_to_back(w, x0, y0, x1, y1);
+
+        if (w->x >= x1 || w->x + w->w <= x0) continue;
+        if (w->y >= y1 || w->y + w->h <= y0) continue;
+
+        blit_shm_to_back(w, x0, y0, x1, y1, eff_alpha(w->alpha));
     }
 
     reset_clip();
@@ -946,6 +1027,118 @@ static void finish_resize(void) {
         send_event(w, WM_EV_RESIZE, (uint32_t)cw, 0, 0, (uint32_t)ch);
 }
 
+/* ---------- 拖动图层缓存 ---------- */
+
+/* 烘焙：外框装饰画进图层（RGB），alpha 由几何决定——客户区用内容 alpha，
+ * 其余用外框 alpha，最后整体预乘。位置/尺寸/alpha 任一变化都视为失效。 */
+static int drag_cache_prepare(struct window *w) {
+    if (!g_drag_layer) return 0;
+    if (g_dc_valid && g_dc_win == w &&
+        g_dc_w == w->w && g_dc_h == w->h &&
+        g_dc_cw == w->cw && g_dc_ch == w->ch &&
+        g_dc_alpha == w->alpha && g_dc_calpha == w->content_alpha)
+        return 1;
+    if (!w->pixels || w->w <= 0 || w->h <= 0) return 0;
+
+    /* 窗口有部分在屏幕外时图层会被裁掉，拖回来会缺一块；
+     * 这种情况不缓存，交给完整重绘。 */
+    if (w->x < 0 || w->y < 0 ||
+        w->x + w->w + 4 > (int)g_W || w->y + w->h + 4 > (int)g_H)
+        return 0;
+
+    unsigned int fa = eff_alpha(w->alpha);
+    unsigned int ca = eff_alpha(w->content_alpha);
+
+    int lx0 = w->x, ly0 = w->y;
+    int lx1 = w->x + w->w + 4, ly1 = w->y + w->h + 4;
+
+    for (int y = ly0; y < ly1; y++)
+        memset(g_drag_layer + y * g_pitch_px + lx0, 0, (size_t)(lx1 - lx0) * 4);
+
+    unsigned int *real_back = g_back;
+    int sx0 = g_clip_x0, sy0 = g_clip_y0, sx1 = g_clip_x1, sy1 = g_clip_y1;
+    g_back = g_drag_layer;
+    set_clip(lx0, ly0, lx1, ly1);
+    render_win_decor(w);
+    g_back = real_back;
+    set_clip(sx0, sy0, sx1, sy1);
+
+    int clx = cli_x(w), cly = cli_y(w);
+    int max_w = w->w - 2 * BORDER, max_h = w->h - TITLE_H - 2 * BORDER;
+    if (max_w < 0) max_w = 0;
+    if (max_h < 0) max_h = 0;
+    int vis_w = w->cw < max_w ? w->cw : max_w;
+    int vis_h = w->ch < max_h ? w->ch : max_h;
+
+    for (int y = ly0; y < ly1; y++) {
+        unsigned int *row = g_drag_layer + y * g_pitch_px;
+        int in_client = (y >= cly && y < cly + max_h);
+        const unsigned int *src = NULL;
+        if (y >= cly && y < cly + vis_h)
+            src = w->pixels + (size_t)(y - cly) * w->cw;
+        for (int x = lx0; x < lx1; x++) {
+            unsigned int c, a;
+            if (in_client && x >= clx && x < clx + max_w) {
+                a = ca;
+                c = (src && x < clx + vis_w) ? src[x - clx] : 0;
+            } else {
+                a = fa;
+                c = row[x] & 0x00FFFFFFu;
+            }
+            unsigned int r = (((c >> 16) & 255) * a) / 255;
+            unsigned int g = (((c >> 8) & 255) * a) / 255;
+            unsigned int b = ((c & 255) * a) / 255;
+            row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    g_dc_valid  = 1;
+    g_dc_win    = w;
+    g_dc_ox     = w->x;  g_dc_oy = w->y;
+    g_dc_x0     = lx0;   g_dc_y0 = ly0;
+    g_dc_x1     = lx1;   g_dc_y1 = ly1;
+    g_dc_w      = w->w;  g_dc_h  = w->h;
+    g_dc_cw     = w->cw; g_dc_ch = w->ch;
+    g_dc_alpha  = w->alpha;
+    g_dc_calpha = w->content_alpha;
+    return 1;
+}
+
+/* 把缓存的预乘图层按 src-over 混合到 (dx,dy)，裁剪到给定矩形与屏幕。 */
+static void drag_cache_blit(int dx, int dy, int rx0, int ry0, int rx1, int ry1) {
+    int tx0 = dx, ty0 = dy;
+    int tx1 = dx + (g_dc_x1 - g_dc_x0);
+    int ty1 = dy + (g_dc_y1 - g_dc_y0);
+    if (tx0 < rx0) tx0 = rx0;
+    if (ty0 < ry0) ty0 = ry0;
+    if (tx1 > rx1) tx1 = rx1;
+    if (ty1 > ry1) ty1 = ry1;
+    if (tx0 < 0) tx0 = 0;
+    if (ty0 < 0) ty0 = 0;
+    if (tx1 > (int)g_W) tx1 = g_W;
+    if (ty1 > (int)g_H) ty1 = g_H;
+    if (tx1 <= tx0 || ty1 <= ty0) return;
+
+    int sx = g_dc_x0 + (tx0 - dx);
+    int sy = g_dc_y0 + (ty0 - dy);
+
+    for (int y = ty0; y < ty1; y++, sy++) {
+        unsigned int *s = g_drag_layer + sy * g_pitch_px + sx;
+        unsigned int *d = g_back + y * g_pitch_px + tx0;
+        for (int x = tx0; x < tx1; x++, s++, d++) {
+            unsigned int sc = *s;
+            unsigned int a = sc >> 24;
+            if (!a) continue;
+            if (a >= 255) { *d = sc & 0x00FFFFFFu; continue; }
+            unsigned int bg = *d;
+            unsigned int r = ((sc >> 16) & 255) + (((bg >> 16) & 255) * (255 - a)) / 255;
+            unsigned int g = ((sc >> 8) & 255) + (((bg >> 8) & 255) * (255 - a)) / 255;
+            unsigned int b = (sc & 255) + ((bg & 255) * (255 - a)) / 255;
+            *d = (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 /* 拖动窗口：把已经合成好的像素整体搬走，只重绘让出来的 L 形条带，
  * 不再每次重画壁纸、边框和整个客户区。 */
 static void drag_window_move(struct window *w, int nx, int ny, int mx, int my) {
@@ -953,6 +1146,54 @@ static void drag_window_move(struct window *w, int nx, int ny, int mx, int my) {
 
     int ox0, oy0, ox1, oy1;
     win_bbox(w, &ox0, &oy0, &ox1, &oy1);
+
+    /* 半透明窗口不能走"整块像素搬移"：合成缓冲里那一片已经和旧桌面
+     * 混在一起，搬到新位置会把旧背景一起带过去（残影），而且透明
+     * 窗口该随下方画面实时重算。这里直接对旧/新包围盒重新合成。 */
+    if (eff_alpha(w->alpha) < 255 || eff_alpha(w->content_alpha) < 255) {
+        int cached = drag_cache_prepare(w);
+        w->x = nx;
+        w->y = ny;
+        int nx0, ny0, nx1, ny1;
+        win_bbox(w, &nx0, &ny0, &nx1, &ny1);
+        int ux0 = ox0 < nx0 ? ox0 : nx0;
+        int uy0 = oy0 < ny0 ? oy0 : ny0;
+        int ux1 = ox1 > nx1 ? ox1 : nx1;
+        int uy1 = oy1 > ny1 ? oy1 : ny1;
+
+        g_no_present = 1;
+        if (cached) {
+            /* 快速路径：擦掉旧位置（跳过窗口自身），再把预乘图层在
+             * 新位置做一次混合。 */
+            g_dragging = w;
+            redraw_region(ox0, oy0, ox1, oy1);
+            g_dragging = NULL;
+            drag_cache_blit(g_dc_x0 + (nx - g_dc_ox),
+                            g_dc_y0 + (ny - g_dc_oy),
+                            nx0, ny0, nx1, ny1);
+            /* 覆盖在窗口之上的 dock/菜单需要重新压回去。这些窗口没有
+             * 边框装饰，直接按自身 alpha 重新贴一次内容即可。 */
+            for (int i = 0; i < MAX_WINDOWS; i++) {
+                struct window *o = &g_wins[i];
+                if (!o->used || o == w || o->minimized) continue;
+                if (!window_visible(o) || layer_of(o) <= 1) continue;
+                if (o->x >= nx1 || o->x + o->w <= nx0) continue;
+                if (o->y >= ny1 || o->y + o->h <= ny0) continue;
+                blit_shm_to_back(o, nx0, ny0, nx1, ny1, eff_alpha(o->alpha));
+            }
+        } else {
+            /* 回退路径：旧位置（露出下层内容）+ 新位置（重新合成）。 */
+            redraw_region(ox0, oy0, ox1, oy1);
+            redraw_region(nx0, ny0, nx1, ny1);
+        }
+        g_no_present = 0;
+        blit_back_to_fb(ux0, uy0, ux1, uy1);
+        mouse_x = mx;
+        mouse_y = my;
+        mouse_draw();
+        return;
+    }
+
     int dx = nx - w->x;
     int dy = ny - w->y;
 
@@ -986,7 +1227,8 @@ static void drag_window_move(struct window *w, int nx, int ny, int mx, int my) {
                      nx1 > (int)g_W || ny1 > (int)g_H);
     if (offscreen) {
         render_win_frame(w);
-        blit_shm_to_back(w, nx0, ny0, nx1, ny1);
+        blit_shm_to_back(w, nx0, ny0, nx1, ny1,
+                         eff_alpha(w->content_alpha));
     }
 
     /* 窗口可能被拖到任务栏/弹出菜单下面：这些高层窗口需要重新压在上面。 */
@@ -1065,6 +1307,8 @@ static void wm_state_save(void) {
         e->z         = (uint32_t)w->z;
         e->cursor    = w->cursor;
         e->alpha     = w->alpha;
+        e->content_alpha = w->content_alpha;
+        e->cmd_mode  = (uint32_t)w->cmd_mode;
         e->tab_seq   = w->tab_seq;
         strncpy(e->shm_name, w->shm_name, sizeof(e->shm_name) - 1);
         strncpy(e->ev_name, w->ev_name, sizeof(e->ev_name) - 1);
@@ -1097,7 +1341,8 @@ static void wm_state_restore(void) {
             if (!g_wins[j].used) { slot = j; break; }
         if (slot < 0) break;
 
-        int shm_size = shm_total_size(e->cw, e->ch);
+        int shm_size = e->cmd_mode ? shm_total_size_cmd(e->cw, e->ch)
+                                   : shm_total_size(e->cw, e->ch);
         int shm_id = sys_shm_open(e->shm_name, shm_size, 0);
         if (shm_id < 0) continue;
         unsigned int addr = sys_mmap(0, shm_size,
@@ -1126,6 +1371,8 @@ static void wm_state_restore(void) {
         w->z         = (int)e->z;
         w->cursor    = e->cursor;
         w->alpha     = e->alpha;
+        w->content_alpha = e->content_alpha;
+        w->cmd_mode  = (int)e->cmd_mode;
         w->tab_seq   = e->tab_seq;
         strncpy(w->shm_name, e->shm_name, sizeof(w->shm_name) - 1);
         strncpy(w->ev_name, e->ev_name, sizeof(w->ev_name) - 1);
@@ -1137,6 +1384,9 @@ static void wm_state_restore(void) {
         w->shm = (struct shm_hdr*)addr;
         w->counter = &w->shm->counter;
         w->pixels = (unsigned int*)(addr + SHM_HDR_SIZE);
+        if (w->cmd_mode)
+            w->cmds = (struct draw_cmd_list*)shm_cmd_area((void*)addr,
+                                                          e->cw, e->ch);
         w->last_seen = 0;
 
         if (w->z > max_z) max_z = w->z;
@@ -1393,6 +1643,8 @@ static struct window *make_app_window(struct wm_request *req) {
     w->max_w = req->max_w;
     w->max_h = req->max_h;
     w->alpha = 255;
+    w->content_alpha = 255;
+    w->cmd_mode = (req->flags & WM_FLAG_CMD) ? 1 : 0;
     strncpy(w->title, req->title, sizeof(w->title) - 1);
     strncpy(w->shm_name, req->shm_name, sizeof(w->shm_name) - 1);
     strncpy(w->ev_name, req->ev_name, sizeof(w->ev_name) - 1);
@@ -1421,7 +1673,8 @@ static struct window *make_app_window(struct wm_request *req) {
     }
     w->z = g_next_z++;
 
-    int shm_size = shm_total_size(req->w, req->h);
+    int shm_size = w->cmd_mode ? shm_total_size_cmd(req->w, req->h)
+                               : shm_total_size(req->w, req->h);
     int shm_id = sys_shm_open(req->shm_name, shm_size, 0);
     if (shm_id < 0) { w->used = 0; return NULL; }
 
@@ -1436,6 +1689,9 @@ static struct window *make_app_window(struct wm_request *req) {
     w->map_size = shm_size;
     w->counter = &w->shm->counter;
     w->pixels = (unsigned int*)(addr + SHM_HDR_SIZE);
+    if (w->cmd_mode)
+        w->cmds = (struct draw_cmd_list*)shm_cmd_area((void*)addr,
+                                                      req->w, req->h);
     w->last_seen = (*w->counter == 0) ? 0 : *w->counter - 1;
 
     int ev_w = pipe_open(req->ev_name, 1);
@@ -1449,15 +1705,16 @@ static struct window *make_app_window(struct wm_request *req) {
         return w;
     }
 
+    /* 先定焦点再画，否则新窗口首次以"非激活"标题栏配色出现。 */
+    if (window_can_focus(w)) set_focus(w);
     mouse_restore();
     if (w->kind == WM_KIND_NORMAL) {
-        render_win_frame(w);
         int bx0, by0, bx1, by1;
         win_bbox(w, &bx0, &by0, &bx1, &by1);
-        blit_back_to_fb(bx0, by0, bx1, by1);
+        /* 走完整合成：新窗口可能是半透明的，直接画装饰会盖住桌面。 */
+        redraw_region(bx0, by0, bx1, by1);
     }
     mouse_draw();
-    if (window_can_focus(w)) set_focus(w);
     push_window_list();
     return w;
 }
@@ -1588,6 +1845,7 @@ static void destroy_window(struct window *w) {
     if (g_focus == w) set_focus(NULL);
     if (g_mouse_entered == w) g_mouse_entered = NULL;
     if (g_dragging == w) g_dragging = NULL;
+    if (g_dc_win == w) drag_cache_invalidate();
 
     if (tab_group) {
         /* 关闭非活动 tab 时不要强行把第一个 tab 切出来；
@@ -1692,7 +1950,8 @@ static void handle_resize_request(struct wm_resize_request *req) {
     int ox0, oy0, ox1, oy1;
     win_bbox(w, &ox0, &oy0, &ox1, &oy1);
 
-    int shm_size = shm_total_size(cw, ch);
+    int shm_size = w->cmd_mode ? shm_total_size_cmd(cw, ch)
+                               : shm_total_size(cw, ch);
     int shm_id = sys_shm_open(req->new_shm, shm_size, 0);
     if (shm_id < 0) return;
 
@@ -1723,6 +1982,8 @@ static void handle_resize_request(struct wm_resize_request *req) {
     w->shm = (struct shm_hdr*)addr;
     w->counter = &w->shm->counter;
     w->pixels = (unsigned int*)(addr + SHM_HDR_SIZE);
+    if (w->cmd_mode)
+        w->cmds = (struct draw_cmd_list*)shm_cmd_area((void*)addr, cw, ch);
     w->map_addr = addr;
     w->map_size = shm_size;
     w->last_seen = 0;
@@ -2179,6 +2440,12 @@ static void handle_inbox(void) {
             struct window *w = find_by_shm(req.shm_name);
             if (w && w->owner_pid == (int)req.owner_pid) {
                 w->alpha = req.alpha > 255 ? 255 : req.alpha;
+                /* content_alpha 缺省（或显式 WM_ALPHA_SAME）时与外框一致，
+                 * 这样只关心整体透明度的客户端不用改代码。 */
+                w->content_alpha = (req.content_alpha == WM_ALPHA_SAME)
+                                   ? w->alpha
+                                   : (req.content_alpha > 255
+                                      ? 255 : req.content_alpha);
                 wm_state_save();
                 int x0, y0, x1, y1;
                 win_bbox(w, &x0, &y0, &x1, &y1);
@@ -2307,7 +2574,15 @@ int main(int argc, char **argv) {
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if ((int)scratch_addr > 0) g_scratch = (unsigned int*)scratch_addr;
 
+    /* 拖动图层缓存：分配失败就不启用（拖动退回完整重绘）。 */
+    unsigned int drag_addr = sys_mmap(0, back_size,
+                                  PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if ((int)drag_addr > 0) g_drag_layer = (unsigned int*)drag_addr;
+    else printf("wm: drag layer mmap failed, alpha drag uses slow path\n");
+
     reset_clip();
+    draw_backend_bind_cpu(mark_flush);
 
     /* WM 重启时优先复用旧 inbox pipe：已有客户端的 write handle
      * 仍然有效，不需要重新注册。只有 pipe 不存在时才新建。 */
@@ -2345,6 +2620,22 @@ int main(int argc, char **argv) {
             g_mods = ev.mods;
 
             if (ev.type == INPUT_KEY) {
+                /* 全局热键：Ctrl+Alt+R / Ctrl+Alt+E 交给桌面（不要求桌面
+                 * 处于焦点）。加上 WM_MOD_GLOBAL 让桌面把它和普通按键区分开，
+                 * 并清掉窗口焦点，这样随后输入直接落到桌面的运行框里。 */
+                if ((g_mods & (WM_MOD_CTRL | WM_MOD_ALT)) ==
+                        (WM_MOD_CTRL | WM_MOD_ALT) &&
+                    (ev.code == 'r' || ev.code == 'R' ||
+                     ev.code == 'e' || ev.code == 'E')) {
+                    struct window *wall = find_by_kind_active(WM_KIND_WALLPAPER);
+                    if (wall && wall->event_w >= 0) {
+                        set_focus(NULL);
+                        send_event(wall, WM_EV_KEY, ev.code, 0, 0,
+                                   g_mods | WM_MOD_GLOBAL);
+                        continue;
+                    }
+                }
+
                 struct window *kt = NULL;
                 if (g_mods & WM_MOD_WIN) {
                     if (ev.code == 'r' || ev.code == 'R' ||
@@ -2386,6 +2677,9 @@ int main(int argc, char **argv) {
                     } else if (drag_win) {
                         drag_win = NULL;
                         g_dragging = NULL;
+                        /* 图层只在一次拖动内有效：松手后应用可能立刻
+                         * 重绘，缓存内容就过期了。 */
+                        drag_cache_invalidate();
                     } else if (g_mouse_down_win[0]) {
                         struct window *src = g_mouse_down_win[0];
                         struct window *dst = window_at(ev.x, ev.y);
@@ -2535,7 +2829,13 @@ int main(int argc, char **argv) {
             int sx1 = cli_x(w) + dx1;
             int sy1 = cli_y(w) + dy1;
 
-            int occluded = (w->alpha > 0 && w->alpha < 255) ? 1 : 0;
+            /* 半透明窗口必须走完整合成：直接把应用像素 memcpy 进合成缓冲
+             * 会把之前混合好的桌面覆盖掉，表现就是"拖动几次后透明度丢失、
+             * 直接变成不透明"。 */
+            int translucent = (eff_alpha(w->alpha) < 255 ||
+                               eff_alpha(w->content_alpha) < 255 ||
+                               w->cmd_mode);
+            int occluded = translucent ? 1 : 0;
             for (int j = 0; j < MAX_WINDOWS; j++) {
                 struct window *o = &g_wins[j];
                 if (!o->used || o == w || o->minimized) continue;

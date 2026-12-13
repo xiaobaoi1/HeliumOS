@@ -695,7 +695,9 @@ static void set_color(int fg, int bg) {
 
 static void cmd_help(void) {
     printf("HeliumOS Shell commands:\n");
-    printf("  ls [-l] [path]  list directory\n");
+    printf("  Get-ChildItem [options]  list directory contents                  (gci, dir)\n");
+    printf("      [-Path <p>] [-Filter <wild>] [-Recurse] [-Depth <n>]\n");
+    printf("      [-File | -Directory] [-Name] [-Force]\n");
     printf("  cd [path]    change directory (no arg: show cwd)\n");
     printf("  pwd          print working directory\n");
     printf("  clear        clear screen\n");
@@ -719,117 +721,225 @@ static void cmd_help(void) {
     printf("  <prog>       run program\n");
 }
 
-/* 列出目录内容。返回条目数，出错返回负值。 */
-static int list_dir(const char *path, int long_fmt) {
+/* ---------- Get-ChildItem（Windows PowerShell 风格） ---------- */
+
+/* 大小写不敏感比较：PowerShell 的命令名、参数名都按 Windows 语义处理。 */
+static int gci_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        char x = *a++, y = *b++;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* 通配符：* 任意串，? 单字符，忽略大小写（FAT 文件名语义）。 */
+static int gci_wild(const char *pat, const char *s) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return 1;
+            for (;;) {
+                if (gci_wild(pat, s)) return 1;
+                if (!*s) return 0;
+                s++;
+            }
+        }
+        if (!*s) return 0;
+        char pc = *pat, sc = *s;
+        if (pc >= 'A' && pc <= 'Z') pc = (char)(pc + 32);
+        if (sc >= 'A' && sc <= 'Z') sc = (char)(sc + 32);
+        if (pc != '?' && pc != sc) return 0;
+        pat++;
+        s++;
+    }
+    return *s == '\0';
+}
+
+struct gci_opts {
+    int recurse;
+    int name_only;
+    int files_only;
+    int dirs_only;
+    int force;
+    int depth;              /* -Depth N；-1 表示不限层数 */
+    const char *filter;
+    int total;
+};
+
+static void gci_path_join(const char *dir, const char *name, char *out, int out_sz) {
+    int n = (int)strlen(dir);
+    int sep = (n > 0 && dir[n - 1] != '\\' && dir[n - 1] != '/');
+    snprintf(out, out_sz, "%s%s%s", dir, sep ? "\\" : "", name);
+}
+
+static void gci_header(const char *dir) {
+    printf("\n    Directory: %s\n\n", dir);
+    printf("Mode        LastWriteTime        Length Name\n");
+    printf("----        -------------        ------ ----\n");
+}
+
+static void gci_row(const struct dirent *ent, int name_only) {
+    if (name_only) {
+        printf("%s\n", ent->name);
+        return;
+    }
+    int is_dir = (ent->attributes & 0x10) != 0;
+    uint16_t d = ent->mod_date;
+    uint16_t t = ent->mod_time;
+    int year  = 1980 + ((d >> 9) & 0x7F);
+    int month = (d >> 5) & 0x0F;
+    int day   = d & 0x1F;
+    int hour  = (t >> 11) & 0x1F;
+    int min   = (t >> 5) & 0x3F;
+
+    printf("%s        %04d/%02d/%02d  %02d:%02d  %7u  %s\n",
+           is_dir ? "d-----" : "-a----",
+           year, month, day, hour, min,
+           is_dir ? 0u : ent->size, ent->name);
+}
+
+/* 递归列目录。level 为相对起始路径的层数。 */
+static int gci_dir(const char *path, struct gci_opts *o, int level) {
     int fd = fs_opendir(path);
     if (fd < 0) return fd;
 
+    if (!o->name_only) gci_header(path);
+
     struct dirent ent;
     int n;
-    int count = 0;
     while ((n = fs_readdir(fd, &ent)) == 1) {
-        if (ent.attributes & 0x10) set_color(VGA_LIGHT_BLUE, VGA_BLACK);
-        else                       set_color(VGA_LIGHT_GRAY, VGA_BLACK);
+        if (!o->force && (ent.attributes & 0x02)) continue;   /* 隐藏项 */
+        int is_dir = (ent.attributes & 0x10) != 0;
+        if (o->filter && o->filter[0] && !gci_wild(o->filter, ent.name)) continue;
+        if (o->files_only && is_dir) continue;
+        if (o->dirs_only && !is_dir) continue;
 
-        if (long_fmt) {
-            uint16_t d = ent.mod_date;
-            uint16_t t = ent.mod_time;
-            int year  = 1980 + ((d >> 9) & 0x7F);
-            int month = (d >> 5) & 0x0F;
-            int day   = d & 0x1F;
-            int hour  = (t >> 11) & 0x1F;
-            int min   = (t >> 5) & 0x3F;
-
-            if (ent.attributes & 0x10) {
-                printf("%04d-%02d-%02d %02d:%02d    <DIR>  %s/\n",
-                       year, month, day, hour, min, ent.name);
-            } else {
-                printf("%04d-%02d-%02d %02d:%02d  %7u  %s\n",
-                       year, month, day, hour, min, ent.size, ent.name);
-            }
-        } else {
-            if (ent.attributes & 0x10) printf("%s/\n", ent.name);
-            else                       printf("%s\n", ent.name);
-        }
-        count++;
+        if (is_dir) set_color(VGA_LIGHT_BLUE, VGA_BLACK);
+        else        set_color(VGA_LIGHT_GRAY, VGA_BLACK);
+        gci_row(&ent, o->name_only);
+        o->total++;
     }
     fs_closedir(fd);
     set_color(VGA_LIGHT_GRAY, VGA_BLACK);
-
     if (n < 0) return n;
-    return count;
+
+    if (!o->recurse) return 0;
+    if (o->depth >= 0 && level >= o->depth) return 0;
+
+    /* 第二遍遍历只为拿到子目录名，省掉一份目录名缓存。 */
+    fd = fs_opendir(path);
+    if (fd < 0) return 0;
+    while ((n = fs_readdir(fd, &ent)) == 1) {
+        if (!(ent.attributes & 0x10)) continue;
+        if (!o->force && (ent.attributes & 0x02)) continue;
+        char sub[256];
+        gci_path_join(path, ent.name, sub, sizeof(sub));
+        gci_dir(sub, o, level + 1);
+    }
+    fs_closedir(fd);
+    return 0;
 }
 
-static void cmd_ls(int argc, char **argv) {
-    int long_fmt = 0;
-    int argi = 1;
+/* -Path 直接指向文件时打印一行。 */
+static void gci_file(const char *path, struct gci_opts *o) {
+    if (o->dirs_only) return;
+    int fd = fs_open(path, FS_O_RDONLY);
+    if (fd < 0) return;
+    struct fstat_buf st;
+    int ok = (fs_fstat(fd, &st) == 0);
+    fs_close(fd);
 
-    if (argc >= 2 && strcmp(argv[1], "-l") == 0) {
-        long_fmt = 1;
-        argi = 2;
+    const char *base = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '\\' || *p == '/') base = p + 1;
+
+    if (o->name_only) {
+        printf("%s\n", base);
+    } else if (ok) {
+        printf("-a----        %04d/%02d/%02d  %02d:%02d  %7u  %s\n",
+               st.mtime.year, st.mtime.month, st.mtime.day,
+               st.mtime.hour, st.mtime.minute, st.size, base);
+    } else {
+        printf("-a----                                          %s\n", base);
     }
+    o->total++;
+}
 
-    /* 无路径参数：列出当前目录 */
-    if (argi >= argc) {
-        int cnt = list_dir(".", long_fmt);
-        if (cnt < 0) {
-            set_color(VGA_LIGHT_RED, VGA_BLACK);
-            printf("ls: cannot open '.' (error %d)\n", cnt);
-            set_color(VGA_LIGHT_GRAY, VGA_BLACK);
-        } else {
-            printf("total: %d\n", cnt);
+static void cmd_getchilditem(int argc, char **argv) {
+    struct gci_opts o;
+    memset(&o, 0, sizeof(o));
+    o.depth = -1;
+
+    const char *paths[8];
+    int npaths = 0;
+
+    for (int i = 1; i < argc; i++) {
+        char *a = argv[i];
+        if (a[0] != '-' && a[0] != '/') {
+            if (npaths < 8) paths[npaths++] = a;
+            continue;
         }
+
+        char name[32];
+        int k = 0;
+        a++;
+        while (*a && *a != ':' && k < (int)sizeof(name) - 1)
+            name[k++] = *a++;
+        name[k] = '\0';
+        const char *val = (*a == ':') ? a + 1 : NULL;
+
+        if (gci_ieq(name, "recurse"))        { o.recurse = 1; continue; }
+        if (gci_ieq(name, "name"))           { o.name_only = 1; continue; }
+        if (gci_ieq(name, "force"))          { o.force = 1; continue; }
+        if (gci_ieq(name, "file"))           { o.files_only = 1; continue; }
+        if (gci_ieq(name, "directory"))      { o.dirs_only = 1; continue; }
+        if (gci_ieq(name, "hidden"))         { o.force = 1; continue; }
+
+        if (gci_ieq(name, "path") || gci_ieq(name, "literalpath") ||
+            gci_ieq(name, "filter") || gci_ieq(name, "depth")) {
+            if (!val || !val[0]) {
+                if (i + 1 >= argc) {
+                    set_color(VGA_LIGHT_RED, VGA_BLACK);
+                    printf("Get-ChildItem: missing argument for -%s\n", name);
+                    set_color(VGA_LIGHT_GRAY, VGA_BLACK);
+                    return;
+                }
+                val = argv[++i];
+            }
+            if (gci_ieq(name, "filter"))     o.filter = val;
+            else if (gci_ieq(name, "depth")) o.depth = atoi(val);
+            else if (npaths < 8)             paths[npaths++] = val;
+            continue;
+        }
+
+        set_color(VGA_LIGHT_RED, VGA_BLACK);
+        printf("Get-ChildItem: unknown parameter '-%s'\n", name);
+        set_color(VGA_LIGHT_GRAY, VGA_BLACK);
         return;
     }
 
-    int multi = (argc - argi > 1);
-    int had_error = 0;
+    if (npaths == 0) paths[npaths++] = ".";
 
-    for (int i = argi; i < argc; i++) {
-        const char *path = argv[i];
-
-        /* 先试目录 */
-        int d = fs_opendir(path);
+    for (int i = 0; i < npaths; i++) {
+        const char *p = paths[i];
+        int d = fs_opendir(p);
         if (d >= 0) {
             fs_closedir(d);
-            if (multi) printf("%s:\n", path);
-            int cnt = list_dir(path, long_fmt);
-            if (cnt < 0) {
-                set_color(VGA_LIGHT_RED, VGA_BLACK);
-                printf("ls: readdir '%s' failed (error %d)\n", path, cnt);
-                set_color(VGA_LIGHT_GRAY, VGA_BLACK);
-                had_error = 1;
-            } else if (multi) {
-                printf("total: %d\n", cnt);
-            }
+            gci_dir(p, &o, 0);
         } else {
-            /* 不是目录：当文件处理 */
-            int fd = fs_open(path, FS_O_RDONLY);
+            int fd = fs_open(p, FS_O_RDONLY);
             if (fd >= 0) {
-                if (long_fmt) {
-                    struct fstat_buf st;
-                    if (fs_fstat(fd, &st) == 0) {
-                        printf("%04d-%02d-%02d %02d:%02d  %7u  %s\n",
-                               st.mtime.year, st.mtime.month, st.mtime.day,
-                               st.mtime.hour, st.mtime.minute,
-                               st.size, path);
-                    } else {
-                        printf("%s\n", path);
-                    }
-                } else {
-                    printf("%s\n", path);
-                }
                 fs_close(fd);
+                gci_file(p, &o);
             } else {
                 set_color(VGA_LIGHT_RED, VGA_BLACK);
-                printf("ls: cannot access '%s' (error %d)\n", path, fd);
+                printf("Get-ChildItem: cannot access '%s' (error %d)\n", p, d);
                 set_color(VGA_LIGHT_GRAY, VGA_BLACK);
-                had_error = 1;
             }
         }
     }
-
-    (void)had_error;
 }
 
 static void cmd_cd(int argc, char **argv) {
@@ -1404,8 +1514,9 @@ int main(int _argc, char **_argv) {
             break;
         } else if (strcmp(c, "help") == 0) {
             cmd_help();
-        } else if (strcmp(c, "ls") == 0) {
-            cmd_ls(argc, argv);
+        } else if (gci_ieq(c, "Get-ChildItem") || gci_ieq(c, "gci") ||
+                   gci_ieq(c, "childitem") || gci_ieq(c, "dir")) {
+            cmd_getchilditem(argc, argv);
         } else if (strcmp(c, "cd") == 0) {
             cmd_cd(argc, argv);
         } else if (strcmp(c, "pwd") == 0) {

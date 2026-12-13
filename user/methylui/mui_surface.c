@@ -1,6 +1,7 @@
 #include "methylui/mui_surface.h"
 #include "methylui/mui_font.h"
 #include "unicode_font.h"
+#include "libdraw/draw.h"
 
 static void put_pixel(struct mui_surface *s, int x, int y, unsigned int rgb) {
     if (x < 0 || y < 0 || x >= s->w || y >= s->h) return;
@@ -61,32 +62,21 @@ void mui_border(struct mui_surface *s, int x, int y, int w, int h,
 
 int mui_draw_char(struct mui_surface *s, int x, int y, unsigned int cp,
                   unsigned int fg, unsigned int bg) {
-    const uint8_t *g = ufont_glyph_cov(cp);
-    int w = mui_font_width((int)cp);
+    int cov_stride = 16, gw = 0, gh = 0;
+    const uint8_t *g = ufont_glyph_cell(cp, &cov_stride, &gw, &gh);
+    int w = gw ? gw : mui_font_width((int)cp);
     if (!w) w = MUI_FONT_W;
-    mui_fill(s, x, y, w, MUI_FONT_H, bg);
-    if (!g) return w;
 
-    int fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
-    for (int r = 0; r < MUI_FONT_H; r++) {
-        for (int j = 0; j < w; j++) {
-            int a = g[r * 16 + j];
-            if (!a) continue;
-            int px = x + j, py = y + r;
-            if (px < 0 || py < 0 || px >= s->w || py >= s->h) continue;
-            if (s->clip_on && (px < s->clip_x0 || py < s->clip_y0 ||
-                               px >= s->clip_x1 || py >= s->clip_y1)) continue;
-            if (a == 255) {
-                s->pixels[py * s->w + px] = fg;
-            } else {
-                unsigned int dst = s->pixels[py * s->w + px];
-                int dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
-                int rr = dr + ((fr - dr) * a >> 8);
-                int gg = dg + ((fgc - dg) * a >> 8);
-                int bb = db + ((fb - db) * a >> 8);
-                s->pixels[py * s->w + px] = (rr << 16) | (gg << 8) | bb;
-            }
-        }
+    /* 统一走 libdraw：直通 RGB 表面按 opaque 目标包装，像素结果与手写循环一致 */
+    struct draw_target t;
+    draw_target_init_legacy(&t, s->pixels, s->w, s->h, s->w);
+    if (s->clip_on)
+        draw_push_clip(&t, s->clip_x0, s->clip_y0, s->clip_x1, s->clip_y1);
+
+    draw_fill_rect(&t, x, y, w, MUI_FONT_H, draw_opaque(bg));
+    if (g) {
+        int chh = (gh > 0 && gh < MUI_FONT_H) ? gh : MUI_FONT_H;
+        draw_cell_glyph(&t, x, y, gw, chh, g, cov_stride, draw_opaque(fg), 255);
     }
     return w;
 }

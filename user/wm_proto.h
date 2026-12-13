@@ -52,6 +52,7 @@
 #define WM_MOD_ALT          0x04
 #define WM_MOD_WIN          0x08
 #define WM_MOD_DROP_OUTSIDE 0x100   /* MOUSE_UP：释放点不在接收窗口内 */
+#define WM_MOD_GLOBAL       0x200   /* KEY：由 WM 拦截的全局热键 */
 
 struct wm_event {
     uint32_t type;
@@ -83,6 +84,9 @@ struct wm_window_entry {
     char     image[32];
 };
 
+/* wm_request.flags */
+#define WM_FLAG_CMD   0x1u   /* 窗口用绘制命令列表（像素区仅作兼容占位） */
+
 /* 创建请求 */
 struct wm_request {
     uint32_t magic;
@@ -96,6 +100,7 @@ struct wm_request {
     char     shm_name[16];
     char     ev_name[16];
     char     title[32];
+    uint32_t flags;          /* WM_FLAG_* */
 };
 
 struct wm_destroy_request {
@@ -129,11 +134,19 @@ struct wm_set_cursor_request {
     uint32_t cursor;
 };
 
+/* content_alpha 使用该哨兵值时表示"与 alpha 相同"（兼容只关心整体
+ * 透明度的旧客户端）。 */
+#define WM_ALPHA_SAME   0xFFFFFFFFu
+
+/* 设置窗口透明度。alpha 作用于标题栏/边框（外框），content_alpha
+ * 作用于客户区，两者可以不同：例如标题栏不透明、内容半透明。
+ * 取值 0 或 255 都表示不透明，1..254 为对应字节 alpha。 */
 struct wm_set_alpha_request {
     uint32_t magic;
     uint32_t type;
     uint32_t owner_pid;
     uint32_t alpha;
+    uint32_t content_alpha;
     char     shm_name[16];
 };
 
