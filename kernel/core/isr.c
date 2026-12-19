@@ -14,6 +14,7 @@
 #include <shm.h>
 #include <string.h>
 #include <pmm.h>
+#include <memory_layout.h>
 #include <irq.h>
 #include <file_map.h>
 #include <random.h>
@@ -32,7 +33,8 @@ static int handle_page_fault(struct task *cur, uint32_t fault_addr,
     int write   = err_code & 2;
     int user    = err_code & 4;
 
-    if (!user && fault_addr < USER_SPACE_START) return -1;
+    if (!user && (fault_addr < USER_SPACE_START ||
+                  fault_addr > USER_SPACE_END)) return -1;
     if (present) return -1;
 
     struct vma *v = vma_find(cur, fault_addr);
@@ -57,7 +59,7 @@ static int handle_page_fault(struct task *cur, uint32_t fault_addr,
         if (!phys) {
             phys = pmm_alloc_page();
             if (!phys) return -1;
-            memset((void*)phys, 0, 4096);
+            memset(PHYS_TO_VIRT(phys), 0, 4096);
             v->shm->pages[page_idx] = phys;
         }
 
@@ -79,7 +81,7 @@ static int handle_page_fault(struct task *cur, uint32_t fault_addr,
     /* 私有 / heap：独立分配 */
     uint32_t phys = pmm_alloc_page();
     if (!phys) return -1;
-    memset((void*)phys, 0, 4096);
+    memset(PHYS_TO_VIRT(phys), 0, 4096);
 
     if (v) {
         if (v->flags & VMA_WRITE) pte_flags |= PTE_WRITE;

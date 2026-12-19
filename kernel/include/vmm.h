@@ -10,20 +10,28 @@
 #define PTE_WRITE   0x002
 #define PTE_USER    0x004
 
-/* 内核恒等映射 0..128MB（PDE 0..31）
- * kmap 窗口 0x08000000..0x10000000（PDE 32..63）
- * 用户空间 0x40000000..0xFFFFFFFF */
+/* 高半核 2GB/2GB 布局：
+ *   用户空间     0x40000000..0x7FFFFFFF
+ *   内核直接映射 0x80000000..0xBFFFFFFF（物理 0..1GB）
+ *   kmap 窗口    0xC0000000..0xDFFFFFFF
+ *   递归页表     0xFFC00000..0xFFFFFFFF */
 
-/* 内核空间：低 1GB (0x00000000 - 0x3FFFFFFF) */
-#define KERNEL_SPACE_START 0x00000000
-#define KERNEL_SPACE_END   0x40000000   /* 1GB 边界 */
+/* 内核空间：高 2GB (0x80000000 - 0xFFFFFFFF) */
+#define KERNEL_SPACE_START 0x80000000
+#define KERNEL_SPACE_END   0xFFFFFFFF
 
-/* 用户空间：高 3GB (0x40000000 - 0xFFFFFFFF) */
+/* 用户空间：低 2GB 中的现有程序区 (0x40000000 - 0x7FFFFFFF) */
 #define USER_SPACE_START   0x40000000
-#define USER_SPACE_END     0xFFFFFFFF
+#define USER_SPACE_END     0x7FFFFFFF
 
-/* 内核页目录中，低 1GB 占用前 256 个页表项（0~255） */
-#define KERNEL_PDE_COUNT 256
+/* 内核页目录项：PDE 512..1023 由所有进程共享 */
+#define KERNEL_PDE_START   512
+#define KERNEL_PDE_COUNT   512
+#define USER_PDE_COUNT     512
+
+/* framebuffer 用户映射保留区：避免用户 mmap 占用该地址。 */
+#define FB_USER_BASE       0x70000000u
+#define FB_USER_MAX_SIZE   (32u * 1024u * 1024u)
 
 void vmm_init(void);
 
@@ -51,5 +59,8 @@ void vmm_as_update(uint32_t *pgd, struct vma *vma);
 int  vmm_as_ref(uint32_t *pgd);
 /* 返回 1 = 最后一个引用，*vma_out 为链表头，由调用者释放。 */
 int  vmm_as_release(uint32_t *pgd, struct vma **vma_out);
+
+/* kmap 在 kmap 窗口新建 PDE 后，把它同步到所有已登记的进程页目录。 */
+void vmm_sync_kernel_pde(uint32_t pde_idx);
 
 #endif

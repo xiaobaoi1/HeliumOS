@@ -1,9 +1,10 @@
 #include <pmm.h>
+#include <memory_layout.h>
 #include <multiboot2.h>
 #include <printf.h>
 #include <stddef.h>
 
-// 当前 pmm 只能支持 128MB 的内存
+// 当前 pmm 支持 1GB 物理内存（高半核直接映射覆盖）
 
 #define PAGE_SIZE 4096
 #define PAGE_SHIFT 12
@@ -72,10 +73,10 @@ void pmm_init(uint32_t multiboot_info_addr) {
         }
     }
 
-    /* 标记内核自身占用的物理页（虚拟地址=物理地址，直接使用） */
+    /* 标记内核自身占用的物理页（链接符号是内核虚拟地址） */
     extern uint32_t _kernel_start, _kernel_end;
-    uint32_t kernel_start = (uint32_t)&_kernel_start;
-    uint32_t kernel_end   = (uint32_t)&_kernel_end;
+    uint32_t kernel_start = VIRT_TO_PHYS(&_kernel_start);
+    uint32_t kernel_end   = VIRT_TO_PHYS(&_kernel_end);
     uint32_t start_page = kernel_start >> PAGE_SHIFT;
     uint32_t end_page   = (kernel_end + PAGE_SIZE - 1) >> PAGE_SHIFT;
     for (uint32_t i = start_page; i < end_page; i++) {
@@ -86,7 +87,7 @@ void pmm_init(uint32_t multiboot_info_addr) {
     }
 
     /* 标记位图自身占用的页 */
-    uint32_t bitmap_start = (uint32_t)bitmap;
+    uint32_t bitmap_start = VIRT_TO_PHYS(bitmap);
     uint32_t bitmap_end = bitmap_start + BITMAP_SIZE;
     for (uint32_t addr = bitmap_start; addr < bitmap_end; addr += PAGE_SIZE) {
         uint32_t idx = addr >> PAGE_SHIFT;
@@ -96,16 +97,6 @@ void pmm_init(uint32_t multiboot_info_addr) {
         }
     }
     
-    /* 保留 0x08000000..0x10000000（128MB）：
-     * 这段物理地址无法通过恒等映射访问——虚拟同地址是 kmap 窗口。 */
-    for (uint32_t addr = 0x08000000; addr < 0x10000000; addr += PAGE_SIZE) {
-        uint32_t idx = addr >> PAGE_SHIFT;
-        if (bitmap_test(idx) == 0) {
-            bitmap_set(idx);
-            free_page_count--;
-        }
-    }
-
     kprintf("[PMM] Done. Free pages: %d\n", free_page_count);
 }
 

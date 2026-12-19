@@ -1,5 +1,6 @@
 #include <shm.h>
 #include <task.h>
+#include <memory_layout.h>
 #include <pmm.h>
 #include <heap.h>
 #include <errno.h>
@@ -50,8 +51,9 @@ static struct shm *shm_create(const char *name, uint32_t num_pages) {
             /* 页号数组本身可能超过一页（高分辨率全屏 shm），按大小分配。 */
             uint32_t arr_pages =
                 (num_pages * sizeof(uint32_t) + 0xFFF) / 0x1000;
-            s->pages = (uint32_t*)pmm_alloc_pages(arr_pages);
-            if (!s->pages) return NULL;
+            uint32_t pages_phys = pmm_alloc_pages(arr_pages);
+            if (!pages_phys) return NULL;
+            s->pages = (uint32_t*)PHYS_TO_VIRT(pages_phys);
             memset(s->pages, 0, arr_pages * 0x1000);
             s->used = 1;
             s->refcount = 0;
@@ -71,7 +73,7 @@ static void shm_destroy(struct shm *s) {
         if (s->pages[i]) pmm_free_page(s->pages[i]);
     }
     uint32_t arr_pages = (s->num_pages * sizeof(uint32_t) + 0xFFF) / 0x1000;
-    pmm_free_pages((uint32_t)s->pages, arr_pages);
+    if (s->pages) pmm_free_pages(VIRT_TO_PHYS(s->pages), arr_pages);
     s->pages = NULL;
     s->used = 0;
 }

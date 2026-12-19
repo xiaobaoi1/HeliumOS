@@ -1,4 +1,5 @@
 #include <kmap.h>
+#include <memory_layout.h>
 #include <vmm.h>
 #include <pmm.h>
 #include <printf.h>
@@ -59,13 +60,14 @@ void *kmap(uint32_t phys, uint32_t len) {
         uint32_t *ptable;
 
         if (*pde & PTE_PRESENT) {
-            ptable = (uint32_t*)(*pde & 0xFFFFF000);
+            ptable = (uint32_t*)PHYS_TO_VIRT(*pde & 0xFFFFF000);
         } else {
             uint32_t pt_phys = pmm_alloc_page();
             if (!pt_phys) return NULL;
-            ptable = (uint32_t*)pt_phys;
+            ptable = (uint32_t*)PHYS_TO_VIRT(pt_phys);
             for (int k = 0; k < 1024; k++) ptable[k] = 0;
             *pde = pt_phys | PTE_PRESENT | PTE_WRITE;
+            vmm_sync_kernel_pde(pde_idx);
         }
 
         ptable[pte_idx] = (p & 0xFFFFF000) | PTE_PRESENT | PTE_WRITE;
@@ -91,7 +93,7 @@ void kmap_free(void *virt, uint32_t len) {
         uint32_t pte_idx = (vv >> 12) & 0x3FF;
         uint32_t pde = page_directory[pde_idx];
         if (pde & PTE_PRESENT) {
-            uint32_t *ptable = (uint32_t*)(pde & 0xFFFFF000);
+            uint32_t *ptable = (uint32_t*)PHYS_TO_VIRT(pde & 0xFFFFF000);
             ptable[pte_idx] = 0;
             __asm__ volatile("invlpg (%0)" :: "r"(vv));
         }

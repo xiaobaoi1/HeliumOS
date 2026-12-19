@@ -1,5 +1,6 @@
 #include <elf.h>
 #include <fat32.h>
+#include <memory_layout.h>
 #include <pmm.h>
 #include <vmm.h>
 #include <printf.h>
@@ -82,7 +83,8 @@ uint32_t load_elf_from_disk(struct fat32_volume *vol, const char *path,
 
                 uint32_t phys = vmm_get_phys(pgd, virt_addr & ~0xFFF);
                 if (!phys) return 0;
-                memcpy((uint8_t*)(phys + page_offset), temp, read_size);
+                memcpy((uint8_t*)PHYS_TO_VIRT(phys) + page_offset,
+                       temp, read_size);
                 offset += read_size;
             }
 
@@ -99,7 +101,8 @@ uint32_t load_elf_from_disk(struct fat32_volume *vol, const char *path,
                     }
                     uint32_t page_end = page_start + 0x1000;
                     uint32_t chunk_end = (page_end < end) ? page_end : end;
-                    memset((uint8_t*)phys + (addr - page_start), 0, chunk_end - addr);
+                    memset((uint8_t*)PHYS_TO_VIRT(phys) + (addr - page_start),
+                           0, chunk_end - addr);
                     addr = chunk_end;
                 }
             }

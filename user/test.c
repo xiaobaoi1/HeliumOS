@@ -362,9 +362,17 @@ static void test_ptr_bounds(void) {
     check(fs_open((const char*)0x1000, FS_O_RDONLY) == EFAULT,
           "low ptr rejected");
 
+    /* NULL 路径 */
+    check(fs_open((const char*)0, FS_O_RDONLY) == EFAULT,
+          "NULL path rejected");
+
     /* 内核地址 */
     check(fs_open((const char*)0x00100000, FS_O_RDONLY) == EFAULT,
           "kernel ptr rejected");
+
+    /* 高半核内核地址 */
+    check(fs_open((const char*)0x80000000, FS_O_RDONLY) == EFAULT,
+          "high kernel ptr rejected");
 
     /* 合法路径仍能工作 */
     int fd = fs_open("SYS:/SYSTEM/BIN/SHELL", FS_O_RDONLY);

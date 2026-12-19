@@ -6,6 +6,7 @@
 %define PAGE_SIZE 4096
 ; 与 kernel/include/task.h 的 KERNEL_STACK_PAGES 保持一致（4 页 = 16KB）
 %define KERNEL_STACK_SIZE 16384
+%define KERNEL_BASE       0x80000000
 
 section .multiboot
 align 4
@@ -31,69 +32,94 @@ header_start:
     dd 8
 header_end:
 
-section .text
+; ====================================================================
+; 低端启动段：物理地址执行，建立高半核直接映射后跳到 _start_high
+; ====================================================================
+section .boot.text
 global _start
-extern kmain
-extern isr_handler
-extern irq_handler
-extern isr_syscall_handler
-extern tss_set_kernel_stack
 
 _start:
-    mov [magic_phys], eax
-    mov [addr_phys], ebx
+    mov [magic_phys - KERNEL_BASE], eax
+    mov [addr_phys - KERNEL_BASE], ebx
 
     mov esp, temp_stack_top
-
     cld
 
-    ; 拷贝 Multiboot2 info 到 bss（分页前，物理地址直接可访问）
-    ; GRUB 可能把 info 放在任意物理地址，拷贝后只访问 bss
+    ; 拷贝 Multiboot2 info 到高半核 bss 的低地址别名（分页前）
     mov esi, ebx
-    mov edi, mb_info_buf
+    mov edi, mb_info_buf - KERNEL_BASE
     mov ecx, [esi]              ; total_size（首字段）
     cmp ecx, 16384
     jbe .copy_ok
     mov ecx, 16384
 .copy_ok:
     rep movsb
-    mov [addr_phys], dword mb_info_buf
 
-    ; 清零 page_directory（4KB）
-    mov edi, page_directory
+    ; 清零 page_directory（通过低地址别名访问物理页）
+    mov edi, page_directory - KERNEL_BASE
     mov ecx, PAGE_SIZE / 4
     xor eax, eax
     rep stosd
 
-    ; PDE 0..31：恒等映射物理 0..128MB
-    mov edi, page_directory
-    mov eax, 0x83
-    mov ecx, 32
+    ; 临时低端恒等映射：物理 0..16MB -> 虚拟 0..16MB
+    mov edi, page_directory - KERNEL_BASE
+    mov eax, 0x83               ; P|W|PS
+    mov ecx, 4
 .fill_low:
     stosd
     add eax, 0x400000
     loop .fill_low
 
-    ; PDE 32..63：kmap 窗口（虚拟 0x08000000..0x10000000）
-    ; 内核运行时按需填 4KB 页表
-    ; PDE 64..255：未映射
+    ; 高半核直接映射：PDE 512..767，虚拟 0x80000000..0xBFFFFFFF -> 物理 0..1GB
+    mov edi, (page_directory - KERNEL_BASE) + 512*4
+    mov eax, 0x83
+    mov ecx, 256
+.fill_high:
+    stosd
+    add eax, 0x400000
+    loop .fill_high
 
     ; 打开 CR4.PSE
     mov eax, cr4
     or  eax, 0x10               ; PSE = bit 4
     mov cr4, eax
 
-    ; 开启分页
-    mov eax, page_directory
+    ; 开启分页：CR3 必须是物理地址
+    mov eax, page_directory - KERNEL_BASE
     mov cr3, eax
     mov eax, cr0
     or eax, 0x80000000
     mov cr0, eax
 
-    ; 设置正式栈
+    ; 跳到高半核入口
+    jmp _start_high
+
+; ====================================================================
+; 高半核主体
+; ====================================================================
+section .text
+global _start_high
+extern kmain
+extern isr_handler
+extern irq_handler
+extern isr_syscall_handler
+extern tss_set_kernel_stack
+
+_start_high:
     mov esp, stack_top
 
-    push dword [addr_phys]
+    ; 清除启动阶段的低端恒等映射（PDE 0..3）
+    mov edi, page_directory
+    xor eax, eax
+    mov [edi + 0], eax
+    mov [edi + 4], eax
+    mov [edi + 8], eax
+    mov [edi + 12], eax
+    mov eax, cr3
+    mov cr3, eax
+
+    ; 传递高半核虚拟地址的 multiboot info
+    push dword mb_info_buf
     push dword [magic_phys]
     call kmain
 
@@ -293,16 +319,18 @@ switch_to:
     mov eax, [esp + 24]          ; next
 
     ; 更新 TSS.esp0（在切栈前，用当前栈）
-    mov ecx, [eax + 16]          ; next->kernel_stack_phys
+    mov ecx, [eax + 16]          ; next->kernel_stack_phys（物理）
     add ecx, KERNEL_STACK_SIZE   ; 栈顶
+    add ecx, KERNEL_BASE         ; 转高半核虚拟地址
     push eax                     ; 保存 next
     push ecx                     ; 参数
     call tss_set_kernel_stack
     add esp, 4
     pop eax                      ; 恢复 next
 
-    ; 切 CR3
+    ; 切 CR3：pgd 是虚拟地址，CR3 需要物理地址
     mov ecx, [eax + 12]          ; next->pgd
+    sub ecx, KERNEL_BASE
     mov cr3, ecx
 
     ; 切到 next 的栈
@@ -350,16 +378,21 @@ irq_entry_table:
 global isr80
 
 ; ============================================================
-; BSS 段
+; 低端启动 BSS：物理地址执行阶段使用
+; ============================================================
+section .boot.bss
+align 16
+temp_stack_bottom:
+    resb 4096
+temp_stack_top:
+
+; ============================================================
+; 高半核 BSS
 ; ============================================================
 section .bss
 align 4096
 global page_directory
 page_directory:     resb 4096
-
-temp_stack_bottom:
-    resb 4096
-temp_stack_top:
 
 stack_bottom:
     resb 16384

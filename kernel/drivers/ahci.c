@@ -4,6 +4,7 @@
 #include <io.h>
 #include <kmap.h>
 #include <pmm.h>
+#include <memory_layout.h>
 #include <printf.h>
 #include <string.h>
 #include <stdint.h>
@@ -120,9 +121,9 @@ static int ahci_port_attach(int p) {
         if (dma) pmm_free_pages(dma, dma_pages);
         return 0;
     }
-    memset((void*)clb, 0, 4096);
-    memset((void*)fb,  0, 4096);
-    memset((void*)ct,  0, 4096);
+    memset(PHYS_TO_VIRT(clb), 0, 4096);
+    memset(PHYS_TO_VIRT(fb),  0, 4096);
+    memset(PHYS_TO_VIRT(ct),  0, 4096);
 
     g_ports[p].clb_phys = clb;
     g_ports[p].fb_phys  = fb;
@@ -260,8 +261,10 @@ int ahci_get_port(int idx) {
 static int ahci_issue(uint8_t port, int write, uint32_t lba,
                       uint32_t count, uint32_t dma_phys) {
     struct ahci_port_state *ap = &g_ports[port];
-    struct ahci_cmd_header *cl = (struct ahci_cmd_header*)ap->clb_phys;
-    struct ahci_cmd_table  *ct = (struct ahci_cmd_table*)ap->ct_phys;
+    struct ahci_cmd_header *cl =
+        (struct ahci_cmd_header*)PHYS_TO_VIRT(ap->clb_phys);
+    struct ahci_cmd_table  *ct =
+        (struct ahci_cmd_table*)PHYS_TO_VIRT(ap->ct_phys);
 
     memset(&cl[0], 0, sizeof(cl[0]));
     memset(ct, 0, sizeof(*ct));
@@ -316,7 +319,7 @@ int ahci_read_sectors(uint8_t port, uint32_t lba, uint32_t count,
     if (count == 0 || count > AHCI_DMA_BUF_SIZE / 512) return -1;
     uint32_t dma = g_ports[port].dma_phys;
     if (ahci_issue(port, 0, lba, count, dma) < 0) return -1;
-    memcpy(buffer, (void*)dma, count * 512);
+    memcpy(buffer, PHYS_TO_VIRT(dma), count * 512);
     return 0;
 }
 
@@ -325,6 +328,6 @@ int ahci_write_sectors(uint8_t port, uint32_t lba, uint32_t count,
     if (!g_ready || port >= AHCI_MAX_PORTS || !g_ports[port].present) return -1;
     if (count == 0 || count > AHCI_DMA_BUF_SIZE / 512) return -1;
     uint32_t dma = g_ports[port].dma_phys;
-    memcpy((void*)dma, buffer, count * 512);
+    memcpy(PHYS_TO_VIRT(dma), buffer, count * 512);
     return ahci_issue(port, 1, lba, count, dma);
 }

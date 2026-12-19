@@ -1,10 +1,11 @@
 #include <screen.h>
+#include <memory_layout.h>
 #include <io.h>
 #include <stddef.h>
 #include <device.h>
 #include <errno.h>
 
-#define VGA_MEMORY   ((uint16_t*)0xB8000)
+#define VGA_MEMORY   ((uint16_t*)PHYS_TO_VIRT(0xB8000u))
 
 #define VGA_CTRL_REG   0x3D4
 #define VGA_DATA_REG   0x3D5

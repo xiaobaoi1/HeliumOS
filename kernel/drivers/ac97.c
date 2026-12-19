@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <errno.h>
 #include <pmm.h>
+#include <kmap.h>
+#include <memory_layout.h>
 #include <scheduler.h>
 #include <uaccess.h>
 #include <string.h>
@@ -270,10 +272,10 @@ int audio_play_wav(uint32_t user_buffer, uint32_t length) {
                 left = wav_u16(input + in_pos);
                 right = channels == 1 ? left : wav_u16(input + in_pos + 2);
             }
-            ((uint8_t*)dma_phys)[out_pos++] = (uint8_t)left;
-            ((uint8_t*)dma_phys)[out_pos++] = (uint8_t)(left >> 8);
-            ((uint8_t*)dma_phys)[out_pos++] = (uint8_t)right;
-            ((uint8_t*)dma_phys)[out_pos++] = (uint8_t)(right >> 8);
+            ((uint8_t*)PHYS_TO_VIRT(dma_phys))[out_pos++] = (uint8_t)left;
+            ((uint8_t*)PHYS_TO_VIRT(dma_phys))[out_pos++] = (uint8_t)(left >> 8);
+            ((uint8_t*)PHYS_TO_VIRT(dma_phys))[out_pos++] = (uint8_t)right;
+            ((uint8_t*)PHYS_TO_VIRT(dma_phys))[out_pos++] = (uint8_t)(right >> 8);
             in_pos += block_align;
         }
         input_offset += batch;
@@ -281,7 +283,8 @@ int audio_play_wav(uint32_t user_buffer, uint32_t length) {
     }
 
     {
-        struct ac97_bdl_entry *bdl = (struct ac97_bdl_entry*)bdl_phys;
+        struct ac97_bdl_entry *bdl =
+            (struct ac97_bdl_entry*)PHYS_TO_VIRT(bdl_phys);
         uint32_t remaining = pcm_bytes;
         uint32_t address = dma_phys;
         uint32_t entries = 0;
@@ -381,14 +384,18 @@ int audio_init(void) {
         if (hda) {
             uint32_t bar = hda->bar[0];
             uint32_t phys = PCI_BAR_MEM_ADDR(bar);
-            if (!(bar & 1) && pci_bar_accessible(phys)) {
-                volatile uint32_t *mmio = (volatile uint32_t*)phys;
-                uint16_t gcap = (uint16_t)(mmio[0] & 0xFFFF);
-                uint16_t states = (uint16_t)(mmio[2] & 0xFFFF);
-                kprintf("[AUDIO] HDA loaded: vendor=%04x device=%04x "
-                        "gcap=%04x codecs=%04x\n",
-                        hda->vendor_id, hda->device_id, gcap, states);
-                return 0;
+            if (!(bar & 1) && phys != 0) {
+                volatile uint32_t *mmio =
+                    (volatile uint32_t*)kmap(phys, 0x1000);
+                if (mmio) {
+                    uint16_t gcap = (uint16_t)(mmio[0] & 0xFFFF);
+                    uint16_t states = (uint16_t)(mmio[2] & 0xFFFF);
+                    kmap_free((void*)mmio, 0x1000);
+                    kprintf("[AUDIO] HDA loaded: vendor=%04x device=%04x "
+                            "gcap=%04x codecs=%04x\n",
+                            hda->vendor_id, hda->device_id, gcap, states);
+                    return 0;
+                }
             }
             kprintf("[AUDIO] HDA found but MMIO unavailable\n");
             return -1;

@@ -1,4 +1,5 @@
 #include <vmm.h>
+#include <memory_layout.h>
 #include <pmm.h>
 #include <printf.h>
 #include <stddef.h>
@@ -10,51 +11,57 @@
 extern uint32_t page_directory[1024];
 
 void vmm_init(void) {
-    /* 恒等映射由 start.asm 用 PSE 4MB 大页建立，覆盖 0..128MB。
-     * 这里只补上递归映射，方便内核代码通过 0xFFC00000 访问页表。 */
-    uint32_t pd_phys = (uint32_t)page_directory;
+    /* 高半核启动阶段已经由 start.asm 建立 0x80000000 直接映射。
+     * 这里补上递归页表映射，方便内核代码通过 0xFFC00000 访问页表。 */
+    uint32_t pd_phys = VIRT_TO_PHYS(page_directory);
 
     page_directory[1023] = pd_phys | PTE_PRESENT | PTE_WRITE;
 
     /* 刷新 TLB */
     __asm__ volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" :: "a"(pd_phys));
 
-    kprintf("[VMM] Identity: 0..128MB. Kmap window: 0x8000000..0x10000000.\n");
-    kprintf("[VMM] User space starts at 0x40000000.\n");
+    kprintf("[VMM] Direct map: 0x80000000..0xBFFFFFFF. Kmap: 0xC0000000..0xE0000000.\n");
+    kprintf("[VMM] User space: 0x40000000..0x7FFFFFFF.\n");
 }
 
 /* 创建用户进程页目录 */
 uint32_t *vmm_create_process_page_directory(void) {
     /* 1. 分配一个物理页作为新页目录 */
-    uint32_t *new_pgd = (uint32_t*)pmm_alloc_page();
-    if (!new_pgd) {
+    uint32_t new_pgd_phys = pmm_alloc_page();
+    if (!new_pgd_phys) {
         kprintf("[VMM] ERROR: Failed to allocate page directory for process.\n");
         return NULL;
     }
+    uint32_t *new_pgd = (uint32_t*)PHYS_TO_VIRT(new_pgd_phys);
 
-    /* 2. 复制内核的前 256 项（低 1GB 映射） */
-    uint32_t *kernel_pgd = (uint32_t*)page_directory;
-    for (int i = 0; i < KERNEL_PDE_COUNT; i++) {
-        new_pgd[i] = kernel_pgd[i];
-    }
-
-    /* 3. 清空用户空间部分（256~1023 项） */
-    for (int i = KERNEL_PDE_COUNT; i < 1024; i++) {
+    /* 2. 清空用户 PDE（0..511） */
+    for (int i = 0; i < KERNEL_PDE_START; i++) {
         new_pgd[i] = 0;
     }
 
+    /* 3. 复制内核 PDE（512..1023：直接映射、kmap、递归页表） */
+    uint32_t *kernel_pgd = page_directory;
+    for (int i = KERNEL_PDE_START; i < 1024; i++) {
+        new_pgd[i] = kernel_pgd[i];
+    }
+
+    /* 4. 递归 PDE 必须指向本进程页目录自身，而不是内核页目录 */
+    new_pgd[1023] = new_pgd_phys | PTE_PRESENT | PTE_WRITE;
+
     #ifdef DEBUG_VMM
-    kprintf("[VMM] New process page directory created at physical %p.\n", (uint32_t)new_pgd);
+    kprintf("[VMM] New process page directory created at %p.\n", new_pgd);
     #endif
     return new_pgd;
 }
 
-/* 映射用户空间虚拟地址到物理地址（仅用于高 3GB 区域） */
+/* 映射用户空间虚拟地址到物理地址（仅允许 USER_SPACE_START..USER_SPACE_END） */
 void vmm_map_user_page(uint32_t *pgd, uint32_t virt, uint32_t phys, uint32_t flags) {
-    if (virt < USER_SPACE_START) {
-        kprintf("[VMM] WARNING: Trying to map kernel space in user page directory.\n");
+    if (!pgd) return;
+    if (virt < USER_SPACE_START || virt > USER_SPACE_END) {
+        kprintf("[VMM] WARNING: Trying to map non-user address 0x%x.\n", virt);
         return;
     }
+    flags |= PTE_USER;
 
     uint32_t pde_idx = virt >> 22;          /* 高 10 位 */
     uint32_t pte_idx = (virt >> 12) & 0x3FF; /* 中间 10 位 */
@@ -66,7 +73,7 @@ void vmm_map_user_page(uint32_t *pgd, uint32_t virt, uint32_t phys, uint32_t fla
     if (*pde & PTE_PRESENT) {
         /* 页表已存在，获取其物理地址 */
         uint32_t ptable_phys = *pde & 0xFFFFF000;
-        ptable = (uint32_t*)ptable_phys;   /* 因为内核是平坦映射，物理地址可直接访问 */
+        ptable = (uint32_t*)PHYS_TO_VIRT(ptable_phys);
     } else {
         /* 分配一个新的页表 */
         uint32_t ptable_phys = pmm_alloc_page();
@@ -74,8 +81,8 @@ void vmm_map_user_page(uint32_t *pgd, uint32_t virt, uint32_t phys, uint32_t fla
             kprintf("[VMM] ERROR: Failed to allocate page table.\n");
             return;
         }
-        /* 清零页表（物理地址直接访问） */
-        uint32_t *ptable_virt = (uint32_t*)ptable_phys;
+        /* 清零页表 */
+        uint32_t *ptable_virt = (uint32_t*)PHYS_TO_VIRT(ptable_phys);
         for (int i = 0; i < 1024; i++) {
             ptable_virt[i] = 0;
         }
@@ -108,18 +115,20 @@ void vmm_map_user_page(uint32_t *pgd, uint32_t virt, uint32_t phys, uint32_t fla
 
 // 在 vmm.c 中添加：
 void vmm_unmap_user_page(uint32_t *pgd, uint32_t virt) {
-    if (virt < USER_SPACE_START) return;
+    if (!pgd) return;
+    if (virt < USER_SPACE_START || virt > USER_SPACE_END) return;
     uint32_t pde_idx = virt >> 22;
     uint32_t pte_idx = (virt >> 12) & 0x3FF;
     uint32_t pde = pgd[pde_idx];
     if (!(pde & PTE_PRESENT)) return;
-    uint32_t *ptable = (uint32_t*)(pde & 0xFFFFF000);
+    uint32_t *ptable = (uint32_t*)PHYS_TO_VIRT(pde & 0xFFFFF000);
     if (!(ptable[pte_idx] & PTE_PRESENT)) return;
     ptable[pte_idx] = 0;  // 清除页表项
     __asm__ volatile("invlpg (%0)" :: "r"(virt)); // 刷新 TLB
 }
 
 uint32_t vmm_get_phys(uint32_t *pgd, uint32_t virt) {
+    if (!pgd || virt < USER_SPACE_START || virt > USER_SPACE_END) return 0;
     uint32_t pde_idx = virt >> 22;
     uint32_t pte_idx = (virt >> 12) & 0x3FF;
 
@@ -128,7 +137,7 @@ uint32_t vmm_get_phys(uint32_t *pgd, uint32_t virt) {
         return 0;
     }
 
-    uint32_t *ptable = (uint32_t*)(pde & 0xFFFFF000);  // 物理地址直接访问（平坦映射）
+    uint32_t *ptable = (uint32_t*)PHYS_TO_VIRT(pde & 0xFFFFF000);
     uint32_t pte = ptable[pte_idx];
     if (!(pte & PTE_PRESENT)) {
         return 0;
@@ -163,6 +172,18 @@ static struct vmm_as *as_alloc(uint32_t *pgd, struct vma *vma, int refs) {
         return &g_as[i];
     }
     return NULL;
+}
+
+/* kmap 窗口是内核高半核共享区域；如果进程创建后才新建 kmap PDE，
+ * 需要同步到已存在的进程页目录。 */
+void vmm_sync_kernel_pde(uint32_t pde_idx) {
+    if (pde_idx >= 1024) return;
+    uint32_t value = page_directory[pde_idx];
+    for (int i = 0; i < VMM_AS_MAX; i++) {
+        if (!g_as[i].used || !g_as[i].pgd) continue;
+        if (g_as[i].pgd == page_directory) continue;
+        g_as[i].pgd[pde_idx] = value;
+    }
 }
 
 void vmm_as_register(uint32_t *pgd, struct vma *vma) {
@@ -208,11 +229,10 @@ uint32_t vmm_count_user_pages(uint32_t *pgd) {
     if (!pgd) return 0;
 
     uint32_t count = 0;
-    uint32_t pde_limit = pgd == page_directory ? 1023 : 1024;
-    for (uint32_t i = KERNEL_PDE_COUNT; i < pde_limit; i++) {
+    for (uint32_t i = 0; i < USER_PDE_COUNT; i++) {
         if (!(pgd[i] & PTE_PRESENT)) continue;
 
-        uint32_t *ptable = (uint32_t*)(pgd[i] & 0xFFFFF000);
+        uint32_t *ptable = (uint32_t*)PHYS_TO_VIRT(pgd[i] & 0xFFFFF000);
         for (uint32_t j = 0; j < 1024; j++) {
             if ((ptable[j] & (PTE_PRESENT | PTE_USER)) ==
                 (PTE_PRESENT | PTE_USER))
@@ -233,10 +253,10 @@ static int page_is_shared(struct vma *vma_list, uint32_t page) {
 
 void vmm_free_process_address_space(uint32_t *pgd, struct vma *vma_list) {
     if (!pgd) return;
-    for (int i = KERNEL_PDE_COUNT; i < 1024; i++) {
+    for (int i = 0; i < USER_PDE_COUNT; i++) {
         if (pgd[i] & PTE_PRESENT) {
             uint32_t pt_phys = pgd[i] & 0xFFFFF000;
-            uint32_t *pt = (uint32_t*)pt_phys;
+            uint32_t *pt = (uint32_t*)PHYS_TO_VIRT(pt_phys);
             for (int j = 0; j < 1024; j++) {
                 if (!(pt[j] & PTE_PRESENT)) continue;
                 uint32_t page = (uint32_t)i * 0x400000u + (uint32_t)j * 0x1000u;
@@ -246,5 +266,5 @@ void vmm_free_process_address_space(uint32_t *pgd, struct vma *vma_list) {
             pmm_free_page(pt_phys);
         }
     }
-    pmm_free_page((uint32_t)pgd);
+    pmm_free_page(VIRT_TO_PHYS(pgd));
 }
