@@ -1,9 +1,10 @@
 #include <display.h>
+#include <memory_layout.h>
 #include <screen.h>
 #include <io.h>
 #include <stdint.h>
 
-#define VGA_MEM        ((uint16_t*)0xB8000)
+#define VGA_MEM        ((uint16_t*)PHYS_TO_VIRT(0xB8000u))
 #define VGA_CRTC_INDEX 0x3D4
 #define VGA_CRTC_DATA  0x3D5
 #define VGA_CURSOR_HI  0x0E

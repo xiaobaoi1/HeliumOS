@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <errno.h>
 #include <pmm.h>
+#include <memory_layout.h>
 #include <scheduler.h>
 #include <uaccess.h>
 #include <string.h>
@@ -270,10 +271,10 @@ int audio_play_wav(uint32_t user_buffer, uint32_t length) {
                 left = wav_u16(input + in_pos);
                 right = channels == 1 ? left : wav_u16(input + in_pos + 2);
             }
-            ((uint8_t*)dma_phys)[out_pos++] = (uint8_t)left;
-            ((uint8_t*)dma_phys)[out_pos++] = (uint8_t)(left >> 8);
-            ((uint8_t*)dma_phys)[out_pos++] = (uint8_t)right;
-            ((uint8_t*)dma_phys)[out_pos++] = (uint8_t)(right >> 8);
+            ((uint8_t*)PHYS_TO_VIRT(dma_phys))[out_pos++] = (uint8_t)left;
+            ((uint8_t*)PHYS_TO_VIRT(dma_phys))[out_pos++] = (uint8_t)(left >> 8);
+            ((uint8_t*)PHYS_TO_VIRT(dma_phys))[out_pos++] = (uint8_t)right;
+            ((uint8_t*)PHYS_TO_VIRT(dma_phys))[out_pos++] = (uint8_t)(right >> 8);
             in_pos += block_align;
         }
         input_offset += batch;
@@ -281,7 +282,8 @@ int audio_play_wav(uint32_t user_buffer, uint32_t length) {
     }
 
     {
-        struct ac97_bdl_entry *bdl = (struct ac97_bdl_entry*)bdl_phys;
+        struct ac97_bdl_entry *bdl =
+            (struct ac97_bdl_entry*)PHYS_TO_VIRT(bdl_phys);
         uint32_t remaining = pcm_bytes;
         uint32_t address = dma_phys;
         uint32_t entries = 0;

@@ -1,4 +1,5 @@
 #include <heap.h>
+#include <memory_layout.h>
 #include <pmm.h>
 #include <printf.h>
 #include <string.h>
@@ -68,11 +69,11 @@ static struct slab *slab_create(uint32_t obj_size) {
     uint32_t phys = pmm_alloc_page();
     if (!phys) return NULL;
 
-    struct slab *s = (struct slab*)phys;
+    struct slab *s = (struct slab*)PHYS_TO_VIRT(phys);
     uint32_t header_size = sizeof(struct slab);
 
-    /* 数据区（物理地址=虚拟地址，恒等映射） */
-    uint8_t *data = (uint8_t*)phys + header_size;
+    /* 数据区（内核直接映射虚拟地址） */
+    uint8_t *data = (uint8_t*)s + header_size;
     uint32_t avail = 4096 - header_size;
 
     s->next = NULL;
@@ -113,12 +114,12 @@ void *kmalloc(size_t size) {
         uint32_t phys = pmm_alloc_pages(pages);
         if (!phys) return NULL;
         
-        struct large_header *h = (struct large_header*)phys;
+        struct large_header *h = (struct large_header*)PHYS_TO_VIRT(phys);
         h->magic1 = LARGE_MAGIC1;
         h->magic2 = LARGE_MAGIC2;
         h->pages  = pages;
         h->size   = (uint32_t)size;
-        return (void*)(phys + sizeof(struct large_header));
+        return (void*)((uint8_t*)h + sizeof(struct large_header));
     }
 
     /* 小对象：slab 路径 */
@@ -165,8 +166,8 @@ void *kzalloc(size_t size) {
 void kfree(void *ptr) {
     if (!ptr) return;
 
-    uint32_t phys = (uint32_t)ptr;
-    uint32_t page = phys & ~0xFFF;
+    uint32_t page_phys = VIRT_TO_PHYS(ptr) & ~0xFFFu;
+    uint8_t *page = (uint8_t*)PHYS_TO_VIRT(page_phys);
 
     /* 大对象识别：读页头双 magic */
     struct large_header *h = (struct large_header*)page;
@@ -175,7 +176,7 @@ void kfree(void *ptr) {
         h->magic1 = 0;
         h->magic2 = 0;
         /* 释放连续的多页 */
-        pmm_free_pages(page, pages);
+        pmm_free_pages(page_phys, pages);
         return;
     }
 

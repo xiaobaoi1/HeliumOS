@@ -2,6 +2,7 @@
 #include <pci.h>
 #include <io.h>
 #include <pmm.h>
+#include <memory_layout.h>
 #include <printf.h>
 #include <string.h>
 #include <stdint.h>
@@ -59,8 +60,8 @@ int ata_bmide_init(void) {
             kprintf("[BMIDE] ch%d alloc failed\n", ch);
             return -1;
         }
-        memset((void*)prdt, 0, 4096);
-        memset((void*)dma,  0, BMIDE_DMA_PAGES * 4096);
+        memset(PHYS_TO_VIRT(prdt), 0, 4096);
+        memset(PHYS_TO_VIRT(dma),  0, BMIDE_DMA_PAGES * 4096);
         g_prdt_phys[ch] = prdt;
         g_dma_phys[ch]  = dma;
     }
@@ -179,7 +180,8 @@ int ata_bmide_read_sectors(const struct ata_device *dev, uint32_t lba,
         uint32_t chunk = count - done;
         if (chunk > BMIDE_MAX_SECTORS) chunk = BMIDE_MAX_SECTORS;
 
-        struct ata_prd *prd = (struct ata_prd*)g_prdt_phys[ch];
+        struct ata_prd *prd =
+            (struct ata_prd*)PHYS_TO_VIRT(g_prdt_phys[ch]);
         prd->phys  = g_dma_phys[ch] | 0x1;     /* EOT 在 bit 0 */
         prd->count = (uint16_t)(chunk * 512 - 1);
         prd->flags = 0;
@@ -188,7 +190,8 @@ int ata_bmide_read_sectors(const struct ata_device *dev, uint32_t lba,
             g_dma_fail_count[ch]++;
             return -1;
         }
-        memcpy(buffer + done * 512, (void*)g_dma_phys[ch], chunk * 512);
+        memcpy(buffer + done * 512, PHYS_TO_VIRT(g_dma_phys[ch]),
+               chunk * 512);
         done += chunk;
     }
     g_dma_fail_count[ch] = 0;
@@ -206,9 +209,11 @@ int ata_bmide_write_sectors(const struct ata_device *dev, uint32_t lba,
         uint32_t chunk = count - done;
         if (chunk > BMIDE_MAX_SECTORS) chunk = BMIDE_MAX_SECTORS;
 
-        memcpy((void*)g_dma_phys[ch], buffer + done * 512, chunk * 512);
+        memcpy(PHYS_TO_VIRT(g_dma_phys[ch]), buffer + done * 512,
+               chunk * 512);
 
-        struct ata_prd *prd = (struct ata_prd*)g_prdt_phys[ch];
+        struct ata_prd *prd =
+            (struct ata_prd*)PHYS_TO_VIRT(g_prdt_phys[ch]);
         prd->phys  = g_dma_phys[ch] | 0x1;     /* EOT 在 bit 0 */
         prd->count = (uint16_t)(chunk * 512 - 1);
         prd->flags = 0;                        /* reserved 必须 0 */

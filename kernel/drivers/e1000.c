@@ -4,6 +4,7 @@
 #include <io.h>
 #include <kmap.h>
 #include <pmm.h>
+#include <memory_layout.h>
 #include <irq.h>
 #include <printf.h>
 #include <string.h>
@@ -246,14 +247,14 @@ void e1000_init(void) {
     /* 分配 RX 环 */
     g_rx_ring_phys = pmm_alloc_pages(1);
     if (!g_rx_ring_phys) { kprintf("[E1000] rx ring alloc failed\n"); return; }
-    g_rx_ring = (struct e1000_rx_desc*)g_rx_ring_phys;
+    g_rx_ring = (struct e1000_rx_desc*)PHYS_TO_VIRT(g_rx_ring_phys);
     memset(g_rx_ring, 0, sizeof(struct e1000_rx_desc) * E1000_NUM_RX);
 
     for (int i = 0; i < E1000_NUM_RX; i++) {
         uint32_t phys = pmm_alloc_pages(1);
         if (!phys) { kprintf("[E1000] rx buf alloc failed\n"); return; }
         g_rx_buf_phys[i] = phys;
-        g_rx_buf[i] = (uint8_t*)phys;
+        g_rx_buf[i] = (uint8_t*)PHYS_TO_VIRT(phys);
         g_rx_ring[i].buffer_addr = phys;
         g_rx_ring[i].status = 0;
     }
@@ -261,14 +262,14 @@ void e1000_init(void) {
     /* 分配 TX 环 */
     g_tx_ring_phys = pmm_alloc_pages(1);
     if (!g_tx_ring_phys) { kprintf("[E1000] tx ring alloc failed\n"); return; }
-    g_tx_ring = (struct e1000_tx_desc*)g_tx_ring_phys;
+    g_tx_ring = (struct e1000_tx_desc*)PHYS_TO_VIRT(g_tx_ring_phys);
     memset(g_tx_ring, 0, sizeof(struct e1000_tx_desc) * E1000_NUM_TX);
 
     for (int i = 0; i < E1000_NUM_TX; i++) {
         uint32_t phys = pmm_alloc_pages(1);
         if (!phys) { kprintf("[E1000] tx buf alloc failed\n"); return; }
         g_tx_buf_phys[i] = phys;
-        g_tx_buf[i] = (uint8_t*)phys;
+        g_tx_buf[i] = (uint8_t*)PHYS_TO_VIRT(phys);
         g_tx_ring[i].buffer_addr = phys;
         g_tx_ring[i].status = TX_STATUS_DD;
     }

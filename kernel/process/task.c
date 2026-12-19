@@ -1,4 +1,5 @@
 #include <task.h>
+#include <memory_layout.h>
 #include <pmm.h>
 #include <vmm.h>
 #include <tss.h>
@@ -85,7 +86,7 @@ static int write_to_child_stack(uint32_t *pgd, uint32_t u_virt,
         uint32_t off = u_virt & 0xFFF;
         uint32_t n = 0x1000 - off;
         if (n > len) n = len;
-        memcpy((void*)(phys + off), src, n);
+        memcpy((uint8_t*)PHYS_TO_VIRT(phys) + off, src, n);
         u_virt += n;
         src += n;
         len -= n;
@@ -101,7 +102,7 @@ static void write_u32_to_child(uint32_t *pgd, uint32_t u_virt, uint32_t val) {
     }
     uint32_t phys = vmm_get_phys(pgd, u_virt & ~0xFFF);
     if (!phys) return;
-    *(uint32_t*)(phys + (u_virt & 0xFFF)) = val;
+    *(uint32_t*)((uint8_t*)PHYS_TO_VIRT(phys) + (u_virt & 0xFFF)) = val;
 }
 
 /* ---------- 阻塞与唤醒 ---------- */
@@ -291,23 +292,24 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
                          const struct task_cred *cred,
                          uint32_t session_id, struct login_token *token) {
     /* 1. 分配所有物理资源，任何一步失败都回滚 */
-    struct task *task = (struct task*)pmm_alloc_page();
-    if (!task) {
+    uint32_t task_phys = pmm_alloc_page();
+    if (!task_phys) {
         kprintf("[TASK] ERROR: Failed to allocate PCB.\n");
         return NULL;
     }
+    struct task *task = (struct task*)PHYS_TO_VIRT(task_phys);
     memset(task, 0, PAGE_SIZE);
 
     uint32_t kernel_stack = pmm_alloc_pages(KERNEL_STACK_PAGES);
     if (!kernel_stack) {
-        pmm_free_page((uint32_t)task);
+        pmm_free_page(task_phys);
         return NULL;
     }
 
     uint32_t stack_low = pmm_alloc_page();
     if (!stack_low) {
         pmm_free_pages(kernel_stack, KERNEL_STACK_PAGES);
-        pmm_free_page((uint32_t)task);
+        pmm_free_page(task_phys);
         return NULL;
     }
 
@@ -315,7 +317,7 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
     if (!stack_high) {
         pmm_free_page(stack_low);
         pmm_free_pages(kernel_stack, KERNEL_STACK_PAGES);
-        pmm_free_page((uint32_t)task);
+        pmm_free_page(task_phys);
         return NULL;
     }
 
@@ -326,7 +328,7 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
         pmm_free_page(stack_high);
         pmm_free_page(stack_low);
         pmm_free_pages(kernel_stack, KERNEL_STACK_PAGES);
-        pmm_free_page((uint32_t)task);
+        pmm_free_page(task_phys);
         return NULL;
     }
     task->pid = new_pid;
@@ -418,7 +420,7 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
             pmm_free_page(stack_low);
             pmm_free_pages(kernel_stack, KERNEL_STACK_PAGES);
             proc_unregister(task);
-            pmm_free_page((uint32_t)task);
+            pmm_free_page(task_phys);
             return NULL;
         }
     }
@@ -575,7 +577,8 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
 
 
     /* 10. 构造内核栈（iret 帧的 user esp 指向 argc 位置） */
-    uint32_t *sp = (uint32_t*)(task->kernel_stack_phys + KERNEL_STACK_SIZE);
+    uint32_t *sp = (uint32_t*)((uint8_t*)PHYS_TO_VIRT(task->kernel_stack_phys)
+                               + KERNEL_STACK_SIZE);
 
     /* iret 帧 */
     *(--sp) = 0x23;                    /* ss */
@@ -635,16 +638,17 @@ struct task *task_create_thread(uint32_t entry, uint32_t user_stack,
     struct task *parent = get_current_task();
     if (!parent || !entry || user_stack < 0x1000) return NULL;
 
-    struct task *t = (struct task*)pmm_alloc_page();
-    if (!t) return NULL;
+    uint32_t t_phys = pmm_alloc_page();
+    if (!t_phys) return NULL;
+    struct task *t = (struct task*)PHYS_TO_VIRT(t_phys);
     uint32_t ks = pmm_alloc_pages(KERNEL_STACK_PAGES);
-    if (!ks) { pmm_free_page((uint32_t)t); return NULL; }
+    if (!ks) { pmm_free_page(t_phys); return NULL; }
     memset(t, 0, PAGE_SIZE);
 
     uint32_t pid = alloc_pid();
     if (!pid) {
         pmm_free_pages(ks, KERNEL_STACK_PAGES);
-        pmm_free_page((uint32_t)t);
+        pmm_free_page(t_phys);
         return NULL;
     }
 
@@ -653,10 +657,10 @@ struct task *task_create_thread(uint32_t entry, uint32_t user_stack,
     uint32_t phys = vmm_get_phys(parent->pgd, usp & 0xFFFFF000u);
     if (!phys) {
         pmm_free_pages(ks, KERNEL_STACK_PAGES);
-        pmm_free_page((uint32_t)t);
+        pmm_free_page(t_phys);
         return NULL;
     }
-    uint32_t *slot = (uint32_t*)(phys + (usp & 0xFFFu));
+    uint32_t *slot = (uint32_t*)((uint8_t*)PHYS_TO_VIRT(phys) + (usp & 0xFFFu));
     slot[0] = 0;
     slot[1] = arg;
 
@@ -695,12 +699,12 @@ struct task *task_create_thread(uint32_t entry, uint32_t user_stack,
 
     if (vmm_as_ref(parent->pgd) < 0) {
         pmm_free_pages(ks, KERNEL_STACK_PAGES);
-        pmm_free_page((uint32_t)t);
+        pmm_free_page(t_phys);
         return NULL;
     }
     proc_register(t);
 
-    uint32_t *sp = (uint32_t*)(ks + KERNEL_STACK_SIZE);
+    uint32_t *sp = (uint32_t*)((uint8_t*)PHYS_TO_VIRT(ks) + KERNEL_STACK_SIZE);
     *(--sp) = 0x23;
     *(--sp) = usp;
     *(--sp) = 0x202;

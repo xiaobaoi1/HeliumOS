@@ -1,4 +1,5 @@
 #include <file_map.h>
+#include <memory_layout.h>
 #include <pmm.h>
 #include <heap.h>
 #include <fat32.h>
@@ -97,7 +98,7 @@ uint32_t file_map_get_page(struct file_mapping *fm, uint32_t page_idx) {
     /* 缺页：分配物理页并从磁盘读取 */
     uint32_t phys = pmm_alloc_page();
     if (!phys) return 0;
-    memset((void*)phys, 0, 4096);
+    memset(PHYS_TO_VIRT(phys), 0, 4096);
 
     uint32_t offset = page_idx * 4096;
     uint32_t read_sz = 4096;
@@ -124,7 +125,8 @@ uint32_t file_map_get_page(struct file_mapping *fm, uint32_t page_idx) {
             }
         }
 
-        fat32_read_file(fvol, &temp_f, (uint8_t*)phys, offset, read_sz);
+        fat32_read_file(fvol, &temp_f, (uint8_t*)PHYS_TO_VIRT(phys),
+                        offset, read_sz);
     }
 
     fm->pages[page_idx] = phys;

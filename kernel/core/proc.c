@@ -1,4 +1,5 @@
 #include <proc.h>
+#include <memory_layout.h>
 #include <task.h>
 #include <pmm.h>
 #include <vmm.h>
@@ -125,7 +126,7 @@ void proc_free_pcb(struct task *t) {
     proc_unregister(t);
 
     /* 释放 PCB */
-    pmm_free_page((uint32_t)t);
+    pmm_free_page(VIRT_TO_PHYS(t));
 }
 /* 在 irq_handler 里调用（时钟 tick 开头），此时 CPU 已在新进程的栈上 */
 void proc_reap_graveyard(void) {

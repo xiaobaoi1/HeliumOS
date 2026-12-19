@@ -1,4 +1,5 @@
 #include <panic.h>
+#include <memory_layout.h>
 #include <printf.h>
 #include <font.h>
 #include <fb.h>
@@ -303,7 +304,7 @@ static int pr_try_fb(void) {
 
 static int pr_try_vga(void) {
     g_pr.backend = 1;
-    g_pr.vga = (volatile uint16_t*)0xB8000;
+    g_pr.vga = (volatile uint16_t*)PHYS_TO_VIRT(0xB8000u);
     g_pr.cols = 80;
     g_pr.rows = 25;
     g_pr.cur_x = 0;

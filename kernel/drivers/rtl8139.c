@@ -3,6 +3,7 @@
 #include <pci.h>
 #include <io.h>
 #include <pmm.h>
+#include <memory_layout.h>
 #include <irq.h>
 #include <printf.h>
 #include <string.h>
@@ -173,7 +174,7 @@ void rtl8139_init(void) {
         kprintf("[RTL8139] Failed to alloc rx buffer\n");
         return;
     }
-    g_rx_buf = (uint8_t*)g_rx_buf_phys;
+    g_rx_buf = (uint8_t*)PHYS_TO_VIRT(g_rx_buf_phys);
     memset(g_rx_buf, 0, RX_BUF_SIZE);
 
     /* 分配 4 个发送缓冲（各一页） */
@@ -183,7 +184,7 @@ void rtl8139_init(void) {
             kprintf("[RTL8139] Failed to alloc tx buffer %d\n", i);
             return;
         }
-        g_tx_buf[i] = (uint8_t*)g_tx_buf_phys[i];
+        g_tx_buf[i] = (uint8_t*)PHYS_TO_VIRT(g_tx_buf_phys[i]);
     }
 
     outl(g_io + REG_RBSTART, g_rx_buf_phys);

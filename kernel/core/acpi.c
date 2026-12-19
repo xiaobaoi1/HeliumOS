@@ -1,4 +1,5 @@
 #include <acpi.h>
+#include <memory_layout.h>
 #include <io.h>
 #include <printf.h>
 #include <string.h>
@@ -116,17 +117,17 @@ static const struct acpi_rsdp_v2 *rsdp_scan(void) {
     const struct acpi_rsdp_v2 *out;
 
     /* 1. EBDA 前 1KB */
-    uint16_t ebda_seg = *(volatile uint16_t*)0x40E;
+    uint16_t ebda_seg = *(volatile uint16_t*)PHYS_TO_VIRT(0x40Eu);
     uint32_t ebda_base = (uint32_t)ebda_seg << 4;
     if (ebda_base >= 0x80000 && ebda_base < 0xA0000) {
         for (uint32_t a = ebda_base; a < ebda_base + 1024; a += 16) {
-            if (try_rsdp_at((const void*)a, &out)) return out;
+            if (try_rsdp_at(PHYS_TO_VIRT(a), &out)) return out;
         }
     }
 
     /* 2. BIOS ROM 0xE0000 - 0xFFFFF */
     for (uint32_t a = 0xE0000; a < 0x100000; a += 16) {
-        if (try_rsdp_at((const void*)a, &out)) return out;
+        if (try_rsdp_at(PHYS_TO_VIRT(a), &out)) return out;
     }
     return NULL;
 }
