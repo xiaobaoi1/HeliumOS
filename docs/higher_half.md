@@ -35,6 +35,23 @@ VIRT_TO_PHYS(virt) 用于把内核直接映射地址转回物理地址
 
 `vmm` 的 `pgd` 在 C 代码中统一为内核虚拟地址；写入 CR3 时转换为物理地址。
 
+## 当前实现状态
+
+已经完成高半核第一阶段：
+
+```text
+低端 .boot 启动段 -> 建立直接映射 -> 跳转 0x80102000
+内核直接映射 0x80000000..0xBFFFFFFF -> 物理 0..1GB
+kmap 窗口 0xC0000000..0xE0000000
+用户空间 0x40000000..0x7FFFFFFF
+进程页目录：用户 PDE 0..511，内核 PDE 512..1023
+CR3/TSS/任务内核栈使用高半核地址
+VGA、ACPI EBDA/ROM 走 PHYS_TO_VIRT
+HDA MMIO 走 kmap
+```
+
+QEMU 1GB 内存下已验证启动到登录终端、DEVMGR 和用户态 `drvprobe`。
+
 ## 迁移阶段
 
 ### P0：地址布局和审计

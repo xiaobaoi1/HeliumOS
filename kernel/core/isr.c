@@ -33,7 +33,8 @@ static int handle_page_fault(struct task *cur, uint32_t fault_addr,
     int write   = err_code & 2;
     int user    = err_code & 4;
 
-    if (!user && fault_addr < USER_SPACE_START) return -1;
+    if (!user && (fault_addr < USER_SPACE_START ||
+                  fault_addr > USER_SPACE_END)) return -1;
     if (present) return -1;
 
     struct vma *v = vma_find(cur, fault_addr);

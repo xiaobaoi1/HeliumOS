@@ -1,4 +1,5 @@
 #include <syscall.h>
+#include <memory_layout.h>
 #include <printf.h>
 #include <serial.h>
 #include <task.h>
@@ -376,7 +377,8 @@ static uint32_t mmap_find_free(struct task *t, uint32_t len) {
         struct vma *prev = NULL;
         for (struct vma *v = t->vma_list; v; prev = v, v = v->next) {
             uint32_t vp = (uint32_t)v;
-            if (vp < 0x00100000u || vp >= 0x10000000u || (vp & 3u) ||
+            if (vp < KERNEL_VIRT_BASE + 0x00100000u ||
+                vp >= KERNEL_VIRT_BASE + 0x40000000u || (vp & 3u) ||
                 v->start >= v->end) {
                 if (prev) prev->next = NULL;
                 else t->vma_list = NULL;
@@ -1155,7 +1157,7 @@ static int sys_net_set_dns(uint32_t dns) {
     return OK;
 }
 
-#define FB_USER_BASE  0xB0000000u
+#define FB_USER_BASE  0x70000000u
 
 static int sys_fb_map(struct fb_user_info *user_buf) {
     struct task *cur = get_current_task();

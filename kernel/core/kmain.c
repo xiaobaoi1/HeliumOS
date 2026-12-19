@@ -213,7 +213,7 @@ void kmain(uint32_t magic, uint32_t addr) {
     devtree_init();
 
     kprintf("========================================\n");
-    kprintf(" HeliumOS Kernel Started (1GB/3GB)\n");
+    kprintf(" HeliumOS Kernel Started (Higher-Half 2G/2G)\n");
     kprintf("========================================\n");
 
     pmm_init(addr);

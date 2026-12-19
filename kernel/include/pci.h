@@ -62,11 +62,11 @@ void     pci_write_config(uint8_t bus, uint8_t slot, uint8_t func,
 #define PCI_BAR_MEM_ADDR(bar)  ((bar) & ~0xFu)
 #define PCI_BAR_MEM_TYPE(bar)  ((bar) & 0x6u)   /* 0=32位, 4=64位 */
 
-/* 检查 BAR 物理地址是否可通过恒等映射直接访问。
- * 当前内核恒等映射 0..1GB（KERNEL_SPACE_END）。
- * 超出范围的 MMIO 暂不支持——驱动应返回错误而不是崩溃。 */
+/* 旧接口：高半核之后 MMIO 必须通过 kmap 映射，不能再把物理 BAR
+ * 直接当虚拟地址访问。保留该函数仅用于兼容旧调用，始终返回 0。 */
 static inline int pci_bar_accessible(uint32_t bar_phys) {
-    return bar_phys != 0 && bar_phys < KERNEL_SPACE_END;
+    (void)bar_phys;
+    return 0;
 }
 
 #endif

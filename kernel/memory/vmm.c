@@ -20,8 +20,8 @@ void vmm_init(void) {
     /* 刷新 TLB */
     __asm__ volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" :: "a"(pd_phys));
 
-    kprintf("[VMM] Identity: 0..128MB. Kmap window: 0x8000000..0x10000000.\n");
-    kprintf("[VMM] User space starts at 0x40000000.\n");
+    kprintf("[VMM] Direct map: 0x80000000..0xBFFFFFFF. Kmap: 0xC0000000..0xE0000000.\n");
+    kprintf("[VMM] User space: 0x40000000..0x7FFFFFFF.\n");
 }
 
 /* 创建用户进程页目录 */
@@ -34,19 +34,19 @@ uint32_t *vmm_create_process_page_directory(void) {
     }
     uint32_t *new_pgd = (uint32_t*)PHYS_TO_VIRT(new_pgd_phys);
 
-    /* 2. 复制内核的前 256 项（低 1GB 映射） */
-    uint32_t *kernel_pgd = page_directory;
-    for (int i = 0; i < KERNEL_PDE_COUNT; i++) {
-        new_pgd[i] = kernel_pgd[i];
-    }
-
-    /* 3. 清空用户空间部分（256~1023 项） */
-    for (int i = KERNEL_PDE_COUNT; i < 1024; i++) {
+    /* 2. 清空用户 PDE（0..511） */
+    for (int i = 0; i < KERNEL_PDE_START; i++) {
         new_pgd[i] = 0;
     }
 
+    /* 3. 复制内核 PDE（512..1023：直接映射、kmap、递归页表） */
+    uint32_t *kernel_pgd = page_directory;
+    for (int i = KERNEL_PDE_START; i < 1024; i++) {
+        new_pgd[i] = kernel_pgd[i];
+    }
+
     #ifdef DEBUG_VMM
-    kprintf("[VMM] New process page directory created at physical %p.\n", (uint32_t)new_pgd);
+    kprintf("[VMM] New process page directory created at %p.\n", new_pgd);
     #endif
     return new_pgd;
 }
@@ -210,8 +210,7 @@ uint32_t vmm_count_user_pages(uint32_t *pgd) {
     if (!pgd) return 0;
 
     uint32_t count = 0;
-    uint32_t pde_limit = pgd == page_directory ? 1023 : 1024;
-    for (uint32_t i = KERNEL_PDE_COUNT; i < pde_limit; i++) {
+    for (uint32_t i = 0; i < USER_PDE_COUNT; i++) {
         if (!(pgd[i] & PTE_PRESENT)) continue;
 
         uint32_t *ptable = (uint32_t*)PHYS_TO_VIRT(pgd[i] & 0xFFFFF000);
@@ -235,7 +234,7 @@ static int page_is_shared(struct vma *vma_list, uint32_t page) {
 
 void vmm_free_process_address_space(uint32_t *pgd, struct vma *vma_list) {
     if (!pgd) return;
-    for (int i = KERNEL_PDE_COUNT; i < 1024; i++) {
+    for (int i = 0; i < USER_PDE_COUNT; i++) {
         if (pgd[i] & PTE_PRESENT) {
             uint32_t pt_phys = pgd[i] & 0xFFFFF000;
             uint32_t *pt = (uint32_t*)PHYS_TO_VIRT(pt_phys);

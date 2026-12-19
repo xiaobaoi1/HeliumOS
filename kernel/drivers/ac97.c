@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <errno.h>
 #include <pmm.h>
+#include <kmap.h>
 #include <memory_layout.h>
 #include <scheduler.h>
 #include <uaccess.h>
@@ -383,14 +384,18 @@ int audio_init(void) {
         if (hda) {
             uint32_t bar = hda->bar[0];
             uint32_t phys = PCI_BAR_MEM_ADDR(bar);
-            if (!(bar & 1) && pci_bar_accessible(phys)) {
-                volatile uint32_t *mmio = (volatile uint32_t*)phys;
-                uint16_t gcap = (uint16_t)(mmio[0] & 0xFFFF);
-                uint16_t states = (uint16_t)(mmio[2] & 0xFFFF);
-                kprintf("[AUDIO] HDA loaded: vendor=%04x device=%04x "
-                        "gcap=%04x codecs=%04x\n",
-                        hda->vendor_id, hda->device_id, gcap, states);
-                return 0;
+            if (!(bar & 1) && phys != 0) {
+                volatile uint32_t *mmio =
+                    (volatile uint32_t*)kmap(phys, 0x1000);
+                if (mmio) {
+                    uint16_t gcap = (uint16_t)(mmio[0] & 0xFFFF);
+                    uint16_t states = (uint16_t)(mmio[2] & 0xFFFF);
+                    kmap_free((void*)mmio, 0x1000);
+                    kprintf("[AUDIO] HDA loaded: vendor=%04x device=%04x "
+                            "gcap=%04x codecs=%04x\n",
+                            hda->vendor_id, hda->device_id, gcap, states);
+                    return 0;
+                }
             }
             kprintf("[AUDIO] HDA found but MMIO unavailable\n");
             return -1;

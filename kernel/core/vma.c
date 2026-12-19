@@ -1,4 +1,5 @@
 #include <vma.h>
+#include <memory_layout.h>
 #include <shm.h>
 #include <file_map.h>
 #include <task.h>
@@ -14,8 +15,9 @@ static uint32_t page_align_up(uint32_t addr)   { return (addr + 0xFFF) & ~0xFFFu
 /* 防止已损坏的 vma_list 指针被解引用导致内核 panic。 */
 static int vma_node_bad(const struct vma *v) {
     uint32_t p = (uint32_t)v;
-    if (p < 0x00100000u || p >= 0x10000000u || (p & 3u)) return 1;
-    if (v->start >= v->end || v->end > 0xC0000000u) return 1;
+    if (p < KERNEL_VIRT_BASE + 0x00100000u ||
+        p >= KERNEL_VIRT_BASE + 0x40000000u || (p & 3u)) return 1;
+    if (v->start >= v->end || v->end > USER_SPACE_END + 1u) return 1;
     return 0;
 }
 

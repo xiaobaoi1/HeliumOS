@@ -12,12 +12,11 @@
  *   kmap 窗口     0xC0000000..0xDFFFFFFF
  *   递归页表      0xFFC00000..0xFFFFFFFF
  *
- * P0/P1 阶段内核仍按恒等映射运行，因此 KERNEL_PHYS_OFFSET 暂为 0。
- * 切换到高半核启动时，只需把 KERNEL_PHYS_OFFSET 改为 KERNEL_VIRT_BASE，
- * 所有 PHYS_TO_VIRT/VIRT_TO_PHYS 调用点即可统一切换。
+ * 高半核阶段：KERNEL_PHYS_OFFSET == KERNEL_VIRT_BASE，内核通过
+ * 0x80000000 + phys 访问物理内存。
  */
 #define KERNEL_VIRT_BASE      0x80000000u
-#define KERNEL_PHYS_OFFSET    0u
+#define KERNEL_PHYS_OFFSET    KERNEL_VIRT_BASE
 
 #define KERNEL_LINK_BASE      (KERNEL_VIRT_BASE + 0x00100000u)
 #define KMAP_VIRT_BASE        0xC0000000u
