@@ -40,6 +40,7 @@ int main(int argc, char **argv) {
         printf("  2 = read unmapped (page fault, read)\n");
         printf("  3 = divide by zero\n");
         printf("  4 = invalid opcode\n");
+        printf("  5 = write NULL pointer\n");
         printf("\nrunning mode 1 by default\n");
         mode = 1;
     }
@@ -73,6 +74,13 @@ int main(int argc, char **argv) {
             title("mode 4: invalid opcode");
             printf("about to execute 0x0F 0x0B (ud2)...\n");
             __asm__ volatile("ud2");
+            break;
+        }
+        case 5: {
+            title("mode 5: write NULL pointer");
+            printf("about to write to NULL...\n");
+            volatile int *p = (int*)0;
+            *p = 1;
             break;
         }
     }

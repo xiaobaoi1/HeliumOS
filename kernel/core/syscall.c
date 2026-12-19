@@ -395,6 +395,12 @@ static uint32_t mmap_find_free(struct task *t, uint32_t len) {
     return 0;
 }
 
+static int user_range_overlaps_fb(uint32_t start, uint64_t end) {
+    uint64_t fb_start = FB_USER_BASE;
+    uint64_t fb_end = fb_start + FB_USER_MAX_SIZE;
+    return (uint64_t)start < fb_end && end > fb_start;
+}
+
 static uint32_t sys_mmap(uint32_t addr, uint32_t length, uint32_t prot,
                          uint32_t flags, int shm_idx, uint32_t offset) {
     struct task *cur = get_current_task();
@@ -413,8 +419,10 @@ static uint32_t sys_mmap(uint32_t addr, uint32_t length, uint32_t prot,
     uint32_t start;
     if (addr != 0) {
         if (addr & 0xFFF) return EINVAL;
-        if (addr < USER_SPACE_START || addr + length > USER_SPACE_END)
+        uint64_t end = (uint64_t)addr + length;
+        if (addr < USER_SPACE_START || end > (uint64_t)USER_SPACE_END + 1)
             return EINVAL;
+        if (user_range_overlaps_fb(addr, end)) return EINVAL;
         start = addr;
     } else {
         start = mmap_find_free(cur, length);
@@ -480,7 +488,11 @@ static int sys_munmap(uint32_t addr, uint32_t length) {
     if (addr == 0 || (addr & 0xFFF)) return EINVAL;
     if (length == 0) return EINVAL;
 
-    length = (length + 0xFFF) & ~0xFFFu;
+    uint64_t aligned_len = ((uint64_t)length + 0xFFFu) & ~0xFFFULL;
+    if (addr < USER_SPACE_START ||
+        (uint64_t)addr + aligned_len > (uint64_t)USER_SPACE_END + 1)
+        return EINVAL;
+    length = (uint32_t)aligned_len;
     uint32_t end = addr + length;
 
     /* 先 unmap 物理页（已映射的） */
@@ -1157,8 +1169,6 @@ static int sys_net_set_dns(uint32_t dns) {
     return OK;
 }
 
-#define FB_USER_BASE  0x70000000u
-
 static int sys_fb_map(struct fb_user_info *user_buf) {
     struct task *cur = get_current_task();
     if (!cur || !cur->pgd) return EINVAL;
@@ -1172,6 +1182,7 @@ static int sys_fb_map(struct fb_user_info *user_buf) {
 
     uint32_t fb_phys = (uint32_t)fb->phys;
     uint32_t fb_size = fb->pitch * fb->height;
+    if (fb_size > FB_USER_MAX_SIZE) return ENOSPC;
     uint32_t pages   = (fb_size + 0xFFF) / 0x1000;
 
     for (uint32_t i = 0; i < pages; i++) {

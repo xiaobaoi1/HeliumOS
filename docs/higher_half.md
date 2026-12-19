@@ -51,6 +51,8 @@ HDA MMIO 走 kmap
 ```
 
 QEMU 1GB 内存下已验证启动到登录终端、DEVMGR 和用户态 `drvprobe`。
+高半核之后用户空间从 `0x40000000` 开始，NULL/低地址页始终未映射；
+同时 `copy_from_user`/`copy_to_user` 现在也会拒绝用户空间之外的地址。
 
 ## 迁移阶段
 

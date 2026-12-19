@@ -11,8 +11,8 @@
 extern uint32_t page_directory[1024];
 
 void vmm_init(void) {
-    /* 恒等映射由 start.asm 用 PSE 4MB 大页建立，覆盖 0..128MB。
-     * 这里只补上递归映射，方便内核代码通过 0xFFC00000 访问页表。 */
+    /* 高半核启动阶段已经由 start.asm 建立 0x80000000 直接映射。
+     * 这里补上递归页表映射，方便内核代码通过 0xFFC00000 访问页表。 */
     uint32_t pd_phys = VIRT_TO_PHYS(page_directory);
 
     page_directory[1023] = pd_phys | PTE_PRESENT | PTE_WRITE;
@@ -54,12 +54,14 @@ uint32_t *vmm_create_process_page_directory(void) {
     return new_pgd;
 }
 
-/* 映射用户空间虚拟地址到物理地址（仅用于高 3GB 区域） */
+/* 映射用户空间虚拟地址到物理地址（仅允许 USER_SPACE_START..USER_SPACE_END） */
 void vmm_map_user_page(uint32_t *pgd, uint32_t virt, uint32_t phys, uint32_t flags) {
-    if (virt < USER_SPACE_START) {
-        kprintf("[VMM] WARNING: Trying to map kernel space in user page directory.\n");
+    if (!pgd) return;
+    if (virt < USER_SPACE_START || virt > USER_SPACE_END) {
+        kprintf("[VMM] WARNING: Trying to map non-user address 0x%x.\n", virt);
         return;
     }
+    flags |= PTE_USER;
 
     uint32_t pde_idx = virt >> 22;          /* 高 10 位 */
     uint32_t pte_idx = (virt >> 12) & 0x3FF; /* 中间 10 位 */
@@ -113,7 +115,8 @@ void vmm_map_user_page(uint32_t *pgd, uint32_t virt, uint32_t phys, uint32_t fla
 
 // 在 vmm.c 中添加：
 void vmm_unmap_user_page(uint32_t *pgd, uint32_t virt) {
-    if (virt < USER_SPACE_START) return;
+    if (!pgd) return;
+    if (virt < USER_SPACE_START || virt > USER_SPACE_END) return;
     uint32_t pde_idx = virt >> 22;
     uint32_t pte_idx = (virt >> 12) & 0x3FF;
     uint32_t pde = pgd[pde_idx];
@@ -125,6 +128,7 @@ void vmm_unmap_user_page(uint32_t *pgd, uint32_t virt) {
 }
 
 uint32_t vmm_get_phys(uint32_t *pgd, uint32_t virt) {
+    if (!pgd || virt < USER_SPACE_START || virt > USER_SPACE_END) return 0;
     uint32_t pde_idx = virt >> 22;
     uint32_t pte_idx = (virt >> 12) & 0x3FF;
 

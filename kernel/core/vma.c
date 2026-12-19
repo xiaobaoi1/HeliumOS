@@ -47,6 +47,8 @@ int vma_insert(struct task *t, uint32_t start, uint32_t end,
     start = page_align_down(start);
     end   = page_align_up(end);
     if (start >= end) return EINVAL;
+    if (start < USER_SPACE_START || end > USER_SPACE_END + 1u)
+        return EINVAL;
 
     for (struct vma *v = t->vma_list; v; v = v->next) {
         if (vma_node_bad(v)) { t->vma_list = NULL; break; }

@@ -29,6 +29,10 @@
 #define KERNEL_PDE_COUNT   512
 #define USER_PDE_COUNT     512
 
+/* framebuffer 用户映射保留区：避免用户 mmap 占用该地址。 */
+#define FB_USER_BASE       0x70000000u
+#define FB_USER_MAX_SIZE   (32u * 1024u * 1024u)
+
 void vmm_init(void);
 
 /* 创建用户进程页目录（复制内核的前 256 项） */
