@@ -67,6 +67,7 @@ void *kmap(uint32_t phys, uint32_t len) {
             ptable = (uint32_t*)PHYS_TO_VIRT(pt_phys);
             for (int k = 0; k < 1024; k++) ptable[k] = 0;
             *pde = pt_phys | PTE_PRESENT | PTE_WRITE;
+            vmm_sync_kernel_pde(pde_idx);
         }
 
         ptable[pte_idx] = (p & 0xFFFFF000) | PTE_PRESENT | PTE_WRITE;

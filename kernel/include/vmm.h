@@ -56,4 +56,7 @@ int  vmm_as_ref(uint32_t *pgd);
 /* 返回 1 = 最后一个引用，*vma_out 为链表头，由调用者释放。 */
 int  vmm_as_release(uint32_t *pgd, struct vma **vma_out);
 
+/* kmap 在 kmap 窗口新建 PDE 后，把它同步到所有已登记的进程页目录。 */
+void vmm_sync_kernel_pde(uint32_t pde_idx);
+
 #endif

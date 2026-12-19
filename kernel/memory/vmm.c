@@ -45,6 +45,9 @@ uint32_t *vmm_create_process_page_directory(void) {
         new_pgd[i] = kernel_pgd[i];
     }
 
+    /* 4. 递归 PDE 必须指向本进程页目录自身，而不是内核页目录 */
+    new_pgd[1023] = new_pgd_phys | PTE_PRESENT | PTE_WRITE;
+
     #ifdef DEBUG_VMM
     kprintf("[VMM] New process page directory created at %p.\n", new_pgd);
     #endif
@@ -165,6 +168,18 @@ static struct vmm_as *as_alloc(uint32_t *pgd, struct vma *vma, int refs) {
         return &g_as[i];
     }
     return NULL;
+}
+
+/* kmap 窗口是内核高半核共享区域；如果进程创建后才新建 kmap PDE，
+ * 需要同步到已存在的进程页目录。 */
+void vmm_sync_kernel_pde(uint32_t pde_idx) {
+    if (pde_idx >= 1024) return;
+    uint32_t value = page_directory[pde_idx];
+    for (int i = 0; i < VMM_AS_MAX; i++) {
+        if (!g_as[i].used || !g_as[i].pgd) continue;
+        if (g_as[i].pgd == page_directory) continue;
+        g_as[i].pgd[pde_idx] = value;
+    }
 }
 
 void vmm_as_register(uint32_t *pgd, struct vma *vma) {
