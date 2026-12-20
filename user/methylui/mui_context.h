@@ -5,8 +5,8 @@
 #include "wm_proto.h"
 
 struct mui_context {
-    char shm_name[16];
-    char ev_name[24];
+    char shm_name[32];
+    char ev_name[32];
     int  ev_rd;
     int  inbox_w;
 

@@ -13,6 +13,7 @@ static struct pipe g_pipes[IPC_MAX_PIPES];
 
 struct named_entry {
     uint8_t      used;
+    uint32_t     owner_pid;     /* 创建者：它退出时名字自动回收 */
     char         name[PIPE_NAME_MAX];
     struct pipe *pipe;
 };
@@ -53,10 +54,11 @@ static struct pipe *named_lookup(const char *name) {
     return NULL;
 }
 
-static int named_register(const char *name, struct pipe *p) {
+static int named_register(const char *name, struct pipe *p, uint32_t owner_pid) {
     for (int i = 0; i < IPC_MAX_NAMED; i++) {
         if (!g_named[i].used) {
             g_named[i].used = 1;
+            g_named[i].owner_pid = owner_pid;
             strncpy(g_named[i].name, name, PIPE_NAME_MAX - 1);
             g_named[i].name[PIPE_NAME_MAX - 1] = '\0';
             g_named[i].pipe = p;
@@ -273,6 +275,23 @@ void ipc_release_all(struct task *t) {
     }
 }
 
+/* 进程退出后，把它创建的命名 pipe 从名字表摘掉（句柄此时已全部关闭，
+ * 引用归零的 pipe 同时归还池子）。名字表只有 IPC_MAX_NAMED 项、
+ * pipe 池只有 IPC_MAX_PIPES 项，应用退出不 unlink 的命名 pipe
+ * 会永久占位，最终让新窗口的 pipe_named 全部失败。 */
+void ipc_unlink_owned(uint32_t owner_pid) {
+    if (!owner_pid) return;
+    for (int i = 0; i < IPC_MAX_NAMED; i++) {
+        if (g_named[i].used && g_named[i].owner_pid == owner_pid) {
+            struct pipe *p = g_named[i].pipe;
+            g_named[i].used = 0;
+            g_named[i].owner_pid = 0;
+            g_named[i].pipe = NULL;
+            if (p && p->refcount == 0) pipe_free(p);
+        }
+    }
+}
+
 /* ---------- 系统调用 ---------- */
 int sys_pipe(int *fds_user) {
     struct task *cur = get_current_task();
@@ -346,7 +365,7 @@ int sys_pipe_named(const char *name_user, int *fds_user) {
     struct pipe *p = pipe_alloc();
     if (!p) return ENOSPC;
 
-    if (named_register(name, p) < 0) {
+    if (named_register(name, p, cur->pid) < 0) {
         pipe_free(p);
         return ENOSPC;
     }

@@ -371,3 +371,22 @@
 - [x] 设置-个性化新增文字渲染胶囊：灰度 / ClearType、96/120 DPI，写入配置
 - [x] `text_ppem_from_points`、`text_hit_index`、`text_caret_x`（从 run 度量做命中/光标）
 - [ ] 运行时 SVG 渲染器接入 libdraw（本批推迟，理由见路线图备注）
+
+---
+
+## 2026-12-19 修复批次：拖动缝隙 + 开始菜单设置/控件库打不开
+
+- [x] B1：NORMAL 窗口垂直外框高度 `ch + TITLE_H + 2*BORDER` → `ch + TITLE_H + BORDER`
+      （客户区底边与 2px 底边框之间原来露 2 行桌面，拖动后 `redraw_region`
+      重绘装饰+内容时这段无人填充，露出壁纸形成横向"缝隙"）；
+      `blit_shm_to_back`/`render_win_frame`/`apply_resize`/`finish_resize`/
+      `drag_cache_prepare`/`apply_maximized_state`/`maximize_window`/
+      `unmaximize_window`/`make_app_window`/`handle_resize_request`/
+      脏区快路径的可见高度同步改为 `- TITLE_H - BORDER`；`WM_STATE_VERSION` 升到 4，
+      恢复窗口时 NORMAL 按 cw/ch 重新推导外框尺寸
+- [x] B2：`desktop.c` 所有 `proc_spawn` 改走 `spawn_and_close()`（spawn 后立即
+      `proc_close`，`PROC_MAX_HANDLES` 只有 8 个槽，之前每次启动应用泄漏一个句柄，
+      开过几次应用后设置/控件库等全部启动失败）
+- [x] B3：`wm_request` 的 `shm_name/ev_name` 与 `wm_state_entry`/`window` 的名字字段
+      16 → 32 字节（`settings-ev-<4 位以上 pid>` 超过 16 字节会被截断，
+      WM 找不到 event pipe 导致 `make_app_window` 返回 NULL）

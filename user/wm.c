@@ -200,7 +200,7 @@ struct window {
 
     int owner_pid;
     uint32_t owner_session;         /* 创建时记录，用于按会话过滤显示 */
-    char shm_name[16];
+    char shm_name[32];
 
     int shm_idx;
     unsigned int *pixels;
@@ -224,15 +224,15 @@ struct window {
     uint32_t alpha;                     /* 外框（标题栏/边框）不透明度 */
     uint32_t content_alpha;             /* 客户区不透明度，可与外框不同 */
     int tab_seq;                        /* 同组 tab 顺序号，越小越靠左 */
-    char ev_name[16];                   /* WM 重启后重新打开 event pipe */
+    char ev_name[32];                   /* WM 重启后重新打开 event pipe */
 };
 
 /* ---------- WM 状态快照（跨 WM 进程重启） ---------- */
 
 #define WM_STATE_NAME   "wm-state"
 #define WM_STATE_MAGIC  0x574D5354u
-/* 3: 增加 CMD 模式标记 */
-#define WM_STATE_VERSION 3u
+/* 4: 垂直外框高度改为 TITLE_H + BORDER（去掉客户区下方多算的 2px） */
+#define WM_STATE_VERSION 4u
 
 struct wm_state_entry {
     uint32_t used;
@@ -249,8 +249,8 @@ struct wm_state_entry {
     uint32_t content_alpha;
     uint32_t cmd_mode;
     int32_t  tab_seq;
-    char     shm_name[16];
-    char     ev_name[16];
+    char     shm_name[32];
+    char     ev_name[32];
     char     title[32];
 };
 
@@ -398,7 +398,7 @@ static void blit_shm_to_back(struct window *w, int rx0, int ry0, int rx1, int ry
     if (w->kind == WM_KIND_NORMAL) {
         /* 交互缩放中窗口框可能比应用缓冲大，可视客户区以窗口框为准。 */
         max_w = w->w - 2 * BORDER;
-        max_h = w->h - TITLE_H - 2 * BORDER;
+        max_h = w->h - TITLE_H - BORDER;
     } else {
         max_w = w->w;
         max_h = w->h;
@@ -661,7 +661,7 @@ static void render_win_frame(struct window *w) {
     render_win_decor(w);
 
     int actual_cw = w->w - 2 * BORDER;
-    int actual_ch = w->h - TITLE_H - 2 * BORDER;
+    int actual_ch = w->h - TITLE_H - BORDER;
     fill_rect_buf(g_back, cli_x(w), cli_y(w), actual_cw, actual_ch, 0x000000);
 }
 
@@ -966,7 +966,7 @@ static void apply_resize(int mx, int my) {
     int min_cw = w->min_w ? (int)w->min_w : 160;
     int min_ch = w->min_h ? (int)w->min_h : 90;
     int min_ow = min_cw + 2 * BORDER;
-    int min_oh = min_ch + TITLE_H + 2 * BORDER;
+    int min_oh = min_ch + TITLE_H + BORDER;
     if (nw < min_ow) {
         if (g_rz_edge & RZ_LEFT) nx = g_rz_x + g_rz_w - min_ow;
         nw = min_ow;
@@ -979,8 +979,8 @@ static void apply_resize(int mx, int my) {
         nw = (int)w->max_w + 2 * BORDER;
         if (g_rz_edge & RZ_LEFT) nx = g_rz_x + g_rz_w - nw;
     }
-    if (w->max_h && nh > (int)w->max_h + TITLE_H + 2 * BORDER) {
-        nh = (int)w->max_h + TITLE_H + 2 * BORDER;
+    if (w->max_h && nh > (int)w->max_h + TITLE_H + BORDER) {
+        nh = (int)w->max_h + TITLE_H + BORDER;
         if (g_rz_edge & RZ_TOP) ny = g_rz_y + g_rz_h - nh;
     }
 
@@ -1022,7 +1022,7 @@ static void finish_resize(void) {
     if (!w || !w->used) return;
 
     int cw = w->w - 2 * BORDER;
-    int ch = w->h - TITLE_H - 2 * BORDER;
+    int ch = w->h - TITLE_H - BORDER;
     if (cw != w->cw || ch != w->ch)
         send_event(w, WM_EV_RESIZE, (uint32_t)cw, 0, 0, (uint32_t)ch);
 }
@@ -1064,7 +1064,7 @@ static int drag_cache_prepare(struct window *w) {
     set_clip(sx0, sy0, sx1, sy1);
 
     int clx = cli_x(w), cly = cli_y(w);
-    int max_w = w->w - 2 * BORDER, max_h = w->h - TITLE_H - 2 * BORDER;
+    int max_w = w->w - 2 * BORDER, max_h = w->h - TITLE_H - BORDER;
     if (max_w < 0) max_w = 0;
     if (max_h < 0) max_h = 0;
     int vis_w = w->cw < max_w ? w->cw : max_w;
@@ -1362,8 +1362,13 @@ static void wm_state_restore(void) {
         w->used      = 1;
         w->kind      = (int)e->kind;
         w->x         = e->x; w->y = e->y;
-        w->w         = e->w; w->h = e->h;
         w->cw        = e->cw; w->ch = e->ch;
+        if (e->kind == WM_KIND_NORMAL) {
+            w->w = w->cw + 2 * BORDER;
+            w->h = w->ch + TITLE_H + BORDER;
+        } else {
+            w->w = e->w; w->h = e->h;
+        }
         w->owner_pid = (int)e->owner_pid;
         w->owner_session = pi.session_id;
         w->minimized = (int)e->minimized;
@@ -1494,7 +1499,7 @@ static void apply_maximized_state(struct window *w, int want_max) {
     if (want_max) {
         if (!w->maximized) {
             int full_w = (int)g_W - 2 * BORDER;
-            int full_h = (int)g_H - dock_height() - TITLE_H - 2 * BORDER;
+            int full_h = (int)g_H - dock_height() - TITLE_H - BORDER;
             int need_resize = 1;
 
             /* 尺寸已接近全屏（新 tab 从全屏 tab 派生），用合理
@@ -1503,7 +1508,7 @@ static void apply_maximized_state(struct window *w, int want_max) {
                 w->restore_x = 120;
                 w->restore_y = 80;
                 w->restore_w = 600 + 2 * BORDER;
-                w->restore_h = 400 + TITLE_H + 2 * BORDER;
+                w->restore_h = 400 + TITLE_H + BORDER;
                 need_resize = 0;
             } else {
                 w->restore_x = w->x;
@@ -1519,7 +1524,7 @@ static void apply_maximized_state(struct window *w, int want_max) {
 
             if (need_resize) {
                 int new_cw = w->w - 2 * BORDER;
-                int new_ch = w->h - TITLE_H - 2 * BORDER;
+                int new_ch = w->h - TITLE_H - BORDER;
                 send_event(w, WM_EV_RESIZE, (uint32_t)new_cw, 0, 0,
                            (uint32_t)new_ch);
             }
@@ -1538,7 +1543,7 @@ static void apply_maximized_state(struct window *w, int want_max) {
             w->h = w->restore_h;
             w->maximized = 0;
             int new_cw = w->w - 2 * BORDER;
-            int new_ch = w->h - TITLE_H - 2 * BORDER;
+            int new_ch = w->h - TITLE_H - BORDER;
             send_event(w, WM_EV_RESIZE, (uint32_t)new_cw, 0, 0,
                        (uint32_t)new_ch);
         }
@@ -1652,7 +1657,7 @@ static struct window *make_app_window(struct wm_request *req) {
 
     if (req->kind == WM_KIND_NORMAL) {
         w->w = req->w + 2 * BORDER;
-        w->h = req->h + TITLE_H + 2 * BORDER;
+        w->h = req->h + TITLE_H + BORDER;
         w->x = req->x ? (int)req->x : 120 + slot * 40;
         w->y = req->y ? (int)req->y : 120 + slot * 40;
     } else if (req->kind == WM_KIND_DOCK) {
@@ -1771,7 +1776,7 @@ static void maximize_window(struct window *w) {
     w->maximized = 1;
 
     int new_cw = w->w - 2 * BORDER;
-    int new_ch = w->h - TITLE_H - 2 * BORDER;
+    int new_ch = w->h - TITLE_H - BORDER;
     send_event(w, WM_EV_RESIZE, (uint32_t)new_cw, 0, 0, (uint32_t)new_ch);
 
     int nx0, ny0, nx1, ny1;
@@ -1800,7 +1805,7 @@ static void unmaximize_window(struct window *w) {
     w->maximized = 0;
 
     int new_cw = w->w - 2 * BORDER;
-    int new_ch = w->h - TITLE_H - 2 * BORDER;
+    int new_ch = w->h - TITLE_H - BORDER;
     send_event(w, WM_EV_RESIZE, (uint32_t)new_cw, 0, 0, (uint32_t)new_ch);
 
     int nx0, ny0, nx1, ny1;
@@ -1829,6 +1834,10 @@ static void destroy_window(struct window *w) {
 
     if (w->kind == WM_KIND_POPUP) {
         send_event(w, WM_EV_CLOSE, 0, 0, 0, 0);
+    } else if (w->ev_name[0]) {
+        /* 窗口销毁后事件管道不再有人使用；不摘名字会永久占住
+         * IPC_MAX_NAMED/IPC_MAX_PIPES（终端、FM、mui 应用都是每窗口一个）。 */
+        pipe_unlink(w->ev_name);
     }
 
     if (w->event_w >= 0) pipe_close(w->event_w);
@@ -1972,7 +1981,7 @@ static void handle_resize_request(struct wm_resize_request *req) {
     w->ch = ch;
     if (w->kind == WM_KIND_NORMAL) {
         w->w = cw + 2 * BORDER;
-        w->h = ch + TITLE_H + 2 * BORDER;
+        w->h = ch + TITLE_H + BORDER;
     } else {
         w->w = cw;
         w->h = ch;
@@ -2805,7 +2814,7 @@ int main(int argc, char **argv) {
             int vis_w = cw, vis_h = ch;
             if (w->kind == WM_KIND_NORMAL) {
                 vis_w = w->w - 2 * BORDER;
-                vis_h = w->h - TITLE_H - 2 * BORDER;
+                vis_h = w->h - TITLE_H - BORDER;
                 if (vis_w < 0) vis_w = 0;
                 if (vis_h < 0) vis_h = 0;
             }

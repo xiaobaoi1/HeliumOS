@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* ---------- 常量 ---------- */
-#define IPC_MAX_PIPES     24
+#define IPC_MAX_PIPES     64
 /* init 需要同时持有认证通道、登录成功管道以及每个会话的控制管道。 */
 #define IPC_MAX_HANDLES   16
 #define PIPE_BUF_SIZE     4096
@@ -15,7 +15,7 @@
 
 /* ---------- 命名 pipe ---------- */
 #define PIPE_NAME_MAX  32
-#define IPC_MAX_NAMED  16
+#define IPC_MAX_NAMED  32
 
 /* ---------- pipe ---------- */
 struct pipe {
@@ -44,6 +44,9 @@ struct task;
 /* ---------- 生命周期 ---------- */
 void  ipc_init(void);
 void  ipc_release_all(struct task *t);
+/* 进程退出时摘掉它创建的命名 pipe（名字表与 pipe 池容量有限，
+ * 应用不 unlink 会把后续窗口的 event pipe 全卡死）。 */
+void  ipc_unlink_owned(uint32_t owner_pid);
 
 /* ---------- pipe 对象 ---------- */
 struct pipe *pipe_alloc(void);

@@ -539,4 +539,5 @@ image: $(DISK_IMG)
 
 # 声明伪目标
 .PHONY: all kernel user third_party tcc-build image run run-iso run-disk debug debug-disk clean gdb pack run-net run-tcp $(DISK_IMG)
--include $(wildcard $(BUILD_DIR)/*.d)
+-include $(wildcard $(BUILD_DIR)/*.d) $(wildcard $(BUILD_DIR)/*/*.d) \
+         $(wildcard $(BUILD_DIR)/*/*/*.d)
