@@ -84,6 +84,13 @@ void blockdev_flush(struct blockdev *bd) {
     if (bd && bd->used && bd->flush) bd->flush(bd->priv);
 }
 
+void blockdev_flush_all(void) {
+    for (int i = 0; i < BLOCKDEV_MAX; i++) {
+        struct blockdev *bd = &g_blockdevs[i];
+        if (bd->used && bd->flush) bd->flush(bd->priv);
+    }
+}
+
 int blockdev_list(struct blockdev **out, int max) {
     int n = 0;
     if (!out) return 0;

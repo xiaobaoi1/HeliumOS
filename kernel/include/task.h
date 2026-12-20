@@ -45,6 +45,11 @@ struct io_slot {
 #define TASK_STATE_ZOMBIE        4   /* 已退出，等父进程回收 */
 #define TASK_STATE_WAITING_PIPE  5
 #define TASK_STATE_WAITING_PTY   6
+#define TASK_STATE_WAITING_IO    7
+#define TASK_STATE_WAITING_WORK  8
+
+/* task flags（追加字段，不影响 switch_to 固定偏移） */
+#define TASK_FLAG_KTHREAD        0x01u
 
 #define TIME_SLICE_TICKS 10
 
@@ -214,6 +219,13 @@ struct task {
     uint32_t tid;
     uint8_t  is_thread;
     uint8_t  thread_reserved[3];
+
+    /* ---------- kernel thread / wait queue 扩展 ----------
+     * 仍追加在结构体尾部，不改变 switch_to 使用的固定偏移。 */
+    uint32_t flags;
+    void (*kthread_fn)(void *);
+    void *kthread_arg;
+    void *wait_chan;
 };
 
 void enqueue_task(struct task **head, struct task **tail, struct task *task);
@@ -241,6 +253,7 @@ struct task *task_create_thread(uint32_t entry, uint32_t user_stack,
                                 uint32_t arg);
 struct task *get_current_task(void);
 void set_current_task(struct task *task);
+uint32_t task_alloc_pid(void);
 void scheduler_start(void) __attribute__((noreturn));
 void task_exit(struct task *task, int status);
 

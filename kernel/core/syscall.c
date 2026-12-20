@@ -1729,6 +1729,10 @@ void syscall_handler(struct registers *regs) {
             break;
         }
         case SYS_REBOOT:
+            if (arg1 == ACPI_CMD_HALT || arg1 == ACPI_CMD_REBOOT) {
+                /* 关机/重启前先把文件系统和块设备缓存刷盘。 */
+                fs_sync_all();
+            }
             if (arg1 == ACPI_CMD_HALT) {
                 ret = acpi_poweroff();
             } else if (arg1 == ACPI_CMD_REBOOT) {

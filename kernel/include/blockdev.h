@@ -46,6 +46,8 @@ int blockdev_read(struct blockdev *bd, uint32_t lba, uint32_t count,
 int blockdev_write(struct blockdev *bd, uint32_t lba, uint32_t count,
                    const uint8_t *buf);
 void blockdev_flush(struct blockdev *bd);
+/* 关机/重启前刷新所有已注册块设备。 */
+void blockdev_flush_all(void);
 int blockdev_list(struct blockdev **out, int max);
 
 #endif

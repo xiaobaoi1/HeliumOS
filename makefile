@@ -47,6 +47,8 @@ OBJS = $(BUILD_DIR)/start.o \
 	   $(BUILD_DIR)/tss.o \
 	   $(BUILD_DIR)/task.o \
 	   $(BUILD_DIR)/proc.o \
+	   $(BUILD_DIR)/kthread.o \
+	   $(BUILD_DIR)/workqueue.o \
 	   $(BUILD_DIR)/signal.o \
 	   $(BUILD_DIR)/printf.o \
 	   $(BUILD_DIR)/string.o \

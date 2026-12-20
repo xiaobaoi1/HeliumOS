@@ -313,6 +313,50 @@ static int ahci_issue(uint8_t port, int write, uint32_t lba,
     return 0;
 }
 
+int ahci_flush(uint8_t port) {
+    if (!g_ready || port >= AHCI_MAX_PORTS || !g_ports[port].present) return -1;
+
+    struct ahci_port_state *ap = &g_ports[port];
+    struct ahci_cmd_header *cl =
+        (struct ahci_cmd_header*)PHYS_TO_VIRT(ap->clb_phys);
+    struct ahci_cmd_table *ct =
+        (struct ahci_cmd_table*)PHYS_TO_VIRT(ap->ct_phys);
+
+    memset(&cl[0], 0, sizeof(cl[0]));
+    memset(ct, 0, sizeof(*ct));
+
+    struct fis_reg_h2d *fis = (struct fis_reg_h2d*)ct->cfis;
+    fis->fis_type = FIS_TYPE_REG_H2D;
+    fis->pmport_c = 0x80;
+    fis->command  = ATA_CMD_FLUSH_CACHE_EXT;
+    fis->device   = 0x40;
+
+    cl[0].cfl   = sizeof(struct fis_reg_h2d) / 4;
+    cl[0].a     = 0;
+    cl[0].prdtl = 0;
+    cl[0].ctba  = ap->ct_phys;
+    cl[0].ctbau = 0;
+
+    port_write(port, PORT_IS, 0xFFFFFFFF);
+    port_write(port, PORT_CI, 1);
+
+    int timeout = 100000000;
+    while (timeout-- > 0) {
+        if (!(port_read(port, PORT_CI) & 1)) break;
+    }
+    if (timeout <= 0) {
+        kprintf("[AHCI] port %d flush timeout\n", port);
+        return -1;
+    }
+
+    uint32_t is = port_read(port, PORT_IS);
+    if (is & (IS_TFES | IS_HBFS | IS_HBDS | IS_IFS | IS_INFS | IS_OFS)) {
+        kprintf("[AHCI] port %d flush error is=0x%x\n", port, is);
+        return -1;
+    }
+    return 0;
+}
+
 int ahci_read_sectors(uint8_t port, uint32_t lba, uint32_t count,
                       uint8_t *buffer) {
     if (!g_ready || port >= AHCI_MAX_PORTS || !g_ports[port].present) return -1;

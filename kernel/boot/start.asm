@@ -100,6 +100,7 @@ _start:
 section .text
 global _start_high
 extern kmain
+extern kthread_entry
 extern isr_handler
 extern irq_handler
 extern isr_syscall_handler
@@ -123,6 +124,14 @@ _start_high:
     push dword [magic_phys]
     call kmain
 
+    cli
+    hlt
+    jmp $
+
+; kernel thread 首次进入：switch_to 的 ret 跳到这里。
+global kthread_trampoline
+kthread_trampoline:
+    call kthread_entry
     cli
     hlt
     jmp $

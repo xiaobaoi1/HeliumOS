@@ -83,6 +83,9 @@ void fs_release_all(struct task *task);
 /* 卷被移除时，使所有进程指向该卷的文件/目录句柄失效。 */
 void fs_invalidate_volume(struct volume *vol);
 
+/* 刷新所有文件系统/块设备的挂起写入；关机、重启前调用。 */
+void fs_sync_all(void);
+
 /* ---------- 文件 API ---------- */
 fd_t fs_open(const char *path, int flags);
 int  fs_read(fd_t fd, void *buf, uint32_t n);

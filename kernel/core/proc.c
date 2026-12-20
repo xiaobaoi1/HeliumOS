@@ -103,18 +103,24 @@ void proc_free_pcb(struct task *t) {
      * 否则会把 WM/其他进程仍在使用的共享页当私有页释放。 */
     int as_last = 1;
     struct vma *as_vma = NULL;
-    if (t->pgd) {
-        as_last = vmm_as_release(t->pgd, &as_vma);
-        if (as_last && as_vma) t->vma_list = as_vma;
-    }
-    if (t->pgd && as_last) {
-        vmm_free_process_address_space(t->pgd, t->vma_list);
-        t->pgd = NULL;
-    }
+    if (!(t->flags & TASK_FLAG_KTHREAD)) {
+        if (t->pgd) {
+            as_last = vmm_as_release(t->pgd, &as_vma);
+            if (as_last && as_vma) t->vma_list = as_vma;
+        }
+        if (t->pgd && as_last) {
+            vmm_free_process_address_space(t->pgd, t->vma_list);
+            t->pgd = NULL;
+        }
 
-    /* 释放 VMA 节点（仅最后一个地址空间引用） */
-    if (as_last) vma_free_all(t);
-    else t->vma_list = NULL;
+        /* 释放 VMA 节点（仅最后一个地址空间引用） */
+        if (as_last) vma_free_all(t);
+        else t->vma_list = NULL;
+    } else {
+        /* kernel thread 共享内核页目录，不能释放 pgd/vma。 */
+        t->pgd = NULL;
+        t->vma_list = NULL;
+    }
 
     /* 释放内核栈（KERNEL_STACK_PAGES 页连续内存） */
     if (t->kernel_stack_phys) {

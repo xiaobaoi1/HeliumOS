@@ -1,4 +1,5 @@
 #include <fs.h>
+#include <blockdev.h>
 #include <fat32.h>
 #include <task.h>
 #include <proc.h>
@@ -10,6 +11,11 @@
 
 void fs_init(void) {
     kprintf("[FS] Initialized\n");
+}
+
+void fs_sync_all(void) {
+    /* 后续 buffer cache 接入后，这里先 flush dirty buffers，再刷块设备。 */
+    blockdev_flush_all();
 }
 
 /* ---------- 句柄分配 ---------- */

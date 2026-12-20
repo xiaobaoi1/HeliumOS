@@ -29,6 +29,10 @@ static uint32_t alloc_pid(void) {
     return 0;   /* 全部占满——理论不可达 */
 }
 
+uint32_t task_alloc_pid(void) {
+    return alloc_pid();
+}
+
 struct task *current_task = NULL;
 
 /* 两个队列 */

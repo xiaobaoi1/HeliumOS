@@ -48,6 +48,7 @@
 #include <font.h>
 #include <blockdev.h>
 #include <devtree.h>
+#include <workqueue.h>
 #include <string.h>
 
 
@@ -375,6 +376,9 @@ void kmain(uint32_t magic, uint32_t addr) {
     /* PID 1 是用户态 init；WM/DESKTOP/DHCP/SHELL 由 init 启动。 */
     create_init_task(sys_vol);
     create_idle_task(sys_vol);
+
+    /* 内核工作队列：当前固定一个 kworker 内核线程。 */
+    workqueue_start();
 
     kprintf("[KERNEL] Processes created. Starting scheduler...\n");
 

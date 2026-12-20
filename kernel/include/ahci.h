@@ -52,6 +52,7 @@
 
 #define ATA_CMD_READ_DMA_EXT   0x25
 #define ATA_CMD_WRITE_DMA_EXT  0x35
+#define ATA_CMD_FLUSH_CACHE_EXT 0xEA
 
 #define AHCI_MAX_PORTS     32
 #define AHCI_PRDT_ENTRIES  8
@@ -64,5 +65,6 @@ int  ahci_get_port(int idx);
 int  ahci_rescan(void);
 int  ahci_read_sectors(uint8_t port, uint32_t lba, uint32_t count, uint8_t *buffer);
 int  ahci_write_sectors(uint8_t port, uint32_t lba, uint32_t count, const uint8_t *buffer);
+int  ahci_flush(uint8_t port);
 
 #endif

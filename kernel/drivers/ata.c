@@ -275,6 +275,13 @@ int ata_write_sector(const struct ata_device *dev, uint32_t lba,
 
 void ata_flush(const struct ata_device *dev) {
     if (!dev || !dev->present) return;
+
+    if (dev->ahci_port != 0xFF) {
+        if (ahci_flush(dev->ahci_port) < 0)
+            kprintf("[ATA] AHCI port %d flush failed\n", (int)dev->ahci_port);
+        return;
+    }
+
     outb(dev->io_base + ATA_REG_COMMAND, ATA_CMD_FLUSH);
     ata_wait_bsy(dev->io_base);
 }
