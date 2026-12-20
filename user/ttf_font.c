@@ -192,7 +192,8 @@ static void emit_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
 
 /* 一个轮廓的点为 g_raw_*[start .. start+count-1]，已变换到字体单位 */
 static void flatten_contour(int start, int count) {
-    if (count <= 0 || count > TTF_MAX_RAW_POINTS) return;
+    if (start < 0 || start >= TTF_MAX_RAW_POINTS ||
+        count <= 0 || count > TTF_MAX_RAW_POINTS - start) return;
 
     int first_on = -1;
     for (int i = 0; i < count; i++) {

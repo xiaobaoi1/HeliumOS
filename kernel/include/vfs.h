@@ -35,6 +35,7 @@
 #define VFS_MODE_SYS_DEFAULT 0755
 #define VFS_MODE_FILE_DEFAULT 0644
 #define VFS_MODE_DIR_DEFAULT 0755
+#define VFS_MODE_TMP_DEFAULT 01777   /* /TMP: 所有用户可写，仅属主/root 可删 */
 
 /* 当前进程凭证（用于权限判断） */
 struct vfs_cred {

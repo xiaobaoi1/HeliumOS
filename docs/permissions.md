@@ -68,7 +68,7 @@ bits 2..0   other
 ```text
 VFS_S_ISUID  04000
 VFS_S_ISGID  02000
-VFS_S_ISVTX  01000   /* 已定义，当前 VFS 尚未完整实现 sticky 语义 */
+VFS_S_ISVTX  01000   /* sticky 目录：非目录属主/root 只能删改自己的目录项 */
 ```
 
 ### 3.2 检查顺序

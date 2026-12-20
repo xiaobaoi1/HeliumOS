@@ -139,8 +139,8 @@ static uint16_t default_mode(const char *volname, const char *path) {
         strcmp(path, "/SYSTEM/CONFIG/USER.DAT") == 0 ||
         strcmp(path, "/SYSTEM/CONFIG/USER.KEY") == 0)
         return 0600;
-    /* 共享临时目录：普通用户可创建/修改自己的临时文件。 */
-    if (strcmp(path, "/TMP") == 0) return 0777;
+    /* 共享临时目录：普通用户可创建/修改自己的临时文件，sticky 限制删除。 */
+    if (strcmp(path, "/TMP") == 0) return VFS_MODE_TMP_DEFAULT;
     if (is_dir_path(volname, path)) return VFS_MODE_DIR_DEFAULT;
     return VFS_MODE_SYS_DEFAULT;
 }
@@ -385,6 +385,35 @@ static int check_parent_write(const char *volname, const char *path,
     return inode_perm(in, cred, VFS_W | VFS_X);
 }
 
+/* sticky 目录（如 /TMP 01777）：非 root 且非目录属主时，只能删除/改名
+ * 自己拥有的目录项。 */
+static int check_sticky(const char *volname, const char *path,
+                        const struct vfs_cred *cred) {
+    if (cred->euid == VFS_UID_ROOT) return OK;
+
+    char parent[PATH_MAX_LEN];
+    int n = (int)strlen(path);
+    int cut = 0;
+    for (int i = n - 1; i > 0; i--) {
+        if (path[i] == '/') { cut = i; break; }
+    }
+    if (cut <= 0) {
+        strcpy(parent, "/");
+    } else {
+        if (cut >= PATH_MAX_LEN) return ENAMETOOLONG;
+        memcpy(parent, path, (uint32_t)cut);
+        parent[cut] = '\0';
+    }
+
+    struct vfs_inode *p = inode_get(volname, parent);
+    if (!p || !(p->mode & VFS_S_ISVTX)) return OK;   /* 非 sticky 目录 */
+    if (cred->euid == p->uid) return OK;             /* 目录属主 */
+
+    struct vfs_inode *child = inode_find(volname, path);
+    if (child && cred->euid == child->uid) return OK; /* 文件属主 */
+    return EPERM;
+}
+
 /* ---------- 文件操作 ---------- */
 
 fd_t vfs_open(const char *path, int flags) {
@@ -465,6 +494,8 @@ int vfs_unlink(const char *path) {
     current_cred(&cred);
     int pr = check_parent_write(rp.vol->name, rp.path, &cred);
     if (pr != OK) return pr;
+    pr = check_sticky(rp.vol->name, rp.path, &cred);
+    if (pr != OK) return pr;
 
     int rc = fs_unlink(path);
     if (rc == OK) {
@@ -504,6 +535,8 @@ int vfs_rmdir(const char *path) {
     current_cred(&cred);
     int pr = check_parent_write(rp.vol->name, rp.path, &cred);
     if (pr != OK) return pr;
+    pr = check_sticky(rp.vol->name, rp.path, &cred);
+    if (pr != OK) return pr;
 
     int rc = fs_rmdir(path);
     if (rc == OK) {
@@ -525,8 +558,15 @@ int vfs_rename(const char *old_path, const char *new_path) {
     current_cred(&cred);
     int pr = check_parent_write(old_rp.vol->name, old_rp.path, &cred);
     if (pr != OK) return pr;
+    pr = check_sticky(old_rp.vol->name, old_rp.path, &cred);
+    if (pr != OK) return pr;
     pr = check_parent_write(new_rp.vol->name, new_rp.path, &cred);
     if (pr != OK) return pr;
+    /* 覆盖 sticky 目录中的已有目标时，同样要求目标属主或目录属主。 */
+    if (path_exists(new_path) == 1) {
+        pr = check_sticky(new_rp.vol->name, new_rp.path, &cred);
+        if (pr != OK) return pr;
+    }
 
     int rc = fs_rename(old_path, new_path);
     if (rc == OK) {
