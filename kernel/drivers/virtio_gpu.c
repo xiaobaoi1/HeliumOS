@@ -9,6 +9,8 @@
 #include <virtio_gpu.h>
 #include <pci.h>
 #include <io.h>
+#include <irq.h>
+#include <errno.h>
 #include <pmm.h>
 #include <kmap.h>
 #include <fb.h>
@@ -36,6 +38,7 @@
 #define VIO_QUEUE_SELECT   0x0E
 #define VIO_QUEUE_NOTIFY   0x10
 #define VIO_STATUS         0x12
+#define VIO_ISR_STATUS     0x13
 #define VIO_DEVICE_CONFIG  0x14
 #define VIO_GPU_SCANOUTS   0x08
 
@@ -165,8 +168,20 @@ static uint32_t *g_fb_virt;
 static volatile uint8_t *g_common;
 static volatile uint8_t *g_notify;
 static volatile uint8_t *g_devcfg;
+static volatile uint8_t *g_isr;
 static uint32_t g_notify_mult;
 static uint16_t g_notify_off;
+
+/* PCI 共享 IRQ 要求每个设备都确认自己的中断；virtio-gpu 数据面
+ * 目前轮询 virtqueue，但必须读 ISR status 清除挂起中断，否则与
+ * AHCI 共用 IRQ 线时会形成中断风暴。 */
+static void virtio_gpu_irq(void) {
+    if (g_modern) {
+        if (g_isr) (void)*g_isr;
+    } else if (g_io) {
+        (void)inb(g_io + VIO_ISR_STATUS);
+    }
+}
 
 static void vg_delay(void) {
     for (volatile int i = 0; i < 10000; i++) { }
@@ -335,16 +350,17 @@ static uint32_t vg_bar_addr(const struct pci_device *d, int i) {
 }
 
 struct vg_capinfo {
-    int common_bar, notify_bar, dev_bar;
+    int common_bar, notify_bar, dev_bar, isr_bar;
     uint32_t common_off, common_len;
     uint32_t notify_off, notify_len, notify_mult;
     uint32_t dev_off, dev_len;
+    uint32_t isr_off, isr_len;
 };
 
 static int vg_parse_caps(const struct pci_device *d,
                          struct vg_capinfo *ci) {
     memset(ci, 0, sizeof(*ci));
-    ci->common_bar = ci->notify_bar = ci->dev_bar = -1;
+    ci->common_bar = ci->notify_bar = ci->dev_bar = ci->isr_bar = -1;
 
     uint8_t ptr = cfg8(d, 0x34) & 0xFC;
     for (int guard = 0; ptr && guard < 32; guard++) {
@@ -364,6 +380,10 @@ static int vg_parse_caps(const struct pci_device *d,
                 ci->notify_off = off;
                 ci->notify_len = len;
                 ci->notify_mult = cfg32(d, ptr + 16);
+            } else if (type == 3 && ci->isr_bar < 0) {
+                ci->isr_bar = bar;
+                ci->isr_off = off;
+                ci->isr_len = len;
             } else if (type == 4 && ci->dev_bar < 0) {
                 ci->dev_bar = bar;
                 ci->dev_off = off;
@@ -398,6 +418,14 @@ static int vg_modern_init(const struct pci_device *d) {
     g_notify += ci.notify_off;
     g_devcfg += ci.dev_off;
     g_notify_mult = ci.notify_mult ? ci.notify_mult : 1;
+
+    if (ci.isr_bar >= 0) {
+        uint32_t isr_base = vg_bar_addr(d, ci.isr_bar);
+        if (isr_base) {
+            uint8_t *m = (uint8_t*)kmap(isr_base, 0x4000);
+            if (m) g_isr = (volatile uint8_t*)(m + ci.isr_off);
+        }
+    }
 
     uint32_t scanouts = *(volatile uint32_t *)(g_devcfg + VIO_GPU_SCANOUTS);
     kprintf("[VGPU] modern num_scanouts=%u\n", scanouts);
@@ -561,6 +589,12 @@ int virtio_gpu_init(void) {
         kprintf("[VGPU] framebuffer setup failed\n");
         g_active = 0;
         return -1;
+    }
+    if (dev->interrupt_line < IRQ_MAX) {
+        if (irq_register(dev->interrupt_line, virtio_gpu_irq, "virtio-gpu") == OK)
+            kprintf("[VGPU] IRQ %d enabled\n", dev->interrupt_line);
+        else
+            kprintf("[VGPU] IRQ %d register failed\n", dev->interrupt_line);
     }
     return 0;
 }

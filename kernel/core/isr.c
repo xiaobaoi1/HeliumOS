@@ -114,8 +114,9 @@ void isr_handler(struct registers *regs) {
 
         int sig = signal_from_exception(regs->int_no);
 
-        kprintf("[USER FAULT] pid=%d int=%d sig=%d cr2=0x%x eip=0x%x\n",
-                (int)cur->pid, (int)regs->int_no, sig, cr2, regs->eip);
+        kprintf("[USER FAULT] pid=%d int=%d sig=%d cr2=0x%x eip=0x%x esp=0x%x uesp=0x%x ebp=0x%x\n",
+                (int)cur->pid, (int)regs->int_no, sig, cr2, regs->eip,
+                regs->esp, regs->user_esp, regs->ebp);
 
         struct sig_action *a = &cur->sig_actions[sig];
         if (a->handler == SIG_DFL || a->handler == SIG_IGN) {
