@@ -858,6 +858,7 @@ static int sys_kill(proc_handle_t h, int sig) {
     }
 
     if (target->zombie) return EINVAL;
+    if (target->flags & TASK_FLAG_KTHREAD) return EPERM;
 
     if (sig == SIGKILL) {
         if (target == cur) return EPERM;   /* 自杀用 exit */
@@ -1077,6 +1078,7 @@ static int sys_proc_open(uint32_t pid, uint8_t access) {
     struct task *target = proc_find_by_pid(pid);
     if (!target) return ENOENT;
     if (target->zombie) return ENOENT;
+    if (target->flags & TASK_FLAG_KTHREAD) return EPERM;
 
     return proc_handle_alloc(target, access);
 }

@@ -62,6 +62,8 @@ int proc_list(uint32_t *pids, int max) {
     int n = 0;
     for (struct task *t = proc_list_head; t && n < max; t = t->proc_next) {
         if (t->zombie) continue;
+        /* 内核线程不暴露给用户态任务列表/任务管理器。 */
+        if (t->flags & TASK_FLAG_KTHREAD) continue;
         pids[n++] = t->pid;
     }
     return n;
