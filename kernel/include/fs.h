@@ -86,6 +86,9 @@ void fs_invalidate_volume(struct volume *vol);
 /* 刷新所有文件系统/块设备的挂起写入；关机、重启前调用。 */
 void fs_sync_all(void);
 
+/* 刷新指定文件所在设备的挂起写入（per-fd fsync）。 */
+int fs_sync_fd(fd_t fd);
+
 /* ---------- 文件 API ---------- */
 fd_t fs_open(const char *path, int flags);
 int  fs_read(fd_t fd, void *buf, uint32_t n);

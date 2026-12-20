@@ -113,8 +113,13 @@ sector bcache（read / write / dirty / flush）
 FAT32 通过 blockdev + bcache 读写
 连续整扇区写合并
 SYS_FS_SYNC（用户态 fs_sync）
+SYS_FS_FSYNC（per-fd fsync）
 SYS_REBOOT -> fs_sync_all -> bcache_flush_all -> blockdev_flush_all
 AHCI FLUSH CACHE EXT
+共享 IRQ 链（AHCI + rtl8139/e1000 共用 PCI IRQ）
+AHCI 中断完成：kworker/用户等待 PORT_IS.DHRS，IRQ 唤醒；启动早期回退轮询
+bcache 连续 dirty 扇区合并写回（最多 16 扇区 bounce）
+bcache 满且全 dirty 时先回写再重试分配
 ```
 
 当前写入语义：
@@ -126,12 +131,23 @@ fs_sync()/fs_sync_all() 等待 bcache + 块设备 flush
 SYS_REBOOT 前执行 fs_sync_all()
 ```
 
-注意：尚未实现 AHCI IRQ DMA、共享 IRQ 和完整掉电事务日志；
-当前 bcache 以单 worker 串行执行块请求，后续再补真异步驱动。
+注意：AHCI 目前是“提交 DMA 命令后阻塞 kworker 等待 IRQ 完成”，不是
+多请求队列并行；尚未实现完整掉电事务日志。ATA PIO/BMIDE 仍走 kworker
+串行同步回退。
+
+## 用户态权限与可写目录
+
+VFS 权限模型下普通用户只能写自己的 `SYS:/USERS/<name>` 与 `SYS:/TMP`：
+
+- `init` 为会话提供 `USER` / `HOME` / `USERPROFILE` / `DESKTOP` / `TMPDIR`；
+- `term` 启动 shell 时传递上述环境，shell 启动后 `chdir(HOME)`；
+- `/TMP` 默认权限 0777；
+- `open(..., O_CREAT, mode)` 保留执行位，TCC 生成的 ELF 为 0777；
+- `kilo` 保存文件时显式传 0644。
 
 ## 后续阶段
 
-1. AHCI IRQ DMA、共享 IRQ；ATA PIO/BMIDE 真异步 worker；
-2. bcache dirty 满时主动驱逐/限流、读预取；
-3. `fsync(fd)` / close 语义细化；
+1. ATA PIO/BMIDE 真异步 worker；AHCI 多命令队列并行；
+2. bcache 读预取、按设备/超时更精细的写回限流；
+3. `fsync(fd)` / close 语义细化（当前 fsync 刷新整个设备）；
 4. 热拔出和掉电场景的完整一致性测试；

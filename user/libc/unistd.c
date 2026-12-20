@@ -16,6 +16,14 @@ int unlinkat(int dirfd, const char *pathname, int flags) {
     return fs_unlink(pathname);
 }
 
+extern int fd_to_handle(int fd);
+
+int fsync(int fd) {
+    int h = fd_to_handle(fd);
+    if (h < 0) return -1;
+    return fs_fsync(h);
+}
+
 int access(const char *pathname, int mode) {
     (void)mode;
     int fd = fs_open(pathname, FS_O_RDONLY);

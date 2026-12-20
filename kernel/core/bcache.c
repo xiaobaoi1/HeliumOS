@@ -12,6 +12,8 @@
 
 #define BCACHE_MAX       8192
 #define BCACHE_SECTOR    512u
+#define BCACHE_COALESCE_MAX 16
+#define BCACHE_PAGE_SIZE 4096u
 
 struct bcache_entry {
     struct blockdev *bd;
@@ -107,18 +109,18 @@ static int bcache_do_read(struct blockdev *bd, uint32_t lba,
     return blockdev_wait(&req);
 }
 
-static int bcache_do_write(struct blockdev *bd, uint32_t lba,
-                           struct bcache_entry *e) {
+static int bcache_do_write_multi(struct blockdev *bd, uint32_t lba,
+                                 uint32_t count, const uint8_t *buf) {
     struct block_request req;
     memset(&req, 0, sizeof(req));
     req.bd = bd;
     req.op = BLOCK_OP_WRITE;
     req.lba = lba;
-    req.count = 1;
-    req.buf = e->data;
+    req.count = count;
+    req.buf = (void*)buf;
 
     if (!get_current_task()) {
-        return blockdev_write(bd, lba, 1, e->data);
+        return blockdev_write(bd, lba, count, buf);
     }
 
     int r = blockdev_submit(&req);
@@ -126,9 +128,15 @@ static int bcache_do_write(struct blockdev *bd, uint32_t lba,
     return blockdev_wait(&req);
 }
 
+static int bcache_do_write(struct blockdev *bd, uint32_t lba,
+                           struct bcache_entry *e) {
+    return bcache_do_write_multi(bd, lba, 1, e->data);
+}
+
 int bcache_read(struct blockdev *bd, uint32_t lba, uint8_t *out) {
     if (!bd || !out) return EINVAL;
 
+    int retried = 0;
     for (;;) {
         uint32_t flags = irq_save_flags();
         struct bcache_entry *e = find_entry_locked(bd, lba);
@@ -157,7 +165,11 @@ int bcache_read(struct blockdev *bd, uint32_t lba, uint8_t *out) {
             e = alloc_entry_locked(bd, lba);
             if (!e) {
                 irq_restore_flags(flags);
-                return ENOSPC;
+                if (retried++) return ENOSPC;
+                /* 缓存已满且都是 dirty：先回写释放干净槽位，再重试。 */
+                int fr = bcache_flush_all();
+                if (fr < 0) return fr;
+                continue;
             }
             e->busy = 1;
         }
@@ -187,6 +199,7 @@ int bcache_read(struct blockdev *bd, uint32_t lba, uint8_t *out) {
 int bcache_write(struct blockdev *bd, uint32_t lba, const uint8_t *in) {
     if (!bd || !in) return EINVAL;
 
+    int retried = 0;
     for (;;) {
         uint32_t flags = irq_save_flags();
         struct bcache_entry *e = find_entry_locked(bd, lba);
@@ -194,7 +207,10 @@ int bcache_write(struct blockdev *bd, uint32_t lba, const uint8_t *in) {
             e = alloc_entry_locked(bd, lba);
             if (!e) {
                 irq_restore_flags(flags);
-                return ENOSPC;
+                if (retried++) return ENOSPC;
+                int fr = bcache_flush_all();
+                if (fr < 0) return fr;
+                continue;
             }
         }
 
@@ -244,6 +260,67 @@ static int flush_entry(struct bcache_entry *e) {
     return status;
 }
 
+/* 把同一设备上连续的 dirty 扇区合并为一个多扇区写请求。
+ * 使用临时 bounce buffer；分配失败时退回单扇区写。 */
+static int flush_group(struct bcache_entry *first) {
+    if (!first) return 0;
+
+    uint32_t flags = irq_save_flags();
+    if (!first->bd || !first->dirty || first->busy) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    struct blockdev *bd = first->bd;
+    uint32_t lba0 = first->lba;
+    irq_restore_flags(flags);
+
+    uint32_t bytes = BCACHE_COALESCE_MAX * BCACHE_SECTOR;
+    uint32_t pages = (bytes + BCACHE_PAGE_SIZE - 1) / BCACHE_PAGE_SIZE;
+    uint32_t phys = pmm_alloc_pages(pages);
+    if (!phys) return flush_entry(first);
+    uint8_t *bounce = (uint8_t*)PHYS_TO_VIRT(phys);
+
+    struct bcache_entry *group[BCACHE_COALESCE_MAX];
+    int n = 0;
+
+    flags = irq_save_flags();
+    if (!first->bd || first->bd != bd || !first->dirty || first->busy) {
+        irq_restore_flags(flags);
+        pmm_free_pages(phys, pages);
+        return 0;
+    }
+
+    struct bcache_entry *e = first;
+    while (e && n < BCACHE_COALESCE_MAX &&
+           e->bd == bd && e->dirty && !e->busy &&
+           e->lba == lba0 + (uint32_t)n) {
+        e->busy = 1;
+        group[n] = e;
+        memcpy(bounce + (uint32_t)n * BCACHE_SECTOR, e->data, BCACHE_SECTOR);
+        n++;
+        if (n < BCACHE_COALESCE_MAX)
+            e = find_entry_locked(bd, lba0 + (uint32_t)n);
+    }
+    irq_restore_flags(flags);
+
+    if (n == 0) {
+        pmm_free_pages(phys, pages);
+        return 0;
+    }
+
+    int status = bcache_do_write_multi(bd, lba0, (uint32_t)n, bounce);
+
+    flags = irq_save_flags();
+    for (int i = 0; i < n; i++) {
+        if (status == 0) group[i]->dirty = 0;
+        group[i]->busy = 0;
+    }
+    irq_restore_flags(flags);
+    for (int i = 0; i < n; i++) wait_queue_wake(group[i]);
+    pmm_free_pages(phys, pages);
+    return status;
+}
+
 int bcache_flush_device(struct blockdev *bd) {
     if (!bd) return 0;
     int result = 0;
@@ -251,10 +328,10 @@ int bcache_flush_device(struct blockdev *bd) {
     for (int i = 0; i < BCACHE_MAX; i++) {
         uint32_t flags = irq_save_flags();
         struct bcache_entry *e = &g_cache[i];
-        int match = (e->bd == bd && e->dirty);
+        int match = (e->bd == bd && e->dirty && !e->busy);
         irq_restore_flags(flags);
         if (!match) continue;
-        int r = flush_entry(e);
+        int r = flush_group(e);
         if (r < 0 && result == 0) result = r;
     }
     return result;
@@ -265,10 +342,10 @@ int bcache_flush_all(void) {
     for (int i = 0; i < BCACHE_MAX; i++) {
         uint32_t flags = irq_save_flags();
         struct bcache_entry *e = &g_cache[i];
-        int match = (e->bd && e->dirty);
+        int match = (e->bd && e->dirty && !e->busy);
         irq_restore_flags(flags);
         if (!match) continue;
-        int r = flush_entry(e);
+        int r = flush_group(e);
         if (r < 0 && result == 0) result = r;
     }
     return result;

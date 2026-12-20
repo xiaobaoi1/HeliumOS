@@ -27,6 +27,7 @@
 #define PORT_CI      0x38
 
 #define GHC_AE       (1u << 31)
+#define GHC_IE       (1u << 1)
 
 #define CMD_ST       (1u << 0)
 #define CMD_SUD      (1u << 1)
@@ -41,12 +42,20 @@
 #define SIG_ATA   0x00000101
 #define SIG_ATAPI 0xEB140101
 
+#define IS_DHRS   (1u << 0)
+#define IS_PSS    (1u << 1)
+#define IS_DSS    (1u << 2)
+#define IS_SDBS   (1u << 3)
 #define IS_TFES   (1u << 30)
 #define IS_HBFS   (1u << 29)
 #define IS_HBDS   (1u << 28)
 #define IS_IFS    (1u << 27)
 #define IS_INFS   (1u << 26)
 #define IS_OFS    (1u << 24)
+
+#define AHCI_ERR_BITS (IS_TFES | IS_HBFS | IS_HBDS | IS_IFS | IS_INFS | IS_OFS)
+/* D2H 命令完成中断 + 错误中断；PIO 命令不使用 NCQ，DHRS 足够。 */
+#define AHCI_PORT_IE  (IS_DHRS | AHCI_ERR_BITS)
 
 #define FIS_TYPE_REG_H2D  0x27
 

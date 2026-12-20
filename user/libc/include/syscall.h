@@ -54,6 +54,7 @@
 #define SYS_BLOCK_READ    179  /* (id,lba,count,buf) root only */
 #define SYS_BLOCK_WRITE   180  /* (id,lba,count,buf) root only */
 #define SYS_FS_SYNC       181  /* 刷新 dirty cache / 块设备 */
+#define SYS_FS_FSYNC      182  /* (fd) 刷新该文件所在设备 */
 
 struct block_info {
     uint32_t id;
@@ -669,6 +670,10 @@ static inline int fs_truncate(int fd) {
 
 static inline int fs_sync(void) {
     return __syscall(SYS_FS_SYNC, 0, 0, 0);
+}
+
+static inline int fs_fsync(int fd) {
+    return __syscall(SYS_FS_FSYNC, fd, 0, 0);
 }
 
 static inline int fs_getcwd(char *buf, int size) {

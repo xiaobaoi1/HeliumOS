@@ -14,9 +14,34 @@ void fs_init(void) {
     kprintf("[FS] Initialized\n");
 }
 
+static struct fs_handle *fs_get(fd_t fd);
+
 void fs_sync_all(void) {
     (void)bcache_flush_all();
     blockdev_flush_all();
+}
+
+int fs_sync_fd(fd_t fd) {
+    struct fs_handle *h = fs_get(fd);
+    if (!h || !h->vol) return EBADF;
+
+    struct blockdev *bd = NULL;
+    if (h->vol->blockdev_id)
+        bd = blockdev_get(h->vol->blockdev_id);
+    if (!bd && h->vol->fs_type == VOL_FS_FAT32 && h->vol->fs_private) {
+        struct fat32_volume *fv = (struct fat32_volume*)h->vol->fs_private;
+        bd = fv->bd;
+    }
+    if (bd) {
+        int r = bcache_flush_device(bd);
+        blockdev_flush(bd);
+        return r < 0 ? r : OK;
+    }
+    if (h->vol->fs_type == VOL_FS_FAT32 && h->vol->fs_private) {
+        struct fat32_volume *fv = (struct fat32_volume*)h->vol->fs_private;
+        if (fv->dev) ata_flush(fv->dev);
+    }
+    return OK;
 }
 
 /* ---------- 句柄分配 ---------- */

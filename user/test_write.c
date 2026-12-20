@@ -73,7 +73,9 @@ int main(int argc, char **argv) {
     const char *msg = "hello fat32 write!";
     int n = fs_write(fd, msg, strlen(msg));
     check_eq(n, (int)strlen(msg), "fs_write");
+    check(fs_fsync(fd) == 0, "fs_fsync");
     fs_close(fd);
+    check(fs_sync() == 0, "fs_sync");
 
     /* ---------- 2. 重新打开读回 ---------- */
     section("reopen + read");
@@ -107,7 +109,9 @@ int main(int argc, char **argv) {
             if (r > 0) total += r;
         }
         check_eq(total, 3000, "write 3000 bytes");
+        check(fs_fsync(fd) == 0, "fs_fsync big");
         fs_close(fd);
+        check(fs_sync() == 0, "fs_sync big");
     }
 
     /* ---------- 4. 读回大文件 ---------- */

@@ -8,6 +8,10 @@
 #include <printf.h>
 #include <string.h>
 #include <stdint.h>
+#include <errno.h>
+#include <irq.h>
+#include <kthread.h>
+#include <scheduler.h>
 
 struct ahci_port_state {
     uint8_t  implemented;
@@ -19,6 +23,8 @@ struct ahci_port_state {
     uint32_t ct_phys;
     uint32_t dma_phys;
     uint32_t dma_pages;
+    volatile uint32_t irq_done;
+    volatile uint32_t irq_is;
 };
 
 struct ahci_cmd_header {
@@ -68,6 +74,7 @@ struct fis_reg_h2d {
 
 static volatile uint32_t *g_abar = NULL;
 static int g_ready = 0;
+static int g_irq_registered = 0;
 static struct ahci_port_state g_ports[AHCI_MAX_PORTS];
 static int g_dev_count = 0;
 
@@ -75,6 +82,23 @@ static inline uint32_t ahci_read(uint32_t off) { return g_abar[off / 4]; }
 static inline void ahci_write(uint32_t off, uint32_t v) { g_abar[off / 4] = v; }
 static inline uint32_t port_read(uint8_t p, uint32_t o) { return ahci_read(AHCI_PORT_BASE(p) + o); }
 static inline void port_write(uint8_t p, uint32_t o, uint32_t v) { ahci_write(AHCI_PORT_BASE(p) + o, v); }
+
+static void ahci_irq(void) {
+    if (!g_abar) return;
+    uint32_t global_is = ahci_read(AHCI_IS);
+    for (int p = 0; p < AHCI_MAX_PORTS; p++) {
+        if (!g_ports[p].implemented) continue;
+        uint32_t is = port_read((uint8_t)p, PORT_IS);
+        if (!is) continue;
+        port_write((uint8_t)p, PORT_IS, is);   /* W1C */
+        if (is & (IS_DHRS | AHCI_ERR_BITS)) {
+            g_ports[p].irq_is = is;
+            g_ports[p].irq_done = 1;
+            wait_queue_wake(&g_ports[p]);
+        }
+    }
+    if (global_is) ahci_write(AHCI_IS, global_is);
+}
 
 static void port_stop(uint8_t p) {
     uint32_t cmd = port_read(p, PORT_CMD);
@@ -137,7 +161,7 @@ static int ahci_port_attach(int p) {
     port_write(p, PORT_FB,   fb);
     port_write(p, PORT_FBU,  0);
     port_write(p, PORT_IS, 0xFFFFFFFF);
-    port_write(p, PORT_IE, 0);
+    port_write(p, PORT_IE, AHCI_PORT_IE);
 
     port_start(p);
     for (int i = 0; i < 1000000; i++) {
@@ -165,6 +189,7 @@ static void ahci_port_detach(int p) {
 }
 
 static int ahci_init_one(const struct pci_device *dev) {
+    g_irq_registered = 0;
     uint32_t bar5 = pci_read_config(dev->bus, dev->slot, dev->func, 0x24);
     if (bar5 & 0x1) {
         kprintf("[AHCI] BAR5 is I/O space, unsupported\n");
@@ -192,7 +217,7 @@ static int ahci_init_one(const struct pci_device *dev) {
     uint32_t pi  = ahci_read(AHCI_PI);
     kprintf("[AHCI] abar=0x%x cap=0x%x vs=0x%x pi=0x%x\n", mmio, cap, vs, pi);
 
-    ahci_write(AHCI_GHC, ahci_read(AHCI_GHC) | GHC_AE);
+    ahci_write(AHCI_GHC, ahci_read(AHCI_GHC) | GHC_AE);   /* 中断使能延后到 IRQ 注册后 */
 
     memset(g_ports, 0, sizeof(g_ports));
     g_dev_count = 0;
@@ -208,6 +233,18 @@ static int ahci_init_one(const struct pci_device *dev) {
         kprintf("[AHCI] port %d: ssts=0x%x det=%u sig=0x%x\n",
                 p, ssts, det, sig);
         (void)ahci_port_attach(p);
+    }
+
+    /* 共享 PCI IRQ：与 rtl8139/e1000 等设备共用中断线。 */
+    if (g_dev_count > 0 && dev->interrupt_line < IRQ_MAX) {
+        if (irq_register((uint8_t)dev->interrupt_line, ahci_irq, "ahci") == OK) {
+            g_irq_registered = 1;
+            ahci_write(AHCI_GHC, ahci_read(AHCI_GHC) | GHC_IE);
+            kprintf("[AHCI] IRQ %d enabled\n", dev->interrupt_line);
+        } else {
+            kprintf("[AHCI] IRQ %d register failed, using polling\n",
+                    dev->interrupt_line);
+        }
     }
 
     g_ready = 1;
@@ -258,6 +295,49 @@ int ahci_get_port(int idx) {
     return -1;
 }
 
+/* 等待命令完成。有进程上下文且 IRQ 已启用时睡眠等待中断；
+ * 启动早期/无进程上下文回退轮询。 */
+static int ahci_wait_done(uint8_t port) {
+    struct ahci_port_state *ap = &g_ports[port];
+    struct task *cur = get_current_task();
+
+    if (cur && g_irq_registered) {
+        uint32_t flags = irq_save_flags();
+        while (!ap->irq_done) {
+            cur->wait_chan = ap;
+            block_current(TASK_STATE_WAITING_IO);
+            irq_restore_flags(flags);
+            schedule();
+            cur->wait_chan = NULL;
+            flags = irq_save_flags();
+        }
+        irq_restore_flags(flags);
+
+        uint32_t is = ap->irq_is;
+        if (is & AHCI_ERR_BITS) {
+            kprintf("[AHCI] port %d error is=0x%x\n", port, is);
+            return -1;
+        }
+        return 0;
+    }
+
+    int timeout = 100000000;
+    while (timeout-- > 0) {
+        if (!(port_read(port, PORT_CI) & 1)) break;
+    }
+    if (timeout <= 0) {
+        kprintf("[AHCI] port %d cmd timeout\n", port);
+        return -1;
+    }
+
+    uint32_t is = port_read(port, PORT_IS);
+    if (is & AHCI_ERR_BITS) {
+        kprintf("[AHCI] port %d error is=0x%x\n", port, is);
+        return -1;
+    }
+    return 0;
+}
+
 static int ahci_issue(uint8_t port, int write, uint32_t lba,
                       uint32_t count, uint32_t dma_phys) {
     struct ahci_port_state *ap = &g_ports[port];
@@ -293,24 +373,11 @@ static int ahci_issue(uint8_t port, int write, uint32_t lba,
     cl[0].ctba   = ap->ct_phys;
     cl[0].ctbau  = 0;
 
+    ap->irq_done = 0;
+    ap->irq_is = 0;
     port_write(port, PORT_IS, 0xFFFFFFFF);
     port_write(port, PORT_CI, 1);
-
-    int timeout = 100000000;
-    while (timeout-- > 0) {
-        if (!(port_read(port, PORT_CI) & 1)) break;
-    }
-    if (timeout <= 0) {
-        kprintf("[AHCI] port %d cmd timeout\n", port);
-        return -1;
-    }
-
-    uint32_t is = port_read(port, PORT_IS);
-    if (is & (IS_TFES | IS_HBFS | IS_HBDS | IS_IFS | IS_INFS | IS_OFS)) {
-        kprintf("[AHCI] port %d error is=0x%x\n", port, is);
-        return -1;
-    }
-    return 0;
+    return ahci_wait_done(port);
 }
 
 int ahci_flush(uint8_t port) {
@@ -337,24 +404,11 @@ int ahci_flush(uint8_t port) {
     cl[0].ctba  = ap->ct_phys;
     cl[0].ctbau = 0;
 
+    ap->irq_done = 0;
+    ap->irq_is = 0;
     port_write(port, PORT_IS, 0xFFFFFFFF);
     port_write(port, PORT_CI, 1);
-
-    int timeout = 100000000;
-    while (timeout-- > 0) {
-        if (!(port_read(port, PORT_CI) & 1)) break;
-    }
-    if (timeout <= 0) {
-        kprintf("[AHCI] port %d flush timeout\n", port);
-        return -1;
-    }
-
-    uint32_t is = port_read(port, PORT_IS);
-    if (is & (IS_TFES | IS_HBFS | IS_HBDS | IS_IFS | IS_INFS | IS_OFS)) {
-        kprintf("[AHCI] port %d flush error is=0x%x\n", port, is);
-        return -1;
-    }
-    return 0;
+    return ahci_wait_done(port);
 }
 
 int ahci_read_sectors(uint8_t port, uint32_t lba, uint32_t count,

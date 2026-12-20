@@ -1537,6 +1537,9 @@ void syscall_handler(struct registers *regs) {
             fs_sync_all();
             ret = OK;
             break;
+        case SYS_FS_FSYNC:
+            ret = fs_sync_fd((fd_t)arg1);
+            break;
         case SYS_GETCWD:
             if (check_user_range(arg1, arg2) < 0) {
                 ret = EFAULT;

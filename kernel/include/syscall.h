@@ -140,6 +140,7 @@
 #define SYS_BLOCK_READ    179  /* (id,lba,count,buf) root only */
 #define SYS_BLOCK_WRITE   180  /* (id,lba,count,buf) root only */
 #define SYS_FS_SYNC       181  /* 刷新 dirty cache / 块设备 */
+#define SYS_FS_FSYNC      182  /* (fd) 刷新该文件所在设备的挂起写入 */
 
 
 

@@ -59,6 +59,7 @@ int     rmdir(const char *path);
 int     unlink(const char *pathname);
 int     unlinkat(int dirfd, const char *pathname, int flags);
 int     chdir(const char *path);
+int     fsync(int fd);
 int     execvp(const char *file, char *const argv[]);
 char   *getcwd(char *buf, size_t size);
 
