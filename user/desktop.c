@@ -75,8 +75,6 @@ static unsigned int *g_wall_pixels;
 static int g_wall_bmp_state = 0;
 static unsigned int *g_wall_bmp_cache = NULL;
 
-/* 个性化壁纸：配置写在 %USERPROFILE%\WALLPAPER.CFG，内容是一个 BMP 路径，
- * 或 "DEFAULT" 表示回到内置渐变。设置程序写入，桌面每 500ms 轮询一次。 */
 static char g_wall_bmp_path[256] = "SYS:/SHARE/BACKGROUND.BMP";
 static char g_wall_cfg_path[256] = "";
 static char g_wall_cfg_seen[256] = "";
@@ -411,7 +409,6 @@ static void redraw_selection_changed(const uint8_t *old_sel) {
 #define FM_TOP_BAR_H (FM_NAV_H + FM_CMD_H)
 #define FM_ROW_H     30
 
-/* 资源管理器配色（WinUI 3 风格深色） */
 #define FM_COL_BG        0x202020
 #define FM_COL_SIDEBAR   0x1B1B1B
 #define FM_COL_TOPBAR    0x202020
@@ -437,14 +434,12 @@ static void redraw_selection_changed(const uint8_t *old_sel) {
 
 #define FM_SCROLL_W      10
 
-/* 导航栏按钮与命令栏按钮 */
 #define FM_NAV_BTN       28
 #define FM_NAV_BTN_GAP   4
 #define FM_NAV_PAD       8
 #define FM_HIST_MAX      16
 #define FM_SEARCH_MAX    64
 
-/* 命令栏按钮下标 */
 #define FM_CMD_NEW       0
 #define FM_CMD_COPY      1
 #define FM_CMD_CUT       2
@@ -454,7 +449,6 @@ static void redraw_selection_changed(const uint8_t *old_sel) {
 #define FM_CMD_SHARE     6
 #define FM_CMD_COUNT     7
 
-/* 侧栏快速访问项 */
 #define FM_NAV_DESKTOP  0
 #define FM_NAV_PICTURES  1
 #define FM_NAV_MUSIC     2
@@ -494,7 +488,6 @@ struct fm_win {
     int nav_sel;          /* 侧栏选中项 */
     int nav_hover;        /* 侧栏悬停项 */
 
-    /* ========== 导航栏 / 命令栏 / 搜索状态 ========== */
     char hist[FM_HIST_MAX][128];
     int  hist_n;               /* 历史条目数 */
     int  hist_i;               /* 当前条目下标 */
@@ -506,14 +499,12 @@ struct fm_win {
     char search_paths[FM_SEARCH_MAX][256];
     int  search_is_dir[FM_SEARCH_MAX];
     char search_query[64];
-    /* ================================================ */
 
     int  esc_state;
     int  esc_len;
     char esc_buf[8];
     int  esc_was_ui;
 
-    /* ========== 路径栏全选 / 选区编辑状态 ========== */
     int  path_fresh;               /* 1 = 整段全选高亮 */
     int  sel_active;               /* 1 = 有鼠标选中的子选区 */
     int  sel_start;                /* 选区起始 UTF-8 字节偏移 */
@@ -522,7 +513,6 @@ struct fm_win {
     int  mouse_sel_anchor;         /* 按下时的锚点（字节偏移） */
     int  mouse_sel_start_x;        /* 按下时的鼠标 x 坐标 */
     int  mouse_sel_fresh_enter;    /* 1 = 本次按下是从非编辑状态进入（首次点击） */
-    /* ================================================== */
 
     int drag_candidate;
     int drag_moved;
@@ -595,7 +585,6 @@ static void fm_publish(struct fm_win *w) {
 }
 
 
-/* 计算文本前 bytes 个字节对应的像素宽度 */
 static int fm_text_prefix_width(const char *txt, int bytes) {
     int w = 0, n = 0;
     while (*txt && n < bytes) {
@@ -610,7 +599,6 @@ static int fm_text_prefix_width(const char *txt, int bytes) {
     return w;
 }
 
-/* 根据鼠标 x 坐标计算文本中的 UTF-8 字节偏移 */
 static int fm_char_index_at(int text_x0, int mx, const char *txt) {
     int char_x = text_x0;
     int byte_off = 0;
@@ -1154,6 +1142,16 @@ static void fm_redraw_scroll(struct fm_win *w) {
     fm_publish(w);
 }
 
+/* spawn 之后立刻释放父进程侧句柄。proc_handle 表只有 8 个槽
+ * （PROC_MAX_HANDLES），desktop 之前每次 spawn 都不关，开过几次应用后
+ * 整个桌面就再也拉不起新进程（设置/控件库点击无反应）。 */
+static int spawn_and_close(const char *path, char *const argv[],
+                           struct spawn_params *sp) {
+    int h = proc_spawn(path, argv, sp);
+    if (h >= 0) proc_close(h);
+    return h;
+}
+
 static int exec_elf(const char *path) {
     if (!path || !path[0]) return -1;
 
@@ -1174,7 +1172,7 @@ static int exec_elf(const char *path) {
         .child_class = CLASS_USER,
         .child_caps = 0,
     };
-    return proc_spawn(path, argv, &sp);
+    return spawn_and_close(path, argv, &sp);
 }
 
 static void fm_path_join(const char *dir, const char *name, char *out, int out_size) {
@@ -4091,7 +4089,7 @@ static void spawn_term_argv(int cw, int ch, int x, int y,
     /* 先 spawn TERM，拿到子进程 pid，再创建 WM 窗口。
      * 否则窗口 owner 是 desktop；desktop 被关闭/重启时
      * cleanup_dead_windows() 会把所有已打开的终端一起清掉。 */
-    int h = proc_spawn("SYS:/SYSTEM/BIN/TERM", argv, &sp);
+    int h = spawn_and_close("SYS:/SYSTEM/BIN/TERM", argv, &sp);
     if (h < 0) {
         sys_shm_unlink(shm_name);
         pipe_unlink(ev_name);
@@ -4133,7 +4131,7 @@ static void spawn_netsurf(void) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    proc_spawn("SYS:/APPS/NETSURF", argv, &sp);
+    spawn_and_close("SYS:/APPS/NETSURF", argv, &sp);
 }
 
 static void spawn_about(void) {
@@ -4148,7 +4146,7 @@ static void spawn_about(void) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    proc_spawn("SYS:/APPS/ABOUT", argv, &sp);
+    spawn_and_close("SYS:/APPS/ABOUT", argv, &sp);
 }
 
 static void spawn_settings(void) {
@@ -4163,7 +4161,7 @@ static void spawn_settings(void) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    proc_spawn("SYS:/SYSTEM/BIN/SETTINGS", argv, &sp);
+    spawn_and_close("SYS:/SYSTEM/BIN/SETTINGS", argv, &sp);
 }
 
 static void spawn_gallery(void) {
@@ -4178,7 +4176,7 @@ static void spawn_gallery(void) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    proc_spawn("SYS:/SYSTEM/BIN/GALLERY", argv, &sp);
+    spawn_and_close("SYS:/SYSTEM/BIN/GALLERY", argv, &sp);
 }
 
 static void open_photo_file(const char *path) {
@@ -4190,7 +4188,7 @@ static void open_photo_file(const char *path) {
         .in_pty = -1, .out_pty = -1, .err_pty = -1, .flags = 0, .envp = (uint32_t)environ,
         .out_pid = 0, .child_class = CLASS_USER, .child_caps = 0,
     };
-    proc_spawn("SYS:/APPS/PHOTOS", argv, &sp);
+    spawn_and_close("SYS:/APPS/PHOTOS", argv, &sp);
 }
 
 static int open_archive_tool(const char *path) {
@@ -4206,7 +4204,7 @@ static int open_archive_tool(const char *path) {
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
-    return proc_spawn("SYS:/APPS/7ZGUI", argv, &sp);
+    return spawn_and_close("SYS:/APPS/7ZGUI", argv, &sp);
 }
 
 static void open_source_file(const char *path) {

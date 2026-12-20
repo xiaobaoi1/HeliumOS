@@ -54,7 +54,10 @@ int mui_context_init(struct mui_context *ctx,
     unsigned int addr = sys_mmap(0, shm_size,
                              PROT_READ | PROT_WRITE,
                              MAP_SHARED, shm_id, 0);
-    if ((int)addr <= 0) return -1;
+    if ((int)addr <= 0) {
+        sys_shm_unlink(shm_name);
+        return -1;
+    }
 
     ctx->hdr = (struct shm_hdr*)addr;
     ctx->pixels = (unsigned int*)(addr + SHM_HDR_SIZE);
@@ -72,12 +75,24 @@ int mui_context_init(struct mui_context *ctx,
 
     pipe_unlink(ev_name);
     int fds[2];
-    if (pipe_named(ev_name, fds) < 0) return -1;
+    if (pipe_named(ev_name, fds) < 0) {
+        /* 失败也要把已经建好的 shm 收回，否则每次失败都漏一个 shm 对象 */
+        sys_munmap(addr, shm_size);
+        sys_shm_unlink(shm_name);
+        return -1;
+    }
     ctx->ev_rd = fds[0];
     pipe_close(fds[1]);
 
     ctx->inbox_w = pipe_open(WM_INBOX_NAME, 1);
-    if (ctx->inbox_w < 0) return -1;
+    if (ctx->inbox_w < 0) {
+        pipe_close(ctx->ev_rd);
+        ctx->ev_rd = -1;
+        pipe_unlink(ev_name);
+        sys_munmap(addr, shm_size);
+        sys_shm_unlink(shm_name);
+        return -1;
+    }
 
     struct wm_request req;
     memset(&req, 0, sizeof(req));
@@ -92,8 +107,16 @@ int mui_context_init(struct mui_context *ctx,
     strncpy(req.shm_name, shm_name, sizeof(req.shm_name) - 1);
     strncpy(req.ev_name, ev_name, sizeof(req.ev_name) - 1);
     strncpy(req.title, title ? title : "", sizeof(req.title) - 1);
-    if (pipe_write(ctx->inbox_w, &req, sizeof(req)) != sizeof(req))
+    if (pipe_write(ctx->inbox_w, &req, sizeof(req)) != sizeof(req)) {
+        pipe_close(ctx->ev_rd);
+        ctx->ev_rd = -1;
+        pipe_close(ctx->inbox_w);
+        ctx->inbox_w = -1;
+        pipe_unlink(ev_name);
+        sys_munmap(addr, shm_size);
+        sys_shm_unlink(shm_name);
         return -1;
+    }
 
     return 0;
 }
@@ -111,15 +134,19 @@ void mui_context_destroy(struct mui_context *ctx) {
     }
 
     if (ctx->ev_rd >= 0) pipe_close(ctx->ev_rd);
+    if (ctx->ev_name[0]) pipe_unlink(ctx->ev_name);
     if (ctx->inbox_w >= 0) pipe_close(ctx->inbox_w);
     if (ctx->hdr)
         sys_munmap((unsigned int)ctx->hdr, shm_total_size(ctx->cw, ctx->ch));
+    if (ctx->shm_name[0]) sys_shm_unlink(ctx->shm_name);
 
     ctx->ev_rd = -1;
     ctx->inbox_w = -1;
     ctx->hdr = NULL;
     ctx->pixels = NULL;
     ctx->root = NULL;
+    ctx->ev_name[0] = '\0';
+    ctx->shm_name[0] = '\0';
 }
 
 static void dispatch_mouse_move(struct mui_context *ctx, int x, int y) {

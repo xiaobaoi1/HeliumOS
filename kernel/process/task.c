@@ -762,6 +762,7 @@ void task_terminate(struct task *t, int status) {
     fs_release_all(t);
     dev_release_all(t);
     ipc_release_all(t);
+    ipc_unlink_owned(t->pid);
     net_sock_release_all(t);
     proc_release_all_handles(t);
     pty_release_all(t);
@@ -802,6 +803,7 @@ void task_exit(struct task *task, int status) {
     fs_release_all(task);
     dev_release_all(task);
     ipc_release_all(task);
+    ipc_unlink_owned(task->pid);
     net_sock_release_all(task);
     proc_release_all_handles(task);    
     pty_release_all(task);

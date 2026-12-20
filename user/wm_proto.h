@@ -97,8 +97,8 @@ struct wm_request {
     uint32_t min_w, min_h;   /* 0 = 无约束 */
     uint32_t max_w, max_h;   /* 0 = 无约束 */
     uint32_t owner_pid;
-    char     shm_name[16];
-    char     ev_name[16];
+    char     shm_name[32];
+    char     ev_name[32];
     char     title[32];
     uint32_t flags;          /* WM_FLAG_* */
 };
@@ -107,15 +107,15 @@ struct wm_destroy_request {
     uint32_t magic;
     uint32_t type;
     uint32_t owner_pid;
-    char     shm_name[16];
+    char     shm_name[32];
 };
 
 struct wm_resize_request {
     uint32_t magic;
     uint32_t type;
     uint32_t owner_pid;
-    char     old_shm[16];
-    char     new_shm[16];
+    char     old_shm[32];
+    char     new_shm[32];
     uint32_t new_w, new_h;
 };
 
@@ -147,7 +147,7 @@ struct wm_set_alpha_request {
     uint32_t owner_pid;
     uint32_t alpha;
     uint32_t content_alpha;
-    char     shm_name[16];
+    char     shm_name[32];
 };
 
 struct wm_preview_request {
@@ -157,7 +157,7 @@ struct wm_preview_request {
     uint32_t win_id;
     uint32_t width;
     uint32_t height;
-    char     shm_name[16];
+    char     shm_name[32];
 };
 
 /* 移动一个已存在的弹出菜单/缩略图窗口。仅允许窗口 owner 移动
@@ -166,7 +166,7 @@ struct wm_move_request {
     uint32_t magic;
     uint32_t type;
     uint32_t owner_pid;
-    char     shm_name[16];
+    char     shm_name[32];
     int32_t  x, y;
 };
 
