@@ -1533,6 +1533,10 @@ void syscall_handler(struct registers *regs) {
         case SYS_FS_TRUNCATE:
             ret = fs_truncate((fd_t)arg1);
             break;
+        case SYS_FS_SYNC:
+            fs_sync_all();
+            ret = OK;
+            break;
         case SYS_GETCWD:
             if (check_user_range(arg1, arg2) < 0) {
                 ret = EFAULT;

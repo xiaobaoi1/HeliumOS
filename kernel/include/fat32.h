@@ -5,6 +5,8 @@
 #include <volume.h>
 #include <ata.h>
 
+struct blockdev;
+
 #define SECTOR_SIZE 512
 #define FAT32_SIGNATURE 0xAA55
 
@@ -87,7 +89,8 @@ struct fat32_volume {
     uint32_t root_cluster;            /* 根目录簇号 */
     uint8_t  valid;                   /* 挂载成功标志 */
     uint32_t last_alloc_hint;    /* 上次分配的簇号 + 1，避免每次从头扫 */
-    const struct ata_device *dev;   /* 新增：所属 ATA 设备 */
+    const struct ata_device *dev;   /* 所属 ATA 设备（兼容/volmgr 去重） */
+    struct blockdev *bd;            /* 块设备抽象；优先走 blockdev */
 };
 
 /* 目录迭代句柄 */

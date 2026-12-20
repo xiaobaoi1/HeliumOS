@@ -104,6 +104,9 @@ struct task *kthread_create(const char *name,
 
 /* 由 start.asm 的 kthread_trampoline 调用（Ring 0，当前任务已是 kthread）。 */
 void kthread_entry(void) {
+    /* kernel thread 首次进入时运行在调度器保存的 cli 上下文中，
+     * 必须主动开中断，后台 I/O/写回线程才能被时钟正常调度。 */
+    __asm__ volatile("sti" ::: "memory");
     struct task *t = get_current_task();
     if (t && (t->flags & TASK_FLAG_KTHREAD) && t->kthread_fn) {
         t->kthread_fn(t->kthread_arg);
@@ -124,6 +127,15 @@ void kthread_exit(void) {
 }
 
 void kthread_yield(void) {
+    schedule();
+}
+
+void kthread_sleep_ms(uint32_t ms) {
+    struct task *cur = get_current_task();
+    if (!cur || ms == 0) return;
+
+    cur->sleep_ticks = ms;
+    block_current(TASK_STATE_SLEEPING);
     schedule();
 }
 

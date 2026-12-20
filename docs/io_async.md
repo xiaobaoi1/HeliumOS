@@ -100,11 +100,38 @@ sys_reboot(SYS_REBOOT)
 `ATA_CMD_FLUSH_CACHE_EXT` 路径。后续 buffer cache 接入后，`fs_sync_all()` 会先等待
 dirty buffer 写回，再刷新块设备。
 
+## 当前实现状态
+
+已实现：
+
+```text
+kthread_create / kthread_trampoline / kthread_exit
+wait_queue / workqueue / kworker / kflusher
+TASK_FLAG_KTHREAD（不暴露给用户任务列表和 kill 路径）
+block_request（submit / wait）与 kworker 执行
+sector bcache（read / write / dirty / flush）
+FAT32 通过 blockdev + bcache 读写
+连续整扇区写合并
+SYS_FS_SYNC（用户态 fs_sync）
+SYS_REBOOT -> fs_sync_all -> bcache_flush_all -> blockdev_flush_all
+AHCI FLUSH CACHE EXT
+```
+
+当前写入语义：
+
+```text
+write() -> 写入 bcache dirty 扇区并返回
+kflusher 每秒写回 dirty 扇区
+fs_sync()/fs_sync_all() 等待 bcache + 块设备 flush
+SYS_REBOOT 前执行 fs_sync_all()
+```
+
+注意：尚未实现 AHCI IRQ DMA、共享 IRQ 和完整掉电事务日志；
+当前 bcache 以单 worker 串行执行块请求，后续再补真异步驱动。
+
 ## 后续阶段
 
-1. FAT32 改走 blockdev，增加批量连续扇区写；
-2. `block_request` 异步请求队列和 completion；
-3. buffer cache / lazy write / kflusher；
-4. AHCI IRQ DMA、共享 IRQ；ATA PIO/BMIDE worker；
-5. 增加 `fsync` / `sync` 系统调用，明确 write/close/fsync 语义；
-6. 热拔出前 flush/discard dirty cache。
+1. AHCI IRQ DMA、共享 IRQ；ATA PIO/BMIDE 真异步 worker；
+2. bcache dirty 满时主动驱逐/限流、读预取；
+3. `fsync(fd)` / close 语义细化；
+4. 热拔出和掉电场景的完整一致性测试；

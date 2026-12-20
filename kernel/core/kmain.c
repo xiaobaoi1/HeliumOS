@@ -49,6 +49,7 @@
 #include <blockdev.h>
 #include <devtree.h>
 #include <workqueue.h>
+#include <bcache.h>
 #include <string.h>
 
 
@@ -234,6 +235,7 @@ void kmain(uint32_t magic, uint32_t addr) {
 
     volume_init();
     fs_init();
+    bcache_init();
     vfs_init();
 
     keyboard_init();
@@ -377,8 +379,9 @@ void kmain(uint32_t magic, uint32_t addr) {
     create_init_task(sys_vol);
     create_idle_task(sys_vol);
 
-    /* 内核工作队列：当前固定一个 kworker 内核线程。 */
+    /* 内核工作队列 / 写回 flusher。 */
     workqueue_start();
+    bcache_start();
 
     kprintf("[KERNEL] Processes created. Starting scheduler...\n");
 

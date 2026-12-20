@@ -1,5 +1,7 @@
 #include <fat32.h>
 #include <ata.h>
+#include <blockdev.h>
+#include <bcache.h>
 #include <printf.h>
 #include <string.h>
 #include <errno.h>
@@ -16,26 +18,67 @@ static struct fat32_volume fat32_volumes[FAT32_MAX_VOLUMES];
 static uint32_t fat_cache_lba = 0xFFFFFFFF;
 static uint8_t  fat_cache[SECTOR_SIZE];
 static int      fat_cache_valid = 0;
-static const struct ata_device *fat_cache_dev = NULL;
+static struct fat32_volume *fat_cache_vol = NULL;
 
-static void fat_read_cached(const struct ata_device *dev, uint32_t lba, uint8_t *out) {
-    if (fat_cache_valid && fat_cache_lba == lba && fat_cache_dev == dev) {
+static int vol_read_sector(struct fat32_volume *vol, uint32_t lba, uint8_t *buf) {
+    if (vol->bd) return bcache_read(vol->bd, lba, buf);
+    return ata_read_sector(vol->dev, lba, buf);
+}
+
+static int vol_read_sectors(struct fat32_volume *vol, uint32_t lba,
+                            uint32_t count, uint8_t *buf) {
+    if (vol->bd) {
+        for (uint32_t i = 0; i < count; i++) {
+            int r = bcache_read(vol->bd, lba + i, buf + i * SECTOR_SIZE);
+            if (r < 0) return r;
+        }
+        return 0;
+    }
+    return ata_read_sectors(vol->dev, lba, count, buf);
+}
+
+static int vol_write_sector(struct fat32_volume *vol, uint32_t lba,
+                            const uint8_t *buf) {
+    if (vol->bd) return bcache_write(vol->bd, lba, buf);
+    return ata_write_sector(vol->dev, lba, buf);
+}
+
+static int vol_write_sectors(struct fat32_volume *vol, uint32_t lba,
+                             uint32_t count, const uint8_t *buf) {
+    if (vol->bd) {
+        for (uint32_t i = 0; i < count; i++) {
+            int r = bcache_write(vol->bd, lba + i, buf + i * SECTOR_SIZE);
+            if (r < 0) return r;
+        }
+        return 0;
+    }
+    return ata_write_sectors(vol->dev, lba, count, buf);
+}
+
+static void vol_flush(struct fat32_volume *vol) {
+    /* Lazy write: dirty sectors stay in bcache until kflusher / fs_sync_all. */
+    (void)vol;
+}
+
+static void fat_read_cached(struct fat32_volume *vol, uint32_t lba, uint8_t *out) {
+    if (fat_cache_valid && fat_cache_lba == lba && fat_cache_vol == vol) {
         memcpy(out, fat_cache, SECTOR_SIZE);
         return;
     }
-    ata_read_sector(dev, lba, fat_cache);
+    vol_read_sector(vol, lba, fat_cache);
     fat_cache_lba = lba;
-    fat_cache_dev = dev;
+    fat_cache_vol = vol;
     fat_cache_valid = 1;
     memcpy(out, fat_cache, SECTOR_SIZE);
 }
 
-static void fat_write_cached(const struct ata_device *dev, uint32_t lba, const uint8_t *in) {
+static void fat_write_cached(struct fat32_volume *vol, uint32_t lba,
+                             const uint8_t *in) {
     memcpy(fat_cache, in, SECTOR_SIZE);
     fat_cache_lba = lba;
-    fat_cache_dev = dev;
+    fat_cache_vol = vol;
     fat_cache_valid = 1;
-    ata_write_sector(dev, lba, in);
+    vol_write_sector(vol, lba, in);
 }
 
 /* 判断是否 LFN 项 */
@@ -131,13 +174,13 @@ static uint32_t get_next_cluster(struct fat32_volume *vol, uint32_t cluster) {
 
     uint8_t sector1[SECTOR_SIZE];
     uint8_t sector2[SECTOR_SIZE];
-    fat_read_cached(vol->dev, fat_sector, sector1);
+    fat_read_cached(vol, fat_sector, sector1);
 
     uint32_t next = 0;
     if (offset_in_sector + 4 <= SECTOR_SIZE) {
         next = *(uint32_t*)(sector1 + offset_in_sector);
     } else {
-        fat_read_cached(vol->dev, fat_sector + 1, sector2);
+        fat_read_cached(vol, fat_sector + 1, sector2);
         uint32_t part1_len = SECTOR_SIZE - offset_in_sector;
         memcpy((uint8_t*)&next, sector1 + offset_in_sector, part1_len);
         memcpy((uint8_t*)&next + part1_len, sector2, 4 - part1_len);
@@ -156,13 +199,13 @@ static int set_fat_entry(struct fat32_volume *vol, uint32_t cluster, uint32_t va
                               copy * vol->bpb.fat_size_32 +
                               sector_offset;
         uint8_t sector[SECTOR_SIZE];
-        fat_read_cached(vol->dev, fat_sector, sector);
+        fat_read_cached(vol, fat_sector, sector);
 
         uint32_t old = *(uint32_t*)(sector + offset_in_sector);
         uint32_t new_val = (old & 0xF0000000) | (value & 0x0FFFFFFF);
         *(uint32_t*)(sector + offset_in_sector) = new_val;
 
-        fat_write_cached(vol->dev, fat_sector, sector);
+        fat_write_cached(vol, fat_sector, sector);
     }
     return OK;
 }
@@ -217,7 +260,7 @@ static void read_sector_from_cluster(struct fat32_volume *vol, uint32_t cluster,
     uint32_t lba = vol->data_start_lba +
                    (cluster - 2) * vol->bpb.sectors_per_cluster +
                    sector_in_cluster;
-    ata_read_sector(vol->dev, lba, buffer);
+    vol_read_sector(vol, lba, buffer);
 }
 
 static void write_sector_from_cluster(struct fat32_volume *vol, uint32_t cluster,
@@ -226,7 +269,7 @@ static void write_sector_from_cluster(struct fat32_volume *vol, uint32_t cluster
     uint32_t lba = vol->data_start_lba +
                    (cluster - 2) * vol->bpb.sectors_per_cluster +
                    sector_in_cluster;
-    ata_write_sector(vol->dev, lba, buffer);
+    vol_write_sector(vol, lba, buffer);
 }
 
 /* ---------- 挂载 ---------- */
@@ -246,9 +289,12 @@ struct fat32_volume *fat32_mount(const struct ata_device *dev,
         return NULL;
     }
     memset(vol, 0, sizeof(*vol));
+    vol->dev = dev;
+    vol->bd = blockdev_get_by_priv((void*)dev);
 
     uint8_t sector[SECTOR_SIZE];
-    ata_read_sector(dev, partition_lba, sector);
+    if (vol->bd) blockdev_read(vol->bd, partition_lba, 1, sector);
+    else ata_read_sector(dev, partition_lba, sector);
 
     struct fat32_bpb *bpb = (struct fat32_bpb*)sector;
     if (bpb->signature != FAT32_SIGNATURE) {
@@ -277,11 +323,16 @@ struct fat32_volume *fat32_mount(const struct ata_device *dev,
 
 void fat32_unmount(struct fat32_volume *vol) {
     if (!vol) return;
+    if (vol->bd) {
+        (void)bcache_flush_device(vol->bd);
+        bcache_drop_device(vol->bd);
+    }
     if (vol->dev) {
         fat_cache_valid = 0;
-        fat_cache_dev = NULL;
+        fat_cache_vol = NULL;
     }
     vol->dev = NULL;
+    vol->bd = NULL;
     vol->valid = 0;
 }
 
@@ -327,7 +378,7 @@ static int find_entry_in_dir(struct fat32_volume *vol, uint32_t start_cluster,
             uint8_t sector[SECTOR_SIZE];
             uint32_t lba = vol->data_start_lba +
                            (cluster - 2) * vol->bpb.sectors_per_cluster + s;
-            ata_read_sector(vol->dev, lba, sector);
+            vol_read_sector(vol, lba, sector);
             struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
 
             for (int j = 0; j < eps; j++) {
@@ -525,7 +576,7 @@ int fat32_read_file(struct fat32_volume *vol, struct fat32_file *file,
             if (total_sectors > max_sectors) total_sectors = max_sectors;
             if (total_sectors > 256) total_sectors = 256;
 
-            if (ata_read_sectors(vol->dev, first_sector + sector_in_cluster,
+            if (vol_read_sectors(vol, first_sector + sector_in_cluster,
                                  total_sectors, buffer + read_pos) < 0)
                 return EIO;
 
@@ -541,7 +592,7 @@ int fat32_read_file(struct fat32_volume *vol, struct fat32_file *file,
         } else {
             /* 未对齐或不足一扇区：单扇区读 */
             uint8_t sector[SECTOR_SIZE];
-            if (ata_read_sectors(vol->dev, first_sector + sector_in_cluster,
+            if (vol_read_sectors(vol, first_sector + sector_in_cluster,
                                  1, sector) < 0)
                 return EIO;
 
@@ -845,7 +896,7 @@ static int find_free_dirent(struct fat32_volume *vol, uint32_t dir_cluster,
             uint8_t sector[SECTOR_SIZE];
             uint32_t lba = vol->data_start_lba +
                            (cluster - 2) * vol->bpb.sectors_per_cluster + s;
-            ata_read_sector(vol->dev, lba, sector);
+            vol_read_sector(vol, lba, sector);
             struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
 
             for (int j = 0; j < eps; j++) {
@@ -1011,7 +1062,7 @@ static int find_n_free_dirents(struct fat32_volume *vol, uint32_t dir_cluster,
             uint8_t sector[SECTOR_SIZE];
             uint32_t lba = vol->data_start_lba +
                            (cluster - 2) * vol->bpb.sectors_per_cluster + s;
-            ata_read_sector(vol->dev, lba, sector);
+            vol_read_sector(vol, lba, sector);
             struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
 
             int run = 0, run_start = 0;
@@ -1067,7 +1118,7 @@ static void write_lfn_sequence(struct fat32_volume *vol,
                                uint32_t size,
                                uint16_t *out_time, uint16_t *out_date) {
     uint8_t sector[SECTOR_SIZE];
-    ata_read_sector(vol->dev, sect_lba, sector);
+    vol_read_sector(vol, sect_lba, sector);
     struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
 
     int n_lfn = (name_len + 12) / 13;
@@ -1107,7 +1158,7 @@ static void write_lfn_sequence(struct fat32_volume *vol,
     se->mod_date    = d;
     se->access_date = d;
 
-    ata_write_sector(vol->dev, sect_lba, sector);
+    vol_write_sector(vol, sect_lba, sector);
 
     if (out_time) *out_time = t;
     if (out_date) *out_date = d;
@@ -1119,7 +1170,7 @@ static void write_dirent(struct fat32_volume *vol, uint32_t sector_lba,
                          uint8_t attr, uint32_t first_cluster, uint32_t size,
                          uint16_t *out_time, uint16_t *out_date) {
     uint8_t sector[SECTOR_SIZE];
-    ata_read_sector(vol->dev, sector_lba, sector);
+    vol_read_sector(vol, sector_lba, sector);
     struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
     struct fat32_dir_entry *e = &entries[entry_idx];
     memset(e, 0, sizeof(*e));
@@ -1141,7 +1192,7 @@ static void write_dirent(struct fat32_volume *vol, uint32_t sector_lba,
     e->mod_date    = d;
     e->access_date = d;
 
-    ata_write_sector(vol->dev, sector_lba, sector);
+    vol_write_sector(vol, sector_lba, sector);
 
     if (out_time) *out_time = t;
     if (out_date) *out_date = d;
@@ -1153,7 +1204,7 @@ static void update_dirent(struct fat32_volume *vol, uint32_t sector_lba,
                           uint32_t size,
                           uint16_t *out_time, uint16_t *out_date) {
     uint8_t sector[SECTOR_SIZE];
-    ata_read_sector(vol->dev, sector_lba, sector);
+    vol_read_sector(vol, sector_lba, sector);
     struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
     struct fat32_dir_entry *e = &entries[entry_idx];
 
@@ -1167,7 +1218,7 @@ static void update_dirent(struct fat32_volume *vol, uint32_t sector_lba,
     e->mod_date    = d;
     e->access_date = d;
 
-    ata_write_sector(vol->dev, sector_lba, sector);
+    vol_write_sector(vol, sector_lba, sector);
 
     if (out_time) *out_time = t;
     if (out_date) *out_date = d;
@@ -1286,7 +1337,7 @@ int fat32_create_file(struct fat32_volume *vol, const char *path,
         file->mod_time    = t;
         file->mod_date    = d;
 
-        ata_flush(vol->dev);
+        vol_flush(vol);
         return OK;
     }
 
@@ -1341,7 +1392,7 @@ int fat32_create_file(struct fat32_volume *vol, const char *path,
     file->create_date = d;
     file->mod_time    = t;
     file->mod_date    = d;
-    ata_flush(vol->dev);
+    vol_flush(vol);
     return OK;
 }
 
@@ -1415,9 +1466,24 @@ int fat32_write_file(struct fat32_volume *vol, struct fat32_file *file,
             uint8_t sector[SECTOR_SIZE];
             uint32_t lba = first_sector + sector_in_cluster;
 
+            /* 对齐的整扇区连续写：合并为多扇区请求，避免每个扇区发一次 ATA 命令。 */
+            if (sector_offset == 0 && to_write >= SECTOR_SIZE) {
+                uint32_t sectors = to_write / SECTOR_SIZE;
+                uint32_t max_sectors = remaining_in_cluster / SECTOR_SIZE;
+                if (sectors > max_sectors) sectors = max_sectors;
+                if (vol_write_sectors(vol, lba, sectors,
+                                      buffer + written) < 0)
+                    return EIO;
+                uint32_t n = sectors * SECTOR_SIZE;
+                written += n;
+                to_write -= n;
+                sector_in_cluster += sectors;
+                continue;
+            }
+
             if (sector_offset != 0 || to_write < SECTOR_SIZE) {
                 /* 部分写：先读出该扇区 */
-                ata_read_sector(vol->dev, lba, sector);
+                vol_read_sector(vol, lba, sector);
             } else {
                 memset(sector, 0, SECTOR_SIZE);
             }
@@ -1426,7 +1492,7 @@ int fat32_write_file(struct fat32_volume *vol, struct fat32_file *file,
                               ? to_write : (SECTOR_SIZE - sector_offset);
             memcpy(sector + sector_offset, buffer + written, copy_len);
 
-            ata_write_sector(vol->dev, lba, sector);
+            vol_write_sector(vol, lba, sector);
 
             written += copy_len;
             to_write -= copy_len;
@@ -1456,7 +1522,7 @@ int fat32_write_file(struct fat32_volume *vol, struct fat32_file *file,
     }
 
     /* 一次 flush，覆盖本次写入的所有扇区 */
-    ata_flush(vol->dev);
+    vol_flush(vol);
     file->cached_cluster = 0;
     file->cached_cluster_offset = 0;
 
@@ -1487,7 +1553,7 @@ int fat32_truncate(struct fat32_volume *vol, struct fat32_file *file) {
         file->mod_time = t;
         file->mod_date = d;
     }
-    ata_flush(vol->dev);
+    vol_flush(vol);
     return OK;
 }
 
@@ -1518,7 +1584,7 @@ int fat32_unlink(struct fat32_volume *vol, const char *path) {
 
     /* 标记短名项 + 前面的 LFN 项为 0xE5 */
     uint8_t sector[SECTOR_SIZE];
-    ata_read_sector(vol->dev, sect_lba, sector);
+    vol_read_sector(vol, sect_lba, sector);
     struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
     int eps = vol->bpb.bytes_per_sector / sizeof(struct fat32_dir_entry);
 
@@ -1527,8 +1593,8 @@ int fat32_unlink(struct fat32_volume *vol, const char *path) {
         if (j >= 0 && j < eps) entries[j].name[0] = 0xE5;
     }
     entries[idx].name[0] = 0xE5;
-    ata_write_sector(vol->dev, sect_lba, sector);
-    ata_flush(vol->dev);
+    vol_write_sector(vol, sect_lba, sector);
+    vol_flush(vol);
     return OK;
 }
 
@@ -1606,7 +1672,7 @@ int fat32_mkdir(struct fat32_volume *vol, const char *path) {
 
     if (is_83_compatible(name) && !name_has_lower(name)) {
         write_dirent(vol, sect_lba, idx, name, 0x10, new_cluster, 0, NULL, NULL);
-        ata_flush(vol->dev);
+        vol_flush(vol);
         return OK;
     }
 
@@ -1633,7 +1699,7 @@ int fat32_mkdir(struct fat32_volume *vol, const char *path) {
 
     write_lfn_sequence(vol, lba2, idx2, name, name_len,
                        name8, ext3, 0x10, new_cluster, 0, NULL, NULL);
-    ata_flush(vol->dev);
+    vol_flush(vol);
     return OK;
 }
 
@@ -1695,15 +1761,15 @@ int fat32_rmdir(struct fat32_volume *vol, const char *path) {
     free_cluster_chain(vol, target_cluster);
 
     uint8_t sector[SECTOR_SIZE];
-    ata_read_sector(vol->dev, sect_lba, sector);
+    vol_read_sector(vol, sect_lba, sector);
     struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
     for (int i = 0; i < lfn_count; i++) {
         int j = (int)idx - lfn_count + i;
         if (j >= 0 && j < eps) entries[j].name[0] = 0xE5;
     }
     entries[idx].name[0] = 0xE5;
-    ata_write_sector(vol->dev, sect_lba, sector);
-    ata_flush(vol->dev);
+    vol_write_sector(vol, sect_lba, sector);
+    vol_flush(vol);
     return OK;
 }
 
@@ -1758,7 +1824,7 @@ int fat32_rename(struct fat32_volume *vol, const char *old_path,
             if ((int)old_idx >= n_lfn) {
                 uint32_t start = old_idx - n_lfn;
                 uint8_t s[SECTOR_SIZE];
-                ata_read_sector(vol->dev, old_lba, s);
+                vol_read_sector(vol, old_lba, s);
                 struct fat32_dir_entry *es = (struct fat32_dir_entry*)s;
                 int ok = 1;
                 for (uint32_t j = start; j < old_idx; j++) {
@@ -1778,13 +1844,13 @@ int fat32_rename(struct fat32_volume *vol, const char *old_path,
                                        n8, e3, attr, first_cluster, file_size,
                                        NULL, NULL);
                     if (start > old_idx - old_lfn) {
-                        ata_read_sector(vol->dev, old_lba, s);
+                        vol_read_sector(vol, old_lba, s);
                         es = (struct fat32_dir_entry*)s;
                         for (uint32_t j = old_idx - old_lfn; j < start; j++)
                             es[j].name[0] = 0xE5;
-                        ata_write_sector(vol->dev, old_lba, s);
+                        vol_write_sector(vol, old_lba, s);
                     }
-                    ata_flush(vol->dev);
+                    vol_flush(vol);
                     return OK;
                 }
             }
@@ -1793,13 +1859,13 @@ int fat32_rename(struct fat32_volume *vol, const char *old_path,
                          first_cluster, file_size, NULL, NULL);
             if (old_lfn > 0) {
                 uint8_t s[SECTOR_SIZE];
-                ata_read_sector(vol->dev, old_lba, s);
+                vol_read_sector(vol, old_lba, s);
                 struct fat32_dir_entry *es = (struct fat32_dir_entry*)s;
                 for (int j = (int)old_idx - old_lfn; j < (int)old_idx; j++)
                     if (j >= 0) es[j].name[0] = 0xE5;
-                ata_write_sector(vol->dev, old_lba, s);
+                vol_write_sector(vol, old_lba, s);
             }
-            ata_flush(vol->dev);
+            vol_flush(vol);
             return OK;
         }
     }
@@ -1853,7 +1919,7 @@ int fat32_rename(struct fat32_volume *vol, const char *old_path,
 
     /* 删源目录项 */
     uint8_t sector[SECTOR_SIZE];
-    ata_read_sector(vol->dev, old_lba, sector);
+    vol_read_sector(vol, old_lba, sector);
     struct fat32_dir_entry *entries = (struct fat32_dir_entry*)sector;
     int eps = vol->bpb.bytes_per_sector / sizeof(struct fat32_dir_entry);
     for (int i = 0; i < old_lfn; i++) {
@@ -1861,8 +1927,8 @@ int fat32_rename(struct fat32_volume *vol, const char *old_path,
         if (j >= 0 && j < eps) entries[j].name[0] = 0xE5;
     }
     entries[old_idx].name[0] = 0xE5;
-    ata_write_sector(vol->dev, old_lba, sector);
-    ata_flush(vol->dev);
+    vol_write_sector(vol, old_lba, sector);
+    vol_flush(vol);
     return OK;
 }
 

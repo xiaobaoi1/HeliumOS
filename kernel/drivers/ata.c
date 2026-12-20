@@ -273,6 +273,31 @@ int ata_write_sector(const struct ata_device *dev, uint32_t lba,
     return -1;
 }
 
+int ata_write_sectors(const struct ata_device *dev, uint32_t lba,
+                      uint32_t count, const uint8_t *buffer) {
+    if (!dev || !dev->present || !buffer || count == 0) return -1;
+
+    if (dev->ahci_port != 0xFF) {
+        uint32_t done = 0;
+        uint32_t max_per = AHCI_DMA_BUF_SIZE / 512;
+        while (done < count) {
+            uint32_t chunk = count - done;
+            if (chunk > max_per) chunk = max_per;
+            if (ahci_write_sectors(dev->ahci_port, lba + done, chunk,
+                                   buffer + done * 512) < 0)
+                return -1;
+            done += chunk;
+        }
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (ata_write_sector(dev, lba + i, buffer + i * 512) < 0)
+            return -1;
+    }
+    return 0;
+}
+
 void ata_flush(const struct ata_device *dev) {
     if (!dev || !dev->present) return;
 
@@ -297,10 +322,7 @@ static int ata_bd_write(void *priv, uint32_t lba, uint32_t count,
                         const uint8_t *buf) {
     const struct ata_device *dev = (const struct ata_device*)priv;
     if (!dev || !buf) return -1;
-    for (uint32_t i = 0; i < count; i++) {
-        if (ata_write_sector(dev, lba + i, buf + i * 512) < 0) return -1;
-    }
-    return 0;
+    return ata_write_sectors(dev, lba, count, buf);
 }
 
 static void ata_bd_flush(void *priv) {

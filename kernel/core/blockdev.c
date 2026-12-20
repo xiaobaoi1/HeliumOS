@@ -1,4 +1,7 @@
 #include <blockdev.h>
+#include <kthread.h>
+#include <task.h>
+#include <scheduler.h>
 #include <errno.h>
 #include <printf.h>
 #include <string.h>
@@ -88,6 +91,71 @@ void blockdev_flush_all(void) {
     for (int i = 0; i < BLOCKDEV_MAX; i++) {
         struct blockdev *bd = &g_blockdevs[i];
         if (bd->used && bd->flush) bd->flush(bd->priv);
+    }
+}
+
+static void blockdev_work(void *arg) {
+    struct block_request *req = (struct block_request*)arg;
+    int status = -1;
+
+    if (req && req->bd && req->bd->used) {
+        switch (req->op) {
+            case BLOCK_OP_READ:
+                status = blockdev_read(req->bd, req->lba, req->count,
+                                       (uint8_t*)req->buf);
+                break;
+            case BLOCK_OP_WRITE:
+                status = blockdev_write(req->bd, req->lba, req->count,
+                                        (const uint8_t*)req->buf);
+                break;
+            case BLOCK_OP_FLUSH:
+                blockdev_flush(req->bd);
+                status = 0;
+                break;
+            default:
+                status = EINVAL;
+                break;
+        }
+    }
+
+    req->status = status;
+    req->done = 1;
+    wait_queue_wake(req);
+}
+
+int blockdev_submit(struct block_request *req) {
+    if (!req || !req->bd || !req->bd->used) return EINVAL;
+    req->status = 0;
+    req->done = 0;
+    req->work.fn = blockdev_work;
+    req->work.arg = req;
+    req->work.next = NULL;
+    return workqueue_submit(workqueue_system(), &req->work);
+}
+
+int blockdev_wait(struct block_request *req) {
+    if (!req) return EINVAL;
+
+    for (;;) {
+        uint32_t flags = irq_save_flags();
+        if (req->done) {
+            int status = req->status;
+            irq_restore_flags(flags);
+            return status;
+        }
+
+        struct task *cur = get_current_task();
+        if (!cur) {
+            irq_restore_flags(flags);
+            return -1;
+        }
+
+        cur->wait_chan = req;
+        block_current(TASK_STATE_WAITING_IO);
+        irq_restore_flags(flags);
+
+        schedule();
+        cur->wait_chan = NULL;
     }
 }
 

@@ -53,6 +53,7 @@
 #define SYS_BLOCK_INFO    178  /* (id, struct block_info*) */
 #define SYS_BLOCK_READ    179  /* (id,lba,count,buf) root only */
 #define SYS_BLOCK_WRITE   180  /* (id,lba,count,buf) root only */
+#define SYS_FS_SYNC       181  /* 刷新 dirty cache / 块设备 */
 
 struct block_info {
     uint32_t id;
@@ -664,6 +665,10 @@ static inline int fs_rename(const char *old_path, const char *new_path) {
 
 static inline int fs_truncate(int fd) {
     return __syscall(SYS_FS_TRUNCATE, fd, 0, 0);
+}
+
+static inline int fs_sync(void) {
+    return __syscall(SYS_FS_SYNC, 0, 0, 0);
 }
 
 static inline int fs_getcwd(char *buf, int size) {

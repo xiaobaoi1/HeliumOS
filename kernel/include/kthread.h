@@ -14,6 +14,9 @@ void kthread_exit(void) __attribute__((noreturn));
 /* 让出 CPU，回到调度器。 */
 void kthread_yield(void);
 
+/* 内核线程毫秒睡眠（由 PIT tick 唤醒）。 */
+void kthread_sleep_ms(uint32_t ms);
+
 /* 通用等待队列：chan 为任意对象地址（通常传 workqueue/key）。 */
 void wait_queue_sleep(void *chan, uint32_t state);
 void wait_queue_wake(void *chan);

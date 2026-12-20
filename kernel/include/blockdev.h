@@ -2,8 +2,13 @@
 #define BLOCKDEV_H
 
 #include <stdint.h>
+#include <workqueue.h>
 
 #define BLOCKDEV_MAX 8
+
+#define BLOCK_OP_READ   1
+#define BLOCK_OP_WRITE  2
+#define BLOCK_OP_FLUSH  3
 
 typedef int (*block_read_fn)(void *priv, uint32_t lba, uint32_t count,
                              uint8_t *buf);
@@ -49,5 +54,21 @@ void blockdev_flush(struct blockdev *bd);
 /* 关机/重启前刷新所有已注册块设备。 */
 void blockdev_flush_all(void);
 int blockdev_list(struct blockdev **out, int max);
+
+/* 异步块请求：submit 入队，wait 阻塞等待完成。 */
+struct block_request {
+    struct blockdev *bd;
+    uint8_t  op;
+    uint8_t  reserved[3];
+    uint32_t lba;
+    uint32_t count;
+    void    *buf;
+    int      status;
+    volatile int done;
+    struct work_item work;
+};
+
+int blockdev_submit(struct block_request *req);
+int blockdev_wait(struct block_request *req);
 
 #endif
