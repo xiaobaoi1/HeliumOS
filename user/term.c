@@ -15,6 +15,7 @@
 #include "ime.h"
 #include "unicode_font.h"
 #include "auth_proto.h"
+extern char **environ;
 #include <stdint.h>
 
 static int g_master = -1;
@@ -929,7 +930,7 @@ static void term_spawn_tab(void) {
         .out_fd = SPAWN_FD_INHERIT, .err_fd = SPAWN_FD_INHERIT,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
     };
 
     /* 先 spawn 子 TERM，拿到它真正的 pid，再把 owner_pid 填进
@@ -1039,12 +1040,23 @@ int main(int argc, char **argv) {
     pty_set_winsize(g_master, g_cols, g_rows);
 
     char home_env[160];
+    char profile_env[160];
+    char user_env[48];
     const char *home = getenv("HOME");
+    const char *profile = getenv("USERPROFILE");
+    const char *user = getenv("USER");
     if (!home || !home[0]) home = "SYS:/USERS";
+    if (!profile || !profile[0]) profile = home;
+    if (!user || !user[0]) user = "user";
     snprintf(home_env, sizeof(home_env), "HOME=%s", home);
+    snprintf(profile_env, sizeof(profile_env), "USERPROFILE=%s", profile);
+    snprintf(user_env, sizeof(user_env), "USER=%s", user);
     char *shell_envp[] = {
         "PATH=SYS:/SYSTEM/BIN;SYS:/SYSTEM/TOOLS;SYS:/APPS;SYS:/SYSTEM/DEV",
         home_env,
+        profile_env,
+        user_env,
+        "TMPDIR=SYS:/TMP",
         "TERM=helium",
         NULL,
     };

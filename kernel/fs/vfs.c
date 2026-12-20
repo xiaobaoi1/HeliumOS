@@ -139,6 +139,8 @@ static uint16_t default_mode(const char *volname, const char *path) {
         strcmp(path, "/SYSTEM/CONFIG/USER.DAT") == 0 ||
         strcmp(path, "/SYSTEM/CONFIG/USER.KEY") == 0)
         return 0600;
+    /* 共享临时目录：普通用户可创建/修改自己的临时文件。 */
+    if (strcmp(path, "/TMP") == 0) return 0777;
     if (is_dir_path(volname, path)) return VFS_MODE_DIR_DEFAULT;
     return VFS_MODE_SYS_DEFAULT;
 }

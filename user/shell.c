@@ -1482,6 +1482,13 @@ int main(int _argc, char **_argv) {
     /* 切 pty raw mode：shell 自己做行编辑、回显、信号处理 */
     term_set_raw(1);
 
+    /* 用户权限模型下普通用户不能写 SYS:/；shell 默认进入自己的 HOME。 */
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+    if (home && home[0]) {
+        (void)fs_chdir(home);
+    }
+
     printf("Welcome to HeliumOS Shell!\n");
     printf("Type 'help' for commands.\n\n");
 

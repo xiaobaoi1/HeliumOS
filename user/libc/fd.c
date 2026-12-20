@@ -35,10 +35,22 @@ static int fd_alloc(int kind, int handle) {
 }
 
 int open(const char *path, int flags, ...) {
+    int mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
+
     int h = fs_open(path, flags);
     if (h < 0) {
         errno = h;              /* fs_* 返回负错误码 */
         return -1;
+    }
+    /* VFS 新文件默认 0644；TCC 等创建 ELF 时传入 0777，需要保留执行位。 */
+    if ((flags & O_CREAT) && (mode & 0777)) {
+        (void)vfs_chmod(path, (unsigned int)(mode & 0777));
     }
     int fd = fd_alloc(FD_KIND_FS, h);
     if (fd < 0) {

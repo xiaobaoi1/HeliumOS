@@ -2207,7 +2207,7 @@ static int compile_source_path(const char *src) {
         .in_fd = SPAWN_FD_NULL, .out_fd = SPAWN_FD_NULL, .err_fd = SPAWN_FD_NULL,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
     int h = proc_spawn("SYS:/SYSTEM/DEV/TCC", argv, &sp);
@@ -4130,7 +4130,7 @@ static void spawn_netsurf(void) {
         .out_fd = SPAWN_FD_INHERIT, .err_fd = SPAWN_FD_INHERIT,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
     proc_spawn("SYS:/APPS/NETSURF", argv, &sp);
@@ -4145,7 +4145,7 @@ static void spawn_about(void) {
         .err_fd = SPAWN_FD_INHERIT,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
     proc_spawn("SYS:/APPS/ABOUT", argv, &sp);
@@ -4160,7 +4160,7 @@ static void spawn_settings(void) {
         .err_fd = SPAWN_FD_INHERIT,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
     proc_spawn("SYS:/SYSTEM/BIN/SETTINGS", argv, &sp);
@@ -4175,7 +4175,7 @@ static void spawn_gallery(void) {
         .err_fd = SPAWN_FD_INHERIT,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
     proc_spawn("SYS:/SYSTEM/BIN/GALLERY", argv, &sp);
@@ -4203,7 +4203,7 @@ static int open_archive_tool(const char *path) {
         .err_fd = SPAWN_FD_INHERIT,
         .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
-        .flags = 0, .envp = 0, .out_pid = 0,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
     };
     return proc_spawn("SYS:/APPS/7ZGUI", argv, &sp);

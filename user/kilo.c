@@ -872,7 +872,7 @@ int editorSave(void) {
     char *buf = editorRowsToString(&len);
     
     /* 截断或创建文件 */
-    int fd = open(E.filename, O_WRONLY | O_CREAT | O_TRUNC);
+    int fd = open(E.filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) goto writeerr;
     
     if (write(fd, buf, len) != len) goto writeerr_close;

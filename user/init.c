@@ -184,7 +184,9 @@ struct session {
     char env_user[48];
     char env_home[128];
     char env_desk[160];
-    char *envp[7];
+    char env_profile[160];
+    char env_tmp[32];
+    char *envp[10];
 };
 
 static struct session g_sessions[SESSION_MAX];
@@ -277,15 +279,20 @@ static int session_start_desktop(struct session *s) {
     snprintf(s->env_user, sizeof(s->env_user), "USER=%s", s->username);
     snprintf(s->env_home, sizeof(s->env_home), "HOME=SYS:/USERS/%s",
              s->username);
+    snprintf(s->env_profile, sizeof(s->env_profile),
+             "USERPROFILE=SYS:/USERS/%s", s->username);
     snprintf(s->env_desk, sizeof(s->env_desk),
              "DESKTOP=SYS:/USERS/%s/desktop", s->username);
+    snprintf(s->env_tmp, sizeof(s->env_tmp), "TMPDIR=SYS:/TMP");
     s->envp[0] = g_env_w;
     s->envp[1] = g_env_h;
     s->envp[2] = s->env_user;
     s->envp[3] = s->env_home;
-    s->envp[4] = s->env_desk;
-    s->envp[5] = (char*)session_path;
-    s->envp[6] = NULL;
+    s->envp[4] = s->env_profile;
+    s->envp[5] = s->env_desk;
+    s->envp[6] = s->env_tmp;
+    s->envp[7] = (char*)session_path;
+    s->envp[8] = NULL;
 
     char *desk_argv[] = { "DESKTOP", NULL };
     struct spawn_params sp;
