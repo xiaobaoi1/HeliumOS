@@ -11,6 +11,10 @@ build/
 third_party/**/build-*
 third_party/netsurf/netsurf/nsmonkey
 
+# 本地模型权重（大文件，不入库；按 TODO 的步骤重新下载/生成）
+user/models/
+.workbuddy/
+
 # VS Code 本地配置（可选，如果你不想提交 .vscode 文件夹）
 .vscode/
 .DS_Store

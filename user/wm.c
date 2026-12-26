@@ -215,6 +215,13 @@ struct window {
     int minimized;
     int maximized;
     int restore_x, restore_y, restore_w, restore_h;
+    /* 外框尺寸改变后等待应用重建 shm 的客户区尺寸。
+     * 应用可能正忙（例如加载模型）而暂时不处理事件，单次 WM_EV_RESIZE
+     * 一旦被错过，外框与内容就会永久不一致（多余区域被填黑）。
+     * 主循环会周期性重发，直到应用用 WM_REQ_RESIZE 回应。 */
+    int rz_pending_cw, rz_pending_ch;
+    uint32_t rz_tick;
+    int rz_tries;
     uint32_t min_w, min_h, max_w, max_h;
     int closing;
     uint32_t close_tick;
@@ -313,6 +320,16 @@ static void send_event(struct window *w, uint32_t type, uint32_t code,
     ev.y = y;
     ev.extra = extra;
     pipe_write(w->event_w, &ev, sizeof(ev));
+}
+
+/* 通知应用新的客户区尺寸；应用未回应前由主循环重试。 */
+static void request_client_resize(struct window *w, int cw, int ch) {
+    if (!w || w->event_w < 0) return;
+    w->rz_pending_cw = cw;
+    w->rz_pending_ch = ch;
+    w->rz_tick = g_wm_tick;
+    w->rz_tries = 0;
+    send_event(w, WM_EV_RESIZE, (uint32_t)cw, 0, 0, (uint32_t)ch);
 }
 
 /* ---------- 焦点 ---------- */
@@ -1024,7 +1041,7 @@ static void finish_resize(void) {
     int cw = w->w - 2 * BORDER;
     int ch = w->h - TITLE_H - BORDER;
     if (cw != w->cw || ch != w->ch)
-        send_event(w, WM_EV_RESIZE, (uint32_t)cw, 0, 0, (uint32_t)ch);
+        request_client_resize(w, cw, ch);
 }
 
 /* ---------- 拖动图层缓存 ---------- */
@@ -1525,8 +1542,7 @@ static void apply_maximized_state(struct window *w, int want_max) {
             if (need_resize) {
                 int new_cw = w->w - 2 * BORDER;
                 int new_ch = w->h - TITLE_H - BORDER;
-                send_event(w, WM_EV_RESIZE, (uint32_t)new_cw, 0, 0,
-                           (uint32_t)new_ch);
+                request_client_resize(w, new_cw, new_ch);
             }
         } else {
             /* 已最大化：位置/尺寸对齐即可 */
@@ -1544,8 +1560,7 @@ static void apply_maximized_state(struct window *w, int want_max) {
             w->maximized = 0;
             int new_cw = w->w - 2 * BORDER;
             int new_ch = w->h - TITLE_H - BORDER;
-            send_event(w, WM_EV_RESIZE, (uint32_t)new_cw, 0, 0,
-                       (uint32_t)new_ch);
+            request_client_resize(w, new_cw, new_ch);
         }
     }
 }
@@ -1777,7 +1792,7 @@ static void maximize_window(struct window *w) {
 
     int new_cw = w->w - 2 * BORDER;
     int new_ch = w->h - TITLE_H - BORDER;
-    send_event(w, WM_EV_RESIZE, (uint32_t)new_cw, 0, 0, (uint32_t)new_ch);
+    request_client_resize(w, new_cw, new_ch);
 
     int nx0, ny0, nx1, ny1;
     win_bbox(w, &nx0, &ny0, &nx1, &ny1);
@@ -1806,7 +1821,7 @@ static void unmaximize_window(struct window *w) {
 
     int new_cw = w->w - 2 * BORDER;
     int new_ch = w->h - TITLE_H - BORDER;
-    send_event(w, WM_EV_RESIZE, (uint32_t)new_cw, 0, 0, (uint32_t)new_ch);
+    request_client_resize(w, new_cw, new_ch);
 
     int nx0, ny0, nx1, ny1;
     win_bbox(w, &nx0, &ny0, &nx1, &ny1);
@@ -1944,6 +1959,10 @@ static void make_window_preview(const struct wm_preview_request *req) {
 static void handle_resize_request(struct wm_resize_request *req) {
     struct window *w = find_by_shm(req->old_shm);
     if (!w) return;
+
+    /* 应用已回应尺寸协商，停止重发。 */
+    w->rz_pending_cw = 0;
+    w->rz_pending_ch = 0;
 
     int cw = (int)req->new_w;
     int ch = (int)req->new_h;
@@ -2895,6 +2914,23 @@ int main(int argc, char **argv) {
         }
 
         g_wm_tick++;
+
+        /* 尺寸协商重试：应用忙时可能错过 WM_EV_RESIZE，约每 0.5 秒
+         * 重发一次（上限 40 次），避免最大化后内容区永久留黑。 */
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            struct window *rw = &g_wins[i];
+            if (!rw->used || rw->rz_pending_cw <= 0) continue;
+            if (g_wm_tick - rw->rz_tick < 250) continue;
+            if (++rw->rz_tries > 40) {
+                rw->rz_pending_cw = 0;
+                rw->rz_pending_ch = 0;
+                continue;
+            }
+            rw->rz_tick = g_wm_tick;
+            send_event(rw, WM_EV_RESIZE, (uint32_t)rw->rz_pending_cw, 0, 0,
+                       (uint32_t)rw->rz_pending_ch);
+        }
+
         sys_sleep_ms(2);
     }
 
