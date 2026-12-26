@@ -2,6 +2,7 @@
 #include "methylui/mui_theme.h"
 #include "methylui/mui_font.h"
 #include "syscall.h"
+#include "stdio.h"
 #include "string.h"
 #include <stdint.h>
 
@@ -210,6 +211,78 @@ static void dispatch_key(struct mui_context *ctx, int key) {
         ctx->focus->on_key(ctx->focus, key);
 }
 
+/* WM 在最大化/还原或用户拖拽边框后通知客户区新尺寸。
+ * 应用需要按新尺寸重建 shm，再通过 WM_REQ_RESIZE 交换给 WM：
+ * WM 负责回收旧 shm 名字，应用只解除自己的映射。 */
+static void resize_buffers(struct mui_context *ctx, int new_w, int new_h) {
+    if (new_w <= 0 || new_h <= 0) return;
+    if (new_w > 2048 || new_h > 1536) return;
+    if (new_w == ctx->cw && new_h == ctx->ch) return;
+
+    char new_name[32];
+    snprintf(new_name, sizeof(new_name), "mui-%d-%d",
+             proc_getpid(), ++ctx->shm_gen);
+
+    int size = shm_total_size(new_w, new_h);
+    int id = sys_shm_open(new_name, size, 0);
+    if (id < 0) return;
+    unsigned int addr = sys_mmap(0, size, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, id, 0);
+    if ((int)addr <= 0) {
+        sys_shm_unlink(new_name);
+        return;
+    }
+
+    struct shm_hdr *nh = (struct shm_hdr*)addr;
+    nh->counter = 0;
+    nh->cur_x0 = SHM_DIRTY_EMPTY; nh->cur_y0 = 0;
+    nh->cur_x1 = 0; nh->cur_y1 = 0;
+    nh->pub_x0 = SHM_DIRTY_EMPTY; nh->pub_y0 = 0;
+    nh->pub_x1 = 0; nh->pub_y1 = 0;
+    unsigned int *np = (unsigned int*)(addr + SHM_HDR_SIZE);
+    /* 先铺应用背景色：WM 收到请求前若提前合成这块区域，也不会闪黑 */
+    for (int i = 0; i < new_w * new_h; i++) np[i] = ctx->bg_color;
+
+    struct wm_resize_request req;
+    memset(&req, 0, sizeof(req));
+    req.magic = WM_MAGIC;
+    req.type = WM_REQ_RESIZE;
+    req.owner_pid = proc_getpid();
+    strncpy(req.old_shm, ctx->shm_name, sizeof(req.old_shm) - 1);
+    strncpy(req.new_shm, new_name, sizeof(req.new_shm) - 1);
+    req.new_w = (uint32_t)new_w;
+    req.new_h = (uint32_t)new_h;
+    if (pipe_write(ctx->inbox_w, &req, sizeof(req)) != sizeof(req)) {
+        sys_munmap(addr, size);
+        sys_shm_unlink(new_name);
+        return;
+    }
+
+    if (ctx->hdr)
+        sys_munmap((unsigned int)ctx->hdr, shm_total_size(ctx->cw, ctx->ch));
+
+    ctx->hdr = nh;
+    ctx->pixels = np;
+    ctx->cw = new_w;
+    ctx->ch = new_h;
+    strncpy(ctx->shm_name, new_name, sizeof(ctx->shm_name) - 1);
+    ctx->shm_name[sizeof(ctx->shm_name) - 1] = '\0';
+
+    ctx->surface.pixels = np;
+    ctx->surface.w = new_w;
+    ctx->surface.h = new_h;
+    ctx->surface.hdr = nh;
+
+    if (ctx->root) {
+        ctx->root->w = new_w;
+        ctx->root->h = new_h;
+        ctx->root->dirty = 1;
+    }
+    ctx->hover = NULL;
+    ctx->pressed = NULL;
+    mui_context_paint(ctx);
+}
+
 void mui_context_dispatch(struct mui_context *ctx, struct wm_event *ev) {
     if (ctx->overlay && ctx->overlay_active && ctx->overlay_active(ctx->overlay)) {
         if (ctx->overlay_dispatch)
@@ -247,10 +320,27 @@ void mui_context_dispatch(struct mui_context *ctx, struct wm_event *ev) {
             ctx->close_requested = 1;
             break;
         case WM_EV_RESIZE:
+            resize_buffers(ctx, (int)ev->code, (int)ev->extra);
             break;
         default:
             break;
     }
+}
+
+void mui_context_pump(struct mui_context *ctx) {
+    /* 事件处理里可能再次触发 paint/刷新并重入 pump，这里直接返回，
+     * 由外层循环继续把剩余事件取完。 */
+    static int in_pump;
+    if (!ctx || ctx->ev_rd < 0 || in_pump) return;
+
+    in_pump = 1;
+    struct wm_event ev;
+    while (pipe_avail(ctx->ev_rd) >= (int)sizeof(ev)) {
+        int n = pipe_read(ctx->ev_rd, &ev, sizeof(ev));
+        if (n != sizeof(ev)) break;
+        mui_context_dispatch(ctx, &ev);
+    }
+    in_pump = 0;
 }
 
 void mui_context_paint(struct mui_context *ctx) {

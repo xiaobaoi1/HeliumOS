@@ -390,3 +390,21 @@
 - [x] B3：`wm_request` 的 `shm_name/ev_name` 与 `wm_state_entry`/`window` 的名字字段
       16 → 32 字节（`settings-ev-<4 位以上 pid>` 超过 16 字节会被截断，
       WM 找不到 event pipe 导致 `make_app_window` 返回 NULL）
+
+---
+
+## 2026-12-26 内置 Agent：Copilot（本地 GGUF 推理）
+
+- [x] A1：下载 HuggingFace `bartowski/SmolLM2-135M-Instruct-GGUF` 的
+      `SmolLM2-135M-Instruct-Q8_0.gguf`（144,811,360 字节，Apache-2.0）到
+      `user/models/`；离线预计算系统提示 KV 到 `user/models/copilot.kv`
+- [x] A2：`user/copilot.c` 自包含推理引擎：GGUF 解析（llama 架构、
+      Q8_0 + F32 norm）、GPT-2 byte-level BPE 词表/merges、INT16 激活量化 × INT8
+      权重定点矩阵乘（Q16.16，无浮点、无 libm）、RMSNorm 缩放防溢出、CORDIC RoPE、
+      GQA + KV 缓存、SwiGLU、贪心解码 + 1.15 重复惩罚；不依赖外部库
+- [x] A3：WinUI 风格聊天窗口（MethylUI）：流式输出、状态/进度、Clear/Send、
+      Enter 发送、自动折行滚动、深色主题；启动时加载模型并显示进度
+- [x] A4：开始菜单新增 “Copilot” 项；`SYSTEM_APPS` 安装到 `SYS:/SYSTEM/BIN/COPILOT`；
+      镜像扩容 64MB → 384MB，新增 `/SYSTEM/MODELS/` 复制 GGUF 与 KV
+- [x] A5：支持 `-DCOPILOT_HOST` 在 PC 上编译同一份代码，验证贪心输出
+      （"Who are you?" → 正确自称 HeliumOS 助手），并用于 `dumpkv` 生成 KV

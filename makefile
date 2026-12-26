@@ -161,12 +161,12 @@ USER_APPS = init taskmgr shell idle test testkill sleeper argtest test_write \
 			dhcpclient desktop test_raw kilo test_malloc_loop \
 			grep find hexdump test_mui_draw test_mui_button test_mui_form \
 			test_dl test_libc test_malloc_big http about photos calc netsurf 7zgui \
-            media logon authd devmgr drvprobe test_thread settings gallery texttest \
+            media logon authd devmgr drvprobe test_thread settings gallery copilot texttest \
             drawcmd_test
 
 # SYS:/ 目录分组。构建镜像时按职责复制，而不是把所有程序摊在根目录。
 SYSTEM_APPS = init idle shell wm desktop term logon authd dhcpclient taskmgr devmgr \
-              settings gallery
+              settings gallery copilot
 SYSTEM_TOOLS = cat echo head tail wc grep find hexdump count \
                ping nc tcpserver http
 SYSTEM_APPS_SOFT = about photos calc netsurf 7zgui media kilo methylate
@@ -259,12 +259,12 @@ $(ISO): $(KERNEL_ELF)
 	@echo "ISO 镜像生成成功: $(ISO)"
 
 # ==================== 硬盘镜像（用于测试文件系统写入） ====================
-$(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)/TCC.ELF $(THIRD_PARTY)/fonts/msyh-16.hex $(THIRD_PARTY)/fonts/simhei.ttf
+$(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)/TCC.ELF $(THIRD_PARTY)/fonts/msyh-16.hex $(THIRD_PARTY)/fonts/simhei.ttf user/models/SmolLM2-135M-Instruct-Q8_0.gguf user/models/copilot.kv
 	@echo "正在创建 FAT32 硬盘镜像 (需要 sudo 权限)..."
 	sudo umount /mnt/build 2>/dev/null || true
 	sudo losetup -d /dev/loop22 2>/dev/null || true
 	sudo losetup -d /dev/loop23 2>/dev/null || true
-	dd if=/dev/zero of=$(DISK_IMG) bs=1M count=64 status=none
+	dd if=/dev/zero of=$(DISK_IMG) bs=1M count=384 status=none
 	(echo o; echo n; echo p; echo 1; echo 2048; echo; echo t; echo c; echo a; echo 1; echo w) | fdisk $(DISK_IMG) > /dev/null 2>&1
 	@OFFSET=$$((2048*512)); \
 	DISK_LOOP=$$(sudo losetup -f --show $(DISK_IMG)); \
@@ -279,7 +279,8 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	    /mnt/build/SYSTEM/FONTS /mnt/build/SYSTEM/CONFIG /mnt/build/SYSTEM/TOOLS \
 	    /mnt/build/SYSTEM/TESTS /mnt/build/SYSTEM/DEV/INCLUDE /mnt/build/SYSTEM/DEV/LIB \
 	    /mnt/build/SYSTEM/DEV/SRC /mnt/build/SYSTEM/DRIVERS /mnt/build/APPS /mnt/build/SHARE/ICONS \
-	    /mnt/build/SHARE/EXAMPLES /mnt/build/USERS /mnt/build/TMP; \
+	    /mnt/build/SHARE/EXAMPLES /mnt/build/USERS /mnt/build/TMP \
+	    /mnt/build/SYSTEM/MODELS; \
 	sudo cp $(KERNEL_ELF) /mnt/build/boot/; \
 	sudo cp $(THIRD_PARTY)/fonts/unifont.hex /mnt/build/SYSTEM/FONTS/UNIFONT.HEX; \
 	sudo cp $(THIRD_PARTY)/fonts/msyh-16.hex /mnt/build/SYSTEM/FONTS/UNIFONT-17.HEX; \
@@ -315,6 +316,8 @@ $(DISK_IMG): $(KERNEL_ELF) $(USER_ELFS) $(USER_LIB_SOS) tcc-prepare $(BUILD_DIR)
 	sudo cp user/example.jpg /mnt/build/SHARE/EXAMPLES/EXAMPLE.JPG; \
 	sudo cp user/example.gif /mnt/build/SHARE/EXAMPLES/EXAMPLE.GIF; \
 	sudo cp user/ime_dict.bin /mnt/build/SYSTEM/CONFIG/IME.DAT; \
+	sudo cp user/models/SmolLM2-135M-Instruct-Q8_0.gguf /mnt/build/SYSTEM/MODELS/COPILOT.GGUF; \
+	sudo cp user/models/copilot.kv /mnt/build/SYSTEM/MODELS/COPILOT.KV; \
 	sudo sh -c 'echo "int main() { return 42; }" > /mnt/build/SYSTEM/TESTS/TEST.C'; \
 	sudo sh -c 'printf "HELIUMOS\nLAYOUT=1\n" > /mnt/build/SYSTEM/VERSION'; \
 	echo "set timeout=5" | sudo tee /mnt/build/boot/grub/grub.cfg > /dev/null; \
@@ -443,6 +446,10 @@ $(BUILD_DIR)/lib%.so: user/lib/lib%.c
 	      -Iuser/ -Iuser/libc/include -L$(BUILD_DIR) \
 	      -o $@ $< $(EXTRA_LDLIBS_$*)
 
+# libmylib 用 -lmath 链接，必须先产出 libmath.so；否则 -j 并行构建时
+# 两者同时调度，链接 libmylib.so 会因找不到 -lmath 而失败（干净构建必现）。
+$(BUILD_DIR)/libmylib.so: $(BUILD_DIR)/libmath.so
+
 # ---------- 链接 ----------
 
 EXTRA_OBJS_wm      := $(BUILD_DIR)/wm_font.o $(UFONT_OBJS)
@@ -459,6 +466,7 @@ EXTRA_OBJS_kilo :=
 EXTRA_OBJS_methylate := $(METHYLUI_OBJS)
 EXTRA_OBJS_settings := $(METHYLUI_OBJS)
 EXTRA_OBJS_gallery := $(METHYLUI_OBJS)
+EXTRA_OBJS_copilot := $(METHYLUI_OBJS)
 EXTRA_OBJS_term      := $(UFONT_OBJS) $(BUILD_DIR)/ime_dict.o $(BUILD_DIR)/ime.o \
                         $(BUILD_DIR)/methylui/mui_font.o \
                         $(BUILD_DIR)/methylui/mui_surface.o \

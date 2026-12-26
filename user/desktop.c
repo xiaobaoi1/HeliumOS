@@ -3922,8 +3922,8 @@ static void update_clock(void) {
 #define MENU_STATE_TASKBAR_PREVIEW 7
 static int g_menu_state = MENU_STATE_MAIN;
 
-#define MAIN_MENU_ITEMS 6
-static const char *g_main_labels[MAIN_MENU_ITEMS] = { "\xE7\x94\xB5\xE6\xBA\x90\xE9\x80\x89\xE9\xA1\xB9", "\xE7\xBB\x88\xE7\xAB\xAF", "\xE6\xB5\x8F\xE8\xA7\x88\xE5\x99\xA8", "\xE5\x85\xB3\xE4\xBA\x8E", "\xE8\xAE\xBE\xE7\xBD\xAE", "\xE6\x8E\xA7\xE4\xBB\xB6\xE5\xBA\x93" };
+#define MAIN_MENU_ITEMS 7
+static const char *g_main_labels[MAIN_MENU_ITEMS] = { "\xE7\x94\xB5\xE6\xBA\x90\xE9\x80\x89\xE9\xA1\xB9", "\xE7\xBB\x88\xE7\xAB\xAF", "\xE6\xB5\x8F\xE8\xA7\x88\xE5\x99\xA8", "\xE5\x85\xB3\xE4\xBA\x8E", "\xE8\xAE\xBE\xE7\xBD\xAE", "\xE6\x8E\xA7\xE4\xBB\xB6\xE5\xBA\x93", "Copilot" };
 #define POWER_MENU_ITEMS 5
 /* 锁定 / 注销 / 切换用户 / 重启 / 关机 */
 static const char *g_power_labels[POWER_MENU_ITEMS] = {
@@ -4177,6 +4177,21 @@ static void spawn_gallery(void) {
         .child_class = CLASS_USER, .child_caps = 0,
     };
     spawn_and_close("SYS:/SYSTEM/BIN/GALLERY", argv, &sp);
+}
+
+static void spawn_copilot(void) {
+    char *argv[] = { "COPILOT", NULL };
+    struct spawn_params sp = {
+        .size = sizeof(sp),
+        .in_fd = SPAWN_FD_INHERIT,
+        .out_fd = SPAWN_FD_INHERIT,
+        .err_fd = SPAWN_FD_INHERIT,
+        .in_pipe = -1, .out_pipe = -1, .err_pipe = -1,
+        .in_pty = -1, .out_pty = -1, .err_pty = -1,
+        .flags = 0, .envp = (uint32_t)environ, .out_pid = 0,
+        .child_class = CLASS_USER, .child_caps = 0,
+    };
+    spawn_and_close("SYS:/SYSTEM/BIN/COPILOT", argv, &sp);
 }
 
 static void open_photo_file(const char *path) {
@@ -4674,6 +4689,7 @@ static void handle_menu_event(struct wm_event *ev) {
                 else if (item == 3) spawn_about();
                 else if (item == 4) spawn_settings();
                 else if (item == 5) spawn_gallery();
+                else if (item == 6) spawn_copilot();
             } else {
                 /* 会话动作通过 init 继承下来的匿名控制管道提交。 */
                 if (item == 0) send_session_action(SESSION_ACT_LOCK);

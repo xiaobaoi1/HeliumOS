@@ -13,6 +13,7 @@ struct mui_context {
     struct shm_hdr *hdr;
     unsigned int   *pixels;
     int             cw, ch;
+    int             shm_gen;    /* resize 时用于生成唯一的 shm 名字 */
 
     struct mui_surface surface;
 
@@ -47,6 +48,8 @@ int  mui_context_init(struct mui_context *ctx,
 void mui_context_destroy(struct mui_context *ctx);
 
 void mui_context_dispatch(struct mui_context *ctx, struct wm_event *ev);
+/* 非阻塞地处理一遍已排队事件（长任务期间调用，保证 resize/关闭及时生效）。 */
+void mui_context_pump(struct mui_context *ctx);
 void mui_context_paint(struct mui_context *ctx);
 
 void mui_context_run(struct mui_context *ctx);
