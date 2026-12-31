@@ -200,7 +200,18 @@ int ata_read_sectors(const struct ata_device *dev, uint32_t lba,
     }
 
     /* 原 PIO 逻辑 */
-    if (count > 256) { memset(buffer, 0, count*512); return -1; }
+    if (count > 256) {
+        uint32_t done = 0;
+        while (done < count) {
+            uint32_t chunk = count - done;
+            if (chunk > 256) chunk = 256;
+            if (ata_read_sectors(dev, lba + done, chunk,
+                                 buffer + done * 512) < 0)
+                return -1;
+            done += chunk;
+        }
+        return 0;
+    }
     uint16_t io = dev->io_base;
     uint8_t drive_sel = 0xE0 | (dev->drive << 4) | ((lba >> 24) & 0x0F);
 

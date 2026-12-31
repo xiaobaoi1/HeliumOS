@@ -55,7 +55,7 @@
 
 #define AHCI_MAX_PORTS     32
 #define AHCI_PRDT_ENTRIES  8
-#define AHCI_DMA_BUF_SIZE  (64 * 1024)
+#define AHCI_DMA_BUF_SIZE  (512 * 1024)   /* 单次 DMA 512KB，减少命令次数 */
 
 int  ahci_init(void);
 int  ahci_ready(void);

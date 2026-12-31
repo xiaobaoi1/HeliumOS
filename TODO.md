@@ -408,3 +408,40 @@
       镜像扩容 64MB → 384MB，新增 `/SYSTEM/MODELS/` 复制 GGUF 与 KV
 - [x] A5：支持 `-DCOPILOT_HOST` 在 PC 上编译同一份代码，验证贪心输出
       （"Who are you?" → 正确自称 HeliumOS 助手），并用于 `dumpkv` 生成 KV
+
+---
+
+## 2026-12-31 Copilot Agent 工具：允许智能体修改文件、执行命令
+
+- [x] T1：`user/copilot.c` 新增 Agent 工具层（仅 OS 编译分支）：
+      `tool_read_file` / `tool_write_file`（FS_O_CREAT|TRUNC/APPEND）/
+      `tool_list_dir` / `tool_run_cmd`（PATH 解析与 shell 一致；spawn +
+      pipe 捕获 stdout/stderr；stdin 置 NULL；10s 超时 proc_kill；
+      输出上限 1KB；禁止派生 Copilot 自身防递归）
+- [x] T2：模型动作协议：SYS_PROMPT 加入动作行说明；生成结束后扫描回答中的
+      `RUN:` / `READ:` / `LIST:` / `DELETE:` / `WRITE:` / `APPEND:`（后两者
+      跟随内容行直到单独一行 `END`），最多执行 4 个动作，结果以黄色
+      "Tools" 轮显示在对话中
+- [x] T3：用户命令（不经过模型，模型未加载也可用）：`/help` `/run`（或 `!<cmd>`）
+      `/read` `/write <path> <text>` `/append` `/del` `/ls [path]`
+- [x] T4：头部新增 "Tools: ON/OFF" 开关按钮（默认 ON），关闭后忽略模型动作行
+      与用户命令；`run_ask` 重构为 `push_turn`/`turn_append`，命令执行期间
+      g_busy 置位防重入
+- [x] T5：用宿主模式重新生成 `user/models/copilot.kv`（90 个系统提示 token，
+      hash 0x0A5B4E16），命中 KV 缓存后提问不再在线重算系统提示
+- [x] T6：状态栏局部重绘（`ui_status_refresh` 只重绘变化文字区域，不整窗重绘）；
+      修复无动作时状态停在 "Running tools..."；路径统一大写/分隔符（`tool_norm_path`）
+- [x] T7：加载与响应提速：读模型去掉逐块 sleep；GGUF scale 查表；
+      内核 PMM next-fit 分配、memcpy/memset 按字搬运、
+      AHCI DMA 缓冲 64KB→512KB、FAT32 单次读上限 1MB；QEMU 下加载约 130s → 2~3s
+- [x] T8：加载进度按 20% 步进刷新（原 1% 一刷在 WSLg/GTK 窗口后端每次
+      触发整窗重绘并阻塞 vCPU，导致约 1%/s 且明显卡顿）；WSL GTK 窗口实测
+      43s → 4.4s，Windows 原生 GTK 窗口 5s → 3.2s
+- [x] T9：自然语言提示词工具请求（Run/Read/Write/Append/Create/Delete/List）
+      映射为工具命令执行；`tool_run_cmd` 增加 ls/dir/pwd/rm/mkdir/touch 内建；
+      模型动作行解析兼容大小写与 Markdown 前缀
+- [x] T10：Copilot 输入框支持方向键光标移动（上/下到首尾，左/右逐字符，
+      Delete/Backspace 在光标处编辑，超宽自动滚动）
+- [x] T11：Kilo 增加 Markdown Preview 视图（Ctrl-P/Esc 切换，方向键/PgUp/PgDn
+      滚动；支持标题、粗体/斜体、行内代码、代码块、列表/任务列表、引用、
+      链接/图片、分隔线等渲染）
