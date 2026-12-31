@@ -15,6 +15,9 @@
 static uint8_t bitmap[BITMAP_SIZE];
 static uint32_t free_page_count = 0;
 static uint32_t total_page_count = 0;   /* 可用物理页总量（不含保留区） */
+/* 下一次分配起点（next-fit）。从 0 线性扫描时，分配 N 页的累计开销是 O(N^2)，
+ * 大块懒分配（如 144MB 模型）会因此慢几十秒。 */
+static uint32_t alloc_hint = 0;
 
 static inline void bitmap_set(uint32_t idx) { bitmap[idx/8] |= (1 << (idx%8)); }
 static inline void bitmap_clear(uint32_t idx) { bitmap[idx/8] &= ~(1 << (idx%8)); }
@@ -101,11 +104,16 @@ void pmm_init(uint32_t multiboot_info_addr) {
 }
 
 uint32_t pmm_alloc_page(void) {
-    for (uint32_t i = 0; i < MAX_PAGES; i++) {
-        if (bitmap_test(i) == 0) {
-            bitmap_set(i);
-            free_page_count--;
-            return i << PAGE_SHIFT;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t start = (pass == 0) ? alloc_hint : 0;
+        uint32_t end   = (pass == 0) ? MAX_PAGES : alloc_hint;
+        for (uint32_t i = start; i < end; i++) {
+            if (bitmap_test(i) == 0) {
+                bitmap_set(i);
+                free_page_count--;
+                alloc_hint = (i + 1 < MAX_PAGES) ? i + 1 : 0;
+                return i << PAGE_SHIFT;
+            }
         }
     }
     kprintf("[PMM] ERROR: Out of physical memory!\n");
@@ -117,6 +125,7 @@ void pmm_free_page(uint32_t phys_addr) {
     if (idx < MAX_PAGES && bitmap_test(idx) == 1) {
         bitmap_clear(idx);
         free_page_count++;
+        if (idx < alloc_hint) alloc_hint = idx;
     }
 }
 
@@ -133,21 +142,26 @@ uint32_t pmm_alloc_pages(uint32_t n) {
     if (n == 0 || n > MAX_PAGES) return 0;
     if (n == 1) return pmm_alloc_page();
 
-    /* 线性扫描找连续 n 个空页 */
-    for (uint32_t i = 0; i + n <= MAX_PAGES; i++) {
-        if (bitmap_test(i)) continue;   /* 起点已占用，跳过 */
+    /* 从 alloc_hint 起找连续 n 个空页，找不到再从头扫一遍 */
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t start = (pass == 0) ? alloc_hint : 0;
+        uint32_t end   = MAX_PAGES;
+        for (uint32_t i = start; i + n <= end; i++) {
+            if (bitmap_test(i)) continue;   /* 起点已占用，跳过 */
 
-        int ok = 1;
-        for (uint32_t j = 1; j < n; j++) {
-            if (bitmap_test(i + j)) { ok = 0; break; }
-        }
-        if (!ok) continue;
+            int ok = 1;
+            for (uint32_t j = 1; j < n; j++) {
+                if (bitmap_test(i + j)) { ok = 0; break; }
+            }
+            if (!ok) continue;
 
-        for (uint32_t j = 0; j < n; j++) {
-            bitmap_set(i + j);
+            for (uint32_t j = 0; j < n; j++) {
+                bitmap_set(i + j);
+            }
+            free_page_count -= n;
+            alloc_hint = (i + n < MAX_PAGES) ? i + n : 0;
+            return i << PAGE_SHIFT;
         }
-        free_page_count -= n;
-        return i << PAGE_SHIFT;
     }
     kprintf("[PMM] ERROR: no contiguous %u pages\n", n);
     return 0;

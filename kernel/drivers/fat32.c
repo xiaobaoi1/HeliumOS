@@ -509,13 +509,13 @@ int fat32_read_file(struct fat32_volume *vol, struct fat32_file *file,
         if (sector_offset == 0 && remaining >= SECTOR_SIZE) {
             /* 跨簇合并读：探测连续簇，一次读完 */
             uint32_t max_sectors = remaining / SECTOR_SIZE;
-            if (max_sectors > 256) max_sectors = 256;
+            if (max_sectors > 1024) max_sectors = 1024;
 
             uint32_t probe = cluster;
             uint32_t total_sectors = vol->bpb.sectors_per_cluster - sector_in_cluster;
             uint32_t clusters_in_chain = 1;
 
-            while (total_sectors < max_sectors && clusters_in_chain < 64) {
+            while (total_sectors < max_sectors && clusters_in_chain < 256) {
                 uint32_t next = get_next_cluster(vol, probe);
                 if (next != probe + 1) break;
                 probe = next;
@@ -523,7 +523,7 @@ int fat32_read_file(struct fat32_volume *vol, struct fat32_file *file,
                 total_sectors += vol->bpb.sectors_per_cluster;
             }
             if (total_sectors > max_sectors) total_sectors = max_sectors;
-            if (total_sectors > 256) total_sectors = 256;
+            if (total_sectors > 1024) total_sectors = 1024;
 
             if (ata_read_sectors(vol->dev, first_sector + sector_in_cluster,
                                  total_sectors, buffer + read_pos) < 0)

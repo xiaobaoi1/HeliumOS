@@ -6,6 +6,10 @@
  *     也不依赖外部推理库
  *   - 内置 KV 缓存（可加载离线预计算的系统提示 KV，大幅缩短首字延迟）
  *   - WinUI 风格聊天窗口（MethylUI），从开始菜单 "Copilot" 启动
+ *   - Agent 工具：允许智能体修改文件、执行命令
+ *       · 模型输出动作行：RUN: / READ: / LIST: / DELETE: / WRITE: / APPEND:(+END)
+ *       · 用户命令：/help /run(!) /read /write /append /del /ls
+ *       · 头部 "Tools" 开关可随时禁用；命令 10s 超时自动终止
  *
  * 模型固定为 SmolLM2-135M-Instruct Q8_0：
  *   layers=30 embd=576 ffn=1536 heads=9 kv_heads=3 head_dim=64 vocab=49152
@@ -33,6 +37,7 @@
 #include "stdio.h"
 #include "stdlib.h"
 #include "string.h"
+#include "errno.h"
 #include <stdint.h>
 #endif
 
@@ -63,7 +68,16 @@
 #define MAX_TENSORS  320
 #define HASH_SIZE    131072                    /* 词表/merges 哈希表桶数 */
 
-#define SYS_PROMPT   "You are Copilot, the built-in AI agent of HeliumOS. You are helpful, concise, and honest."
+/* 系统提示：包含 Agent 动作协议。
+ * 注意：修改 SYS_PROMPT 后需用宿主模式重新生成 KV
+ * （copilot <model.gguf> dumpkv copilot.kv），否则哈希不匹配会退回
+ * 在线预计算系统提示（首字变慢，但功能不受影响）。 */
+#define SYS_PROMPT \
+    "You are Copilot, HeliumOS AI agent. Be helpful and concise.\n" \
+    "Tool actions: RUN: cmd | READ: path | LIST: path | DELETE: path | WRITE: path + lines + END\n" \
+    "User: Run ls\nAssistant: RUN: ls\n" \
+    "User: Read SYS:/A.TXT\nAssistant: READ: SYS:/A.TXT\n" \
+    "Otherwise answer briefly."
 
 /* ============================================================
  * 整数定点数学（Q16.16），不使用浮点
@@ -382,15 +396,20 @@ static uint8_t *read_file_all(const char *path, uint32_t *out_size) {
     uint8_t *buf = (uint8_t*)malloc(sz);
     if (!buf) { fs_close(fd); return NULL; }
     uint32_t off = 0;
+    int last_pct = 0;
     while (off < sz) {
         uint32_t chunk = sz - off;
-        if (chunk > 262144u) chunk = 262144u;
+        if (chunk > 1048576u) chunk = 1048576u;
         int r = fs_read(fd, buf + off, chunk);
         if (r <= 0) break;
         off += (uint32_t)r;
-        if ((off & 0xFFFFu) < 1024u) {
-            copilot_status("Loading model...", (int)((uint64_t)off * 100u / sz));
-            sys_sleep_ms(1);
+        /* 进度按 20% 步进刷新：每次状态刷新都会触发 WM 合成和
+         * virtio-gpu 上屏，在 WSLg/GTK 等软件显示后端上开销很大，
+         * 1% 一刷会让加载被上屏拖慢一个数量级。 */
+        int pct = (int)((uint64_t)off * 100u / sz);
+        if (pct >= last_pct + 20 || pct == 100) {
+            last_pct = pct;
+            copilot_status("Loading model...", pct);
         }
     }
     fs_close(fd);
@@ -498,6 +517,9 @@ static int rd_kv_int(const uint8_t **pp, const uint8_t *end, uint32_t type, uint
     *pp = p;
     return 0;
 }
+
+/* fp16 scale → Q32.32 查表：4M 个 Q8_0 块逐个位运算太慢，建表后直接查 */
+static uint32_t g_scale_lut[65536];
 
 static int parse_gguf(void) {
     const uint8_t *p = M.raw;
@@ -698,6 +720,11 @@ static int parse_gguf(void) {
     M.scale_count = (uint32_t)total_blocks;
     uint32_t scale_cursor = 0;
 
+    for (uint32_t i = 0; i < 65536u; i++)
+        g_scale_lut[i] = fp16_scale_q32((uint16_t)i);
+
+    uint64_t done_blocks = 0;
+    int last_pct = 0;
     for (uint64_t ti = 0; ti < n_tensors; ti++) {
         struct raw_tensor *rt = &rawt[ti];
         if (rt->kind == TK_UNUSED) continue;
@@ -730,9 +757,18 @@ static int parse_gguf(void) {
             t->nblocks = nblocks;
             t->scale_base = scale_cursor;
             uint64_t nb = (uint64_t)nblocks * (uint64_t)nrows;
-            for (uint64_t b = 0; b < nb; b++)
-                M.scales[scale_cursor + b] = fp16_scale_q32(rd_u16(base + b * 34u));
+            uint32_t *dst = M.scales + scale_cursor;
+            const uint8_t *src = base;
+            for (uint64_t b = 0; b < nb; b++) {
+                dst[b] = g_scale_lut[rd_u16(src + b * 34u)];
+            }
             scale_cursor += (uint32_t)nb;
+            done_blocks += nb;
+            int pct = (int)(done_blocks * 100u / total_blocks);
+            if (pct >= last_pct + 20 || pct == 100) {
+                last_pct = pct;
+                copilot_status("Parsing GGUF...", pct);
+            }
         } else {
             if (doff + (uint64_t)DIM * 4u > M.raw_size) return -1;
             int32_t *dst = NULL;
@@ -754,6 +790,7 @@ static int parse_gguf(void) {
     for (uint32_t i = 0; i < M.tok_count; i++) tok_insert(i);
 
     for (uint32_t i = 0; i < HASH_SIZE; i++) M.merge_hash[i].key = 0xFFFFFFFFu;
+    copilot_status("Building tokenizer...", 0);
     for (uint32_t i = 0; i < M.merge_count; i++) {
         const uint8_t *s = M.merge_src[i];
         int len = M.merge_src_len[i];
@@ -1230,7 +1267,7 @@ static int model_load(const char *path) {
         copilot_status("Model file not found", -1);
         return -1;
     }
-    copilot_status("Parsing GGUF...", 100);
+    copilot_status("Parsing GGUF...", 0);
     int rc = parse_gguf();
     if (rc != 0) {
         if (rc == -2) copilot_status("Unsupported GGUF config", -1);
@@ -1564,7 +1601,7 @@ int main(int argc, char **argv) {
 #define MAX_SHOW_LINES 240
 
 struct chat_turn {
-    int role;                 /* 0 = user, 1 = copilot */
+    int role;                 /* 0 = user, 1 = copilot, 2 = tools */
     char text[TURN_MAX];
     int len;
 };
@@ -1575,27 +1612,998 @@ static struct chat_turn g_turns[MAX_TURNS];
 static int g_nturns;
 static char g_input[MAX_QUESTION + 1];
 static int g_input_len;
+static int g_input_cur;       /* 输入框光标字节位置 */
+static int g_input_esc;       /* 方向键 ESC 序列解析状态 */
 static int g_busy;
 static int g_model_ok;
 static char g_status[96];
+static char g_shown_status[96];  /* 当前已绘制到状态栏的文字 */
 static int g_status_err;
+static int g_shown_err;
+static int g_shown_busy;
 static int g_need_paint;
 static int g_gen_tokens;
-static int g_btn_hover;       /* 0=无 1=Send 2=Clear */
+static int g_btn_hover;       /* 0=无 1=Send 2=Clear 3=Tools */
 static int g_model_loaded;
 
 /* 渲染用：把对话折行成行表 */
 static char g_lines[MAX_SHOW_LINES][LINE_MAX];
-static uint8_t g_line_role[MAX_SHOW_LINES];   /* 0=user 1=bot 2=label */
+static uint8_t g_line_role[MAX_SHOW_LINES];   /* 0=user 1=bot 2=You标签 3=Copilot标签 4=Tools标签 5=Tools正文 */
 static int g_nlines;
 
+/* ============================================================
+ * Agent 工具层：文件读写 / 命令执行
+ *
+ * 两条触发路径：
+ *   1. 用户命令：/run /read /write /append /del /ls /help（或 !<cmd>）
+ *   2. 模型输出中的动作行：RUN: READ: LIST: DELETE: WRITE:/APPEND:(+END)
+ * 头部 Tools 开关可禁用全部工具执行。
+ * ============================================================ */
+
+#define TOOL_OUT_MAX     1024   /* 单个工具结果最多字节 */
+#define TOOL_CMD_MAX     200    /* 命令行最多字节 */
+#define TOOL_PATH_MAX    200    /* 路径最多字节 */
+#define TOOL_MAX_ARGS    16
+#define TOOL_MAX_ACTIONS 4      /* 单次回答最多执行的动作数 */
+#define TOOL_RUN_MS      10000  /* 命令执行超时（毫秒） */
+
+extern char **environ;
+static void ui_refresh(void);   /* 定义见下方 UI 部分 */
+static const char *tool_norm_path(const char *in, char *buf, int cap);
+
+static int g_tools_on = 1;      /* Tools 开关（默认允许） */
+
+/* ---- 对话轮管理 ---- */
+
+static struct chat_turn *push_turn(int role) {
+    if (g_nturns >= MAX_TURNS) {
+        /* 滚动丢弃最早一轮 */
+        memmove(&g_turns[0], &g_turns[1],
+                (size_t)(MAX_TURNS - 1) * sizeof(g_turns[0]));
+        g_nturns = MAX_TURNS - 1;
+    }
+    struct chat_turn *t = &g_turns[g_nturns++];
+    t->role = role;
+    t->len = 0;
+    t->text[0] = 0;
+    return t;
+}
+
+static void turn_append(struct chat_turn *t, const char *s, int len) {
+    if (len <= 0) return;
+    int room = TURN_MAX - 1 - t->len;
+    if (len > room) len = room;
+    if (len <= 0) return;
+    memcpy(t->text + t->len, s, (size_t)len);
+    t->len += len;
+    t->text[t->len] = 0;
+}
+
+/* 带上限的格式化追加（保证 NUL 终结，total 不会越过 cap-1） */
+static int tool_printf(char *out, int cap, int *total, const char *fmt, ...) {
+    int left = cap - *total;
+    if (left <= 1) return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out + *total, (size_t)left, fmt, ap);
+    va_end(ap);
+    if (n < 0) return 0;
+    *total += n;
+    if (*total > cap - 1) *total = cap - 1;
+    out[*total] = 0;
+    return n;
+}
+
+/* ---- 命令解析 / 路径查找（与 shell 一致） ---- */
+
+static char g_tool_path[256];
+
+static const char *tool_resolve_cmd(const char *cmd) {
+    static const char fallback[] =
+        "SYS:/SYSTEM/BIN;SYS:/SYSTEM/TOOLS;SYS:/APPS;SYS:/SYSTEM/DEV";
+    if (!cmd || !cmd[0]) return cmd;
+    if (strchr(cmd, ':') || cmd[0] == '/' || cmd[0] == '\\')
+        return tool_norm_path(cmd, g_tool_path, sizeof(g_tool_path));
+    const char *path = getenv("PATH");
+    if (!path || !path[0]) path = fallback;
+    const char *p = path;
+    while (*p) {
+        const char *end = p;
+        while (*end && *end != ';') end++;
+        int dlen = (int)(end - p);
+        while (dlen > 0 && (p[dlen - 1] == '/' || p[dlen - 1] == '\\'))
+            dlen--;
+        if (dlen > 0) {
+            int n = snprintf(g_tool_path, sizeof(g_tool_path), "%.*s\\%s",
+                             dlen, p, cmd);
+            if (n > 0 && n < (int)sizeof(g_tool_path)) {
+                int fd = fs_open(g_tool_path, FS_O_RDONLY);
+                if (fd >= 0) {
+                    fs_close(fd);
+                    return g_tool_path;
+                }
+            }
+        }
+        p = (*end == ';') ? end + 1 : end;
+    }
+    return cmd;
+}
+
+/* 禁止智能体启动 Copilot 自身，避免递归派生 */
+static int tool_is_self(const char *path) {
+    const char *b = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/' || *p == '\\') b = p + 1;
+    const char *want = "COPILOT";
+    int i = 0;
+    while (want[i]) {
+        char c = b[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if (c != want[i]) return 0;
+        i++;
+    }
+    return b[i] == 0 || b[i] == '.';
+}
+
+/* 原地拆分命令行（支持双引号），返回 argc */
+static int tool_split_argv(char *s, char **argv, int max) {
+    int n = 0;
+    char *p = s;
+    while (*p && n < max) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        char *start;
+        if (*p == '"') {
+            start = ++p;
+            while (*p && *p != '"') p++;
+        } else {
+            start = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+        }
+        argv[n++] = start;
+        if (*p) { *p = 0; p++; }
+    }
+    argv[n] = NULL;
+    return n;
+}
+
+/* ---- 文件工具 ---- */
+
+/* 路径统一成大写并用 '/' 分隔：FAT32 不区分大小写，但内核 VFS
+ * 权限表按路径字符串精确匹配（卷名与目录名都是大写），
+ * 用户输入 sys:/users/1/... 时自动纠正，避免 ENOENT/EACCES。 */
+static const char *tool_norm_path(const char *in, char *buf, int cap) {
+    if (!in) return in;
+    int n = (int)strlen(in);
+    if (n <= 0 || n >= cap) return in;
+    for (int i = 0; i < n; i++) {
+        char c = in[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        else if (c == '\\') c = '/';
+        buf[i] = c;
+    }
+    buf[n] = 0;
+    return buf;
+}
+
+/* ---- 自然语言工具请求解析与大小写辅助 ---- */
+
+static int tool_ci_prefix(const char *s, const char *lit) {
+    while (*lit) {
+        char a = *s++, b = *lit++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int tool_ci_starts(const char *s, int len, const char *lit) {
+    int n = (int)strlen(lit);
+    if (len < n) return 0;
+    for (int i = 0; i < n; i++) {
+        char a = s[i], b = lit[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int tool_ci_eq(const char *a, const char *b) {
+    for (;;) {
+        char x = *a++, y = *b++;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+}
+
+static int tool_word(const char *s, const char *w) {
+    if (!tool_ci_prefix(s, w)) return 0;
+    char c = s[strlen(w)];
+    return c == 0 || c == ' ' || c == '\t' || c == ':' || c == ',';
+}
+
+static int tool_looks_like_path(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strchr(s, ':')) return 1;
+    if (s[0] == '/' || s[0] == '\\') return 1;
+    if (strchr(s, '.') && !strchr(s, ' ') && !strchr(s, '\t')) return 1;
+    return 0;
+}
+
+static void tool_copy_trim(char *dst, int cap, const char *s, int len) {
+    if (!dst || cap <= 0) return;
+    if (!s) { dst[0] = 0; return; }
+    while (len > 0 && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
+        s++; len--;
+    }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n'))
+        len--;
+    if (len >= 2 &&
+        ((s[0] == '"' && s[len - 1] == '"') ||
+         (s[0] == '\'' && s[len - 1] == '\'') ||
+         (s[0] == '`' && s[len - 1] == '`'))) {
+        s++; len -= 2;
+    }
+    if (len > cap - 1) len = cap - 1;
+    memcpy(dst, s, (size_t)len);
+    dst[len] = 0;
+}
+
+static int tool_copy_token(const char **pp, char *out, int cap) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) { *pp = p; out[0] = 0; return 0; }
+    char quote = 0;
+    if (*p == '"' || *p == '\'' || *p == '`') quote = *p++;
+    const char *st = p;
+    if (quote) {
+        while (*p && *p != quote) p++;
+    } else {
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    }
+    int len = (int)(p - st);
+    if (len > cap - 1) len = cap - 1;
+    memcpy(out, st, (size_t)len);
+    out[len] = 0;
+    if (quote && *p == quote) p++;
+    *pp = p;
+    return len > 0;
+}
+
+static const char *tool_find_ci_last(const char *hay, const char *needle) {
+    const char *last = NULL;
+    int nlen = (int)strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        if (tool_ci_prefix(p, needle)) last = p;
+    }
+    (void)nlen;
+    return last;
+}
+
+static const char *tool_skip_words(const char *p, const char *const *words, int n) {
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        int matched = 0;
+        for (int i = 0; i < n; i++) {
+            if (tool_word(p, words[i])) {
+                p += strlen(words[i]);
+                if (*p == ':' || *p == ',') p++;
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) break;
+    }
+    return p;
+}
+
+static int tool_read_file(const char *path, char *out, int cap) {
+    char pbuf[TOOL_PATH_MAX + 1];
+    path = tool_norm_path(path, pbuf, sizeof(pbuf));
+    out[0] = 0;
+    int fd = fs_open(path, FS_O_RDONLY);
+    if (fd < 0) return snprintf(out, (size_t)cap, "open failed (%d)", fd);
+    struct fstat_buf st;
+    memset(&st, 0, sizeof(st));
+    if (fs_fstat(fd, &st) != 0) {
+        fs_close(fd);
+        return snprintf(out, (size_t)cap, "fstat failed");
+    }
+    uint32_t sz = st.size;
+    int want = (sz < (uint32_t)(cap - 48)) ? (int)sz : cap - 48;
+    int total = 0;
+    while (total < want) {
+        int chunk = want - total;
+        if (chunk > 4096) chunk = 4096;
+        int r = fs_read(fd, out + total, (unsigned int)chunk);
+        if (r <= 0) break;
+        total += r;
+    }
+    fs_close(fd);
+    out[total] = 0;
+    if (sz > (uint32_t)want)
+        total += snprintf(out + total, (size_t)(cap - total),
+                          "\n...[%u bytes total, truncated]", (unsigned)sz);
+    if (total == 0)
+        total = snprintf(out, (size_t)cap, "(empty file)");
+    return total;
+}
+
+/* 写文件：append=0 覆盖（不存在则创建），append=1 追加 */
+static int tool_write_file(const char *path, const char *data, int len, int append) {
+    char pbuf[TOOL_PATH_MAX + 1];
+    path = tool_norm_path(path, pbuf, sizeof(pbuf));
+    int flags = FS_O_WRONLY | FS_O_CREAT | (append ? FS_O_APPEND : FS_O_TRUNC);
+    int fd = fs_open(path, flags);
+    if (fd < 0) return fd;
+    int off = 0;
+    while (off < len) {
+        int w = fs_write(fd, data + off, (unsigned int)(len - off));
+        if (w <= 0) { fs_close(fd); return w < 0 ? w : -5; }
+        off += w;
+    }
+    fs_close(fd);
+    return 0;
+}
+
+static int tool_list_dir(const char *path, char *out, int cap) {
+    char pbuf[TOOL_PATH_MAX + 1];
+    path = tool_norm_path(path, pbuf, sizeof(pbuf));
+    out[0] = 0;
+    int fd = fs_opendir(path);
+    if (fd < 0) return snprintf(out, (size_t)cap, "opendir failed (%d)", fd);
+    struct dirent ent;
+    int total = 0, n = 0, r = 0;
+    while ((r = fs_readdir(fd, &ent)) == 1) {
+        if (strcmp(ent.name, ".") == 0 || strcmp(ent.name, "..") == 0) continue;
+        if (cap - 1 - total < 48) {
+            tool_printf(out, cap, &total, "...[truncated]\n");
+            break;
+        }
+        if (ent.attributes & 0x10)
+            tool_printf(out, cap, &total, "[DIR]  %s\n", ent.name);
+        else
+            tool_printf(out, cap, &total, "%6u %s\n",
+                        (unsigned)ent.size, ent.name);
+        if (++n >= 64) {
+            tool_printf(out, cap, &total, "...[more entries]\n");
+            break;
+        }
+    }
+    fs_closedir(fd);
+    if (n == 0 && r >= 0)
+        total = snprintf(out, (size_t)cap, "(empty directory)");
+    return total;
+}
+
+/* ---- 命令执行：spawn + pipe 捕获 stdout/stderr ---- */
+
+static int tool_run_cmd(const char *cmdline, char *out, int cap) {
+    out[0] = 0;
+    if (!cmdline || !cmdline[0])
+        return snprintf(out, (size_t)cap, "empty command");
+
+    static char argbuf[TOOL_CMD_MAX + 1];
+    int clen = (int)strlen(cmdline);
+    if (clen > TOOL_CMD_MAX) clen = TOOL_CMD_MAX;
+    memcpy(argbuf, cmdline, (size_t)clen);
+    argbuf[clen] = 0;
+    char *argv[TOOL_MAX_ARGS + 1];
+    int argc = tool_split_argv(argbuf, argv, TOOL_MAX_ARGS);
+    if (argc <= 0)
+        return snprintf(out, (size_t)cap, "empty command");
+
+    /* 精简内建命令：HeliumOS 没有独立的 ls/rm/mkdir 程序（shell 中为内建），
+     * 这里提供同名内建，保证 "Run ls" 等提示词和模型动作行可直接执行。 */
+    {
+        const char *b = argv[0];
+        for (const char *q = argv[0]; *q; q++)
+            if (*q == '/' || *q == '\\') b = q + 1;
+        if (tool_ci_eq(b, "ls") || tool_ci_eq(b, "dir") || tool_ci_eq(b, "gci")) {
+            char lpath[TOOL_PATH_MAX + 1];
+            int got = 0;
+            for (int i = 1; i < argc; i++) {
+                if (!tool_looks_like_path(argv[i])) continue;
+                int n = (int)strlen(argv[i]);
+                if (n > TOOL_PATH_MAX) n = TOOL_PATH_MAX;
+                memcpy(lpath, argv[i], (size_t)n);
+                lpath[n] = 0;
+                got = 1;
+                break;
+            }
+            if (!got && fs_getcwd(lpath, sizeof(lpath)) < 0)
+                snprintf(lpath, sizeof(lpath), "SYS:/");
+            tool_list_dir(lpath, out, cap);
+            return (int)strlen(out);
+        }
+        if (tool_ci_eq(b, "pwd")) {
+            char cwd[TOOL_PATH_MAX + 1];
+            if (fs_getcwd(cwd, sizeof(cwd)) < 0) snprintf(cwd, sizeof(cwd), "SYS:/");
+            return snprintf(out, (size_t)cap, "%s\n", cwd);
+        }
+        if (tool_ci_eq(b, "rm") || tool_ci_eq(b, "del") || tool_ci_eq(b, "erase")) {
+            if (argc < 2) return snprintf(out, (size_t)cap, "usage: rm <path>");
+            char pbuf[TOOL_PATH_MAX + 1];
+            int rc = fs_unlink(tool_norm_path(argv[1], pbuf, sizeof(pbuf)));
+            if (rc == 0) return snprintf(out, (size_t)cap, "deleted %s\n", argv[1]);
+            return snprintf(out, (size_t)cap, "delete failed (%d)", rc);
+        }
+        if (tool_ci_eq(b, "mkdir")) {
+            if (argc < 2) return snprintf(out, (size_t)cap, "usage: mkdir <path>");
+            char pbuf[TOOL_PATH_MAX + 1];
+            int rc = fs_mkdir(tool_norm_path(argv[1], pbuf, sizeof(pbuf)));
+            if (rc == 0) return snprintf(out, (size_t)cap, "created directory %s\n", argv[1]);
+            return snprintf(out, (size_t)cap, "mkdir failed (%d)", rc);
+        }
+        if (tool_ci_eq(b, "touch")) {
+            if (argc < 2) return snprintf(out, (size_t)cap, "usage: touch <path>");
+            char pbuf[TOOL_PATH_MAX + 1];
+            int fd = fs_open(tool_norm_path(argv[1], pbuf, sizeof(pbuf)),
+                             FS_O_WRONLY | FS_O_CREAT);
+            if (fd < 0) return snprintf(out, (size_t)cap, "touch failed (%d)", fd);
+            fs_close(fd);
+            return snprintf(out, (size_t)cap, "touched %s\n", argv[1]);
+        }
+    }
+
+    const char *path = tool_resolve_cmd(argv[0]);
+    if (tool_is_self(path))
+        return snprintf(out, (size_t)cap, "refused: cannot spawn Copilot itself");
+
+    int fds[2];
+    if (pipe_create(fds) < 0)
+        return snprintf(out, (size_t)cap, "pipe failed");
+
+    struct spawn_params p;
+    memset(&p, 0, sizeof(p));
+    p.size = sizeof(p);
+    p.in_fd = SPAWN_FD_NULL;          /* 不给 stdin，避免子进程等待输入 */
+    p.out_fd = SPAWN_FD_INHERIT;
+    p.err_fd = SPAWN_FD_INHERIT;
+    p.in_pipe = -1;
+    p.out_pipe = fds[1];
+    p.err_pipe = fds[1];              /* stderr 合并进 stdout */
+    p.in_pty = -1;
+    p.out_pty = -1;
+    p.err_pty = -1;
+    p.envp = (unsigned int)environ;
+
+    int h = proc_spawn(path, argv, &p);
+    if (h < 0) {
+        pipe_close(fds[0]);
+        pipe_close(fds[1]);
+        return snprintf(out, (size_t)cap, "spawn '%s' failed (%d)", argv[0], h);
+    }
+    pipe_close(fds[1]);               /* 子进程已持有写端，父进程只读 */
+
+    int total = 0, st = 0, exited = 0, killed = 0;
+    unsigned int waited = 0;
+    for (;;) {
+        /* 排空管道输出 */
+        for (;;) {
+            int av = pipe_avail(fds[0]);
+            if (av <= 0 || total >= cap - 2) break;
+            char tmp[256];
+            int want = av;
+            if (want > (int)sizeof(tmp)) want = (int)sizeof(tmp);
+            if (want > cap - 2 - total) want = cap - 2 - total;
+            int r = pipe_read(fds[0], tmp, (unsigned int)want);
+            if (r <= 0) break;
+            memcpy(out + total, tmp, (size_t)r);
+            total += r;
+        }
+        if (exited) break;
+        int wr = proc_wait(h, &st, 50);
+        waited += 50;
+        if (wr == 0) { exited = 1; continue; }
+        if (wr != EAGAIN) { exited = 1; break; }   /* wait 出错 */
+        if (waited >= TOOL_RUN_MS) {
+            proc_kill(h, -1);
+            proc_wait(h, &st, 2000);
+            killed = 1;
+            exited = 1;
+            continue;
+        }
+        if ((waited % 200) == 0) ui_refresh();      /* 保持窗口响应 */
+    }
+    out[total] = 0;
+    pipe_close(fds[0]);
+    proc_close(h);
+
+    if (total >= cap - 2)
+        tool_printf(out, cap, &total, "\n[output truncated]");
+    if (killed)
+        tool_printf(out, cap, &total, "\n[timeout after %u ms - killed]",
+                    (unsigned)TOOL_RUN_MS);
+    else
+        tool_printf(out, cap, &total, "\n[exit %d]", st);
+    return total;
+}
+
+/* ---- 模型动作行执行 ---- */
+
+/* 扫描模型回答中的动作行并执行，结果写入 out。返回执行的动作数。
+ * 支持：RUN: / READ: / LIST: / DELETE: / WRITE: / APPEND:（后两者
+ * 跟随内容行，直到单独一行 END）。 */
+static int run_model_actions(const char *text, int len, char *out, int cap) {
+    static char res[TOOL_OUT_MAX];
+    static char content[TOOL_OUT_MAX];
+    static char argbuf[TOOL_CMD_MAX + 1];
+    int total = 0, nact = 0;
+    out[0] = 0;
+    int i = 0;
+    while (i < len && nact < TOOL_MAX_ACTIONS && total < cap - 64) {
+        /* 取一行并修剪两端空白 */
+        int ls = i;
+        while (i < len && text[i] != '\n') i++;
+        int le = i;
+        if (i < len) i++;
+        while (ls < le && (text[ls] == ' ' || text[ls] == '\t' || text[ls] == '\r' ||
+                           text[ls] == '*' || text[ls] == '-' || text[ls] == '`')) ls++;
+        while (le > ls && (text[le - 1] == '\r' || text[le - 1] == ' ' || text[le - 1] == '\t')) le--;
+        int ll = le - ls;
+        if (ll <= 0) continue;
+        const char *line = text + ls;
+
+        int kind = 0;   /* 1 run 2 read 3 list 4 delete 5 write 6 append */
+        const char *arg = NULL;
+        if (ll > 4 && tool_ci_starts(line, ll, "RUN:"))          { kind = 1; arg = line + 4; }
+        else if (ll > 5 && tool_ci_starts(line, ll, "READ:"))    { kind = 2; arg = line + 5; }
+        else if (ll > 5 && tool_ci_starts(line, ll, "LIST:"))    { kind = 3; arg = line + 5; }
+        else if (ll > 7 && tool_ci_starts(line, ll, "DELETE:"))  { kind = 4; arg = line + 7; }
+        else if (ll > 6 && tool_ci_starts(line, ll, "WRITE:"))   { kind = 5; arg = line + 6; }
+        else if (ll > 7 && tool_ci_starts(line, ll, "APPEND:"))  { kind = 6; arg = line + 7; }
+        if (!kind) continue;
+        while (*arg == ' ' || *arg == '\t') arg++;
+        int alen = ll - (int)(arg - line);
+        if (alen <= 0) continue;
+        if (alen > TOOL_CMD_MAX) alen = TOOL_CMD_MAX;
+        memcpy(argbuf, arg, (size_t)alen);
+        argbuf[alen] = 0;
+
+        /* WRITE/APPEND：收集后续内容行直到 END */
+        int clen = 0;
+        if (kind == 5 || kind == 6) {
+            content[0] = 0;
+            while (i < len && clen < TOOL_OUT_MAX - 1) {
+                int cs = i;
+                while (i < len && text[i] != '\n') i++;
+                int ce = i;
+                if (i < len) i++;
+                if (ce > cs && text[ce - 1] == '\r') ce--;
+                int ts = cs, te = ce;
+                while (ts < te && (text[ts] == ' ' || text[ts] == '\t')) ts++;
+                while (te > ts && (text[te - 1] == ' ' || text[te - 1] == '\t')) te--;
+                if (te - ts == 3 && tool_ci_starts(text + ts, 3, "END")) break;
+                if (clen > 0) content[clen++] = '\n';
+                int take = ce - cs;
+                if (take > TOOL_OUT_MAX - 1 - clen) take = TOOL_OUT_MAX - 1 - clen;
+                if (take > 0) {
+                    memcpy(content + clen, text + cs, (size_t)take);
+                    clen += take;
+                }
+            }
+            content[clen] = 0;
+        }
+
+        res[0] = 0;
+        if (kind == 1) {
+            tool_run_cmd(argbuf, res, sizeof(res));
+        } else if (kind == 2) {
+            tool_read_file(argbuf, res, sizeof(res));
+        } else if (kind == 3) {
+            tool_list_dir(argbuf, res, sizeof(res));
+        } else if (kind == 4) {
+            char pbuf[TOOL_PATH_MAX + 1];
+            int rc = fs_unlink(tool_norm_path(argbuf, pbuf, sizeof(pbuf)));
+            if (rc == 0) snprintf(res, sizeof(res), "deleted");
+            else snprintf(res, sizeof(res), "delete failed (%d)", rc);
+        } else {
+            int rc = tool_write_file(argbuf, content, clen, kind == 6);
+            if (rc == 0)
+                snprintf(res, sizeof(res), "%s %d bytes",
+                         kind == 6 ? "appended" : "wrote", clen);
+            else
+                snprintf(res, sizeof(res), "write failed (%d)", rc);
+        }
+        tool_printf(out, cap, &total, "$ %.*s\n", ll, line);
+        tool_printf(out, cap, &total, "%s\n", res);
+        nact++;
+    }
+    return nact;
+}
+
+/* ---- 用户命令 ---- */
+
+static const char TOOL_HELP[] =
+    "Agent tools (header toggle):\n"
+    "  /run <cmd> [args]     run a command, show output (also !<cmd>)\n"
+    "  /read <path>          show file content\n"
+    "  /write <path> <text>  create or overwrite a file\n"
+    "  /append <path> <text> append text to a file\n"
+    "  /del <path>           delete a file\n"
+    "  /ls [path]            list a directory\n"
+    "Model action lines: RUN: READ: LIST: DELETE:\n"
+    "  WRITE: <path> / APPEND: <path> + content lines + END\n"
+    "Natural prompts also work: Run ls | Read SYS:/A.TXT |\n"
+    "  Write hello to SYS:/A.TXT | Append ... to ... | Delete SYS:/A.TXT\n"
+    "Example: /write SYS:/NOTES.TXT hello world";
+
+static void run_user_command(const char *cmdline) {
+    static char buf[TOOL_CMD_MAX + 1];
+    static char res[TOOL_OUT_MAX];
+    static char out[TOOL_OUT_MAX + 64];
+    int total = 0;
+    int clen = (int)strlen(cmdline);
+    if (clen > TOOL_CMD_MAX) clen = TOOL_CMD_MAX;
+    memcpy(buf, cmdline, (size_t)clen);
+    buf[clen] = 0;
+
+    if (!g_tools_on) {
+        struct chat_turn *tt = push_turn(2);
+        const char *msg = "Tools are disabled - click the Tools button to enable.";
+        turn_append(tt, msg, (int)strlen(msg));
+        return;
+    }
+
+    g_busy = 1;
+    tool_printf(out, sizeof(out), &total, "$ %s\n", buf);
+
+    char *p = buf;
+    if (*p == '!') {
+        char *rest = p + 1;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        tool_run_cmd(rest, res, sizeof(res));
+        tool_printf(out, sizeof(out), &total, "%s\n", res);
+    } else {
+        char *verb = p + 1;             /* 跳过 '/' */
+        char *rest = verb;
+        while (*rest && *rest != ' ' && *rest != '\t') rest++;
+        if (*rest) { *rest = 0; rest++; }
+        while (*rest == ' ' || *rest == '\t') rest++;
+
+        if (strcmp(verb, "help") == 0) {
+            tool_printf(out, sizeof(out), &total, "%s", TOOL_HELP);
+        } else if (strcmp(verb, "run") == 0) {
+            tool_run_cmd(rest, res, sizeof(res));
+            tool_printf(out, sizeof(out), &total, "%s\n", res);
+        } else if (strcmp(verb, "read") == 0 || strcmp(verb, "cat") == 0) {
+            if (!*rest) {
+                tool_printf(out, sizeof(out), &total, "usage: /read <path>\n");
+            } else {
+                tool_read_file(rest, res, sizeof(res));
+                tool_printf(out, sizeof(out), &total, "%s\n", res);
+            }
+        } else if (strcmp(verb, "ls") == 0 || strcmp(verb, "dir") == 0) {
+            char path[TOOL_PATH_MAX + 1];
+            if (*rest) {
+                int n = (int)strlen(rest);
+                if (n > TOOL_PATH_MAX) n = TOOL_PATH_MAX;
+                memcpy(path, rest, (size_t)n);
+                path[n] = 0;
+            } else if (fs_getcwd(path, sizeof(path)) < 0) {
+                snprintf(path, sizeof(path), "SYS:/");
+            }
+            tool_list_dir(path, res, sizeof(res));
+            tool_printf(out, sizeof(out), &total, "%s\n", res);
+        } else if (strcmp(verb, "write") == 0 || strcmp(verb, "append") == 0) {
+            char *path = rest;
+            while (*rest && *rest != ' ' && *rest != '\t') rest++;
+            if (*rest) { *rest = 0; rest++; }
+            while (*rest == ' ' || *rest == '\t') rest++;
+            if (!*path) {
+                tool_printf(out, sizeof(out), &total,
+                            "usage: /%s <path> <text>\n", verb);
+            } else {
+                int rc = tool_write_file(path, rest, (int)strlen(rest),
+                                         strcmp(verb, "append") == 0);
+                if (rc == 0)
+                    tool_printf(out, sizeof(out), &total, "%s %d bytes to %s\n",
+                                strcmp(verb, "append") == 0 ? "appended" : "wrote",
+                                (int)strlen(rest), path);
+                else
+                    tool_printf(out, sizeof(out), &total, "write failed (%d)\n", rc);
+            }
+        } else if (strcmp(verb, "del") == 0 || strcmp(verb, "delete") == 0 ||
+                   strcmp(verb, "rm") == 0) {
+            if (!*rest) {
+                tool_printf(out, sizeof(out), &total, "usage: /del <path>\n");
+            } else {
+                char pbuf[TOOL_PATH_MAX + 1];
+                int rc = fs_unlink(tool_norm_path(rest, pbuf, sizeof(pbuf)));
+                if (rc == 0) tool_printf(out, sizeof(out), &total, "deleted %s\n", rest);
+                else tool_printf(out, sizeof(out), &total, "delete failed (%d)\n", rc);
+            }
+        } else {
+            tool_printf(out, sizeof(out), &total,
+                        "unknown command '%s' - try /help\n", verb);
+        }
+    }
+    g_busy = 0;
+
+    struct chat_turn *tt = push_turn(2);
+    turn_append(tt, out, total);
+}
+
+/* ---- 自然语言工具请求解析 ----
+ * SmolLM2-135M 很难稳定遵循动作行协议，因此对明确的自然语言工具请求
+ * （Run ls / Read SYS:/A.TXT / Write hello to SYS:/A.TXT / Delete ... 等）
+ * 直接映射为对应的工具命令执行；其余问题仍交给模型回答。 */
+static int tool_path_token(const char **pp, char *out, int cap) {
+    char tok[TOOL_PATH_MAX + 1];
+    if (!tool_copy_token(pp, tok, sizeof(tok))) return 0;
+    if (!tool_looks_like_path(tok)) return 0;
+    int n = (int)strlen(tok);
+    if (n > cap - 1) n = cap - 1;
+    memcpy(out, tok, (size_t)n);
+    out[n] = 0;
+    return 1;
+}
+
+static int tool_cmd_is_valid(const char *cmdline) {
+    char tmp[TOOL_CMD_MAX + 1];
+    int n = (int)strlen(cmdline);
+    if (n > TOOL_CMD_MAX) n = TOOL_CMD_MAX;
+    memcpy(tmp, cmdline, (size_t)n);
+    tmp[n] = 0;
+    char *argv[TOOL_MAX_ARGS + 1];
+    int argc = tool_split_argv(tmp, argv, TOOL_MAX_ARGS);
+    if (argc <= 0) return 0;
+    const char *base = argv[0];
+    for (const char *q = argv[0]; *q; q++)
+        if (*q == '/' || *q == '\\') base = q + 1;
+    static const char *const builtins[] = {
+        "ls", "dir", "gci", "pwd", "rm", "del", "erase", "mkdir", "touch", NULL
+    };
+    for (int i = 0; builtins[i]; i++)
+        if (tool_ci_eq(base, builtins[i])) return 1;
+    const char *rp = tool_resolve_cmd(argv[0]);
+    int fd = fs_open(rp, FS_O_RDONLY);
+    if (fd >= 0) { fs_close(fd); return 1; }
+    return 0;
+}
+
+static int natural_tool_command(const char *question, char *out, int cap) {
+    if (!question || !question[0]) return 0;
+    const char *s = question;
+
+    /* 去掉 please / can you / copilot 等礼貌前缀 */
+    for (;;) {
+        while (*s == ' ' || *s == '\t') s++;
+        static const char *const polite[] = {
+            "please", "can you", "could you", "would you", "will you",
+            "copilot", "hey copilot", "help me", NULL
+        };
+        int matched = 0;
+        for (int i = 0; polite[i]; i++) {
+            if (tool_ci_prefix(s, polite[i])) {
+                const char *p = s + strlen(polite[i]);
+                if (*p == 0 || *p == ' ' || *p == '\t' || *p == ',' || *p == ':') {
+                    s = p;
+                    matched = 1;
+                    break;
+                }
+            }
+        }
+        if (!matched) break;
+    }
+    while (*s == ',' || *s == ':' || *s == ' ' || *s == '\t') s++;
+
+    /* 1) 执行命令：Run / Execute / Exec */
+    {
+        const char *p = NULL;
+        if (tool_word(s, "run")) p = s + 3;
+        else if (tool_word(s, "execute")) p = s + 7;
+        else if (tool_word(s, "exec")) p = s + 4;
+        if (p) {
+            for (;;) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (tool_word(p, "the")) { p += 3; continue; }
+                if (tool_word(p, "command")) { p += 7; if (*p == ':') p++; continue; }
+                if (tool_word(p, "cmd")) { p += 3; if (*p == ':') p++; continue; }
+                if (tool_word(p, "shell")) { p += 5; if (*p == ':') p++; continue; }
+                break;
+            }
+            char cmd[TOOL_CMD_MAX + 1];
+            tool_copy_trim(cmd, sizeof(cmd), p, (int)strlen(p));
+            if (!cmd[0] || !tool_cmd_is_valid(cmd)) return 0;
+            snprintf(out, (size_t)cap, "/run %s", cmd);
+            return 1;
+        }
+    }
+
+    /* 2) 列目录：List / Ls */
+    {
+        const char *p = NULL;
+        if (tool_word(s, "ls")) p = s + 2;
+        else if (tool_word(s, "list")) p = s + 4;
+        if (p) {
+            static const char *const skip[] = {
+                "all", "the", "files", "file", "directory", "dir", "folder",
+                "contents", "of", "in", "from", "path", NULL
+            };
+            p = tool_skip_words(p, skip, 12);
+            char path[TOOL_PATH_MAX + 1];
+            if (*p) {
+                if (!tool_path_token(&p, path, sizeof(path))) return 0;
+                snprintf(out, (size_t)cap, "/ls %s", path);
+            } else {
+                snprintf(out, (size_t)cap, "/ls");
+            }
+            return 1;
+        }
+    }
+
+    /* 3) 读取文件：Read / Cat / Show / Open / View */
+    {
+        const char *p = NULL;
+        if (tool_word(s, "read")) p = s + 4;
+        else if (tool_word(s, "cat")) p = s + 3;
+        else if (tool_word(s, "show")) p = s + 4;
+        else if (tool_word(s, "open")) p = s + 4;
+        else if (tool_word(s, "view")) p = s + 4;
+        if (p) {
+            static const char *const skip[] = {
+                "me", "the", "file", "contents", "content", "of", "text", NULL
+            };
+            p = tool_skip_words(p, skip, 7);
+            char path[TOOL_PATH_MAX + 1];
+            if (!tool_path_token(&p, path, sizeof(path))) return 0;
+            snprintf(out, (size_t)cap, "/read %s", path);
+            return 1;
+        }
+    }
+
+    /* 4) 删除文件：Delete / Remove / Del / Rm / Erase */
+    {
+        const char *p = NULL;
+        if (tool_word(s, "delete")) p = s + 6;
+        else if (tool_word(s, "remove")) p = s + 6;
+        else if (tool_word(s, "del")) p = s + 3;
+        else if (tool_word(s, "rm")) p = s + 2;
+        else if (tool_word(s, "erase")) p = s + 5;
+        if (p) {
+            static const char *const skip[] = {"the", "file", "a", NULL};
+            p = tool_skip_words(p, skip, 3);
+            char path[TOOL_PATH_MAX + 1];
+            if (!tool_path_token(&p, path, sizeof(path))) return 0;
+            snprintf(out, (size_t)cap, "/del %s", path);
+            return 1;
+        }
+    }
+
+    /* 5) 写/追加/创建文件：Write / Append / Create / Save */
+    {
+        const char *p = NULL;
+        int is_append = 0, is_create = 0;
+        if (tool_word(s, "write")) p = s + 5;
+        else if (tool_word(s, "append")) { p = s + 6; is_append = 1; }
+        else if (tool_word(s, "create")) { p = s + 6; is_create = 1; }
+        else if (tool_word(s, "save")) p = s + 4;
+        if (p) {
+            while (*p == ' ' || *p == '\t') p++;
+            char path[TOOL_PATH_MAX + 1];
+            char text[TOOL_CMD_MAX + 1];
+            path[0] = 0;
+            text[0] = 0;
+            if (is_create) {
+                static const char *const skip[] = {
+                    "a", "an", "new", "the", "file", "text", "md",
+                    "markdown", "document", "named", "called", NULL
+                };
+                p = tool_skip_words(p, skip, 11);
+                if (!tool_path_token(&p, path, sizeof(path))) return 0;
+                static const char *const sep[] = {
+                    "with", "containing", "contains", "content", "text", NULL
+                };
+                p = tool_skip_words(p, sep, 5);
+                tool_copy_trim(text, sizeof(text), p, (int)strlen(p));
+            } else {
+                const char *q = p;
+                char tok[TOOL_PATH_MAX + 1];
+                if (tool_copy_token(&q, tok, sizeof(tok)) &&
+                    tool_looks_like_path(tok)) {
+                    snprintf(path, sizeof(path), "%s", tok);
+                    const char *r = q;
+                    while (*r == ' ' || *r == '\t') r++;
+                    static const char *const sep[] = {
+                        "with", "containing", "contains", NULL
+                    };
+                    r = tool_skip_words(r, sep, 3);
+                    tool_copy_trim(text, sizeof(text), r, (int)strlen(r));
+                } else {
+                    const char *to = tool_find_ci_last(p, " to ");
+                    int tlen = 4;
+                    const char *into = tool_find_ci_last(p, " into ");
+                    if (into && (!to || into > to)) { to = into; tlen = 6; }
+                    if (!to) return 0;
+                    const char *pathp = to + tlen;
+                    while (*pathp == ' ' || *pathp == '\t') pathp++;
+                    if (!tool_path_token(&pathp, path, sizeof(path))) return 0;
+                    tool_copy_trim(text, sizeof(text), p, (int)(to - p));
+                }
+            }
+            if (!path[0]) return 0;
+            if (is_append)
+                snprintf(out, (size_t)cap, "/append %s %s", path, text);
+            else
+                snprintf(out, (size_t)cap, "/write %s %s", path, text);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---- 状态回调（引擎调用，可能发生在加载/生成过程中） ---- */
+static unsigned int status_color(int err, int busy) {
+    return err ? MUI3_COL_ERR : (busy ? MUI3_COL_ACCENT : MUI3_COL_TEXT3);
+}
+
 static void ui_refresh(void) {
     /* 加载/生成是长任务，期间也要处理 WM 事件：
      * 否则最大化/关闭请求会一直排队，窗口内容与 WM 外框不一致。 */
     mui_context_pump(&g_ctx);
+    g_need_paint = 0;
     g_root.dirty = 1;
     mui_context_paint(&g_ctx);
+    snprintf(g_shown_status, sizeof(g_shown_status), "%s", g_status);
+    g_shown_err = g_status_err;
+    g_shown_busy = g_busy;
+}
+
+/* 只重绘状态栏中发生变化的文字区域：加载模型的百分比刷新非常频繁，
+ * 若每次整窗重绘并让 WM 合成整窗，会明显拖慢加载。 */
+static void ui_status_refresh(void) {
+    mui_context_pump(&g_ctx);
+    if (g_need_paint || g_root.dirty) {
+        /* 其他区域也需要重绘（输入、尺寸变化等）：退回整窗重绘 */
+        ui_refresh();
+        return;
+    }
+    unsigned int new_col = status_color(g_status_err, g_busy);
+    unsigned int old_col = status_color(g_shown_err, g_shown_busy);
+    if (new_col == old_col && strcmp(g_shown_status, g_status) == 0)
+        return;                     /* 文字和颜色都没变，无需重绘 */
+
+    struct mui_surface *s = &g_ctx.surface;
+    int W = g_root.w, H = g_root.h;
+    int tx = 24, ty = H - 98, max_w = W - 48;
+
+    /* 与上一帧相同的公共前缀无需重绘 */
+    int pfx_px = 0;
+    if (new_col == old_col) {
+        char pfx[96];
+        int n = 0;
+        while (n < (int)sizeof(pfx) - 1 && g_shown_status[n] &&
+               g_shown_status[n] == g_status[n]) {
+            pfx[n] = g_status[n];
+            n++;
+        }
+        pfx[n] = 0;
+        pfx_px = mui_text_width(pfx);
+    }
+    int old_w = mui_text_width(g_shown_status);
+    int new_w = mui_text_width(g_status);
+    if (old_w > max_w) old_w = max_w;
+    if (new_w > max_w) new_w = max_w;
+    int x0 = tx + pfx_px;
+    int x1 = tx + (old_w > new_w ? old_w : new_w) + 2;
+    if (x1 > tx + max_w) x1 = tx + max_w;
+    if (x1 > x0) {
+        mui_clip_set_rect(s, x0, ty, x1, ty + MUI_FONT_H);
+        mui_draw_text_clip(s, tx, ty, max_w, g_status, new_col, MUI3_COL_BG);
+        mui_clip_reset(s);
+        /* root 未标脏：mui_context_paint 只把本次 cur 脏区发布给 WM */
+        mui_context_paint(&g_ctx);
+    }
+    snprintf(g_shown_status, sizeof(g_shown_status), "%s", g_status);
+    g_shown_err = g_status_err;
+    g_shown_busy = g_busy;
 }
 
 static void copilot_status(const char *msg, int pct) {
@@ -1613,7 +2621,7 @@ static void copilot_status(const char *msg, int pct) {
         snprintf(g_status, sizeof(g_status), "%s %d%%", msg, pct);
         g_status_err = 0;
     }
-    if (g_model_loaded || pct < 0) ui_refresh();
+    if (g_model_loaded || pct < 0) ui_status_refresh();
 }
 
 /* ---- UTF-8 辅助：按显示宽度折行 ---- */
@@ -1656,7 +2664,7 @@ static void add_line(int role, const char *s, int len) {
     g_nlines++;
 }
 
-static void wrap_turn(const struct chat_turn *t, int max_px) {
+static void wrap_turn(const struct chat_turn *t, int max_px, int body_role) {
     char cur[LINE_MAX];
     int clen = 0, cw = 0;
     int i = 0;
@@ -1670,7 +2678,7 @@ static void wrap_turn(const struct chat_turn *t, int max_px) {
         int n = utf8_next_cp(t->text, end, i, &cp);
         if (!n) break;
         if (cp == '\n') {
-            add_line(t->role, cur, clen);
+            add_line(body_role, cur, clen);
             clen = 0; cw = 0; i += n;
             continue;
         }
@@ -1680,7 +2688,7 @@ static void wrap_turn(const struct chat_turn *t, int max_px) {
         /* 行缓冲放不下也必须换行，否则超出的字符会被丢弃：
          * 窗口最大化后 max_px 很大，仅按像素宽度换行会撑爆 cur[]。 */
         if ((cw + w > max_px || clen + n > LINE_MAX - 1) && clen > 0) {
-            add_line(t->role, cur, clen);
+            add_line(body_role, cur, clen);
             clen = 0; cw = 0;
         }
         if (n <= LINE_MAX - 1 - clen) {
@@ -1690,7 +2698,7 @@ static void wrap_turn(const struct chat_turn *t, int max_px) {
         }
         i += n;
     }
-    if (clen > 0 || t->len == 0) add_line(t->role, cur, clen);
+    if (clen > 0 || t->len == 0) add_line(body_role, cur, clen);
 }
 
 static void layout_transcript(void) {
@@ -1698,10 +2706,12 @@ static void layout_transcript(void) {
     int max_px = g_root.w - 72;
     for (int i = 0; i < g_nturns; i++) {
         const struct chat_turn *t = &g_turns[i];
-        const char *lbl = (t->role == 0) ? "You" : "Copilot";
+        const char *lbl = (t->role == 0) ? "You" :
+                          (t->role == 1) ? "Copilot" : "Tools";
         add_line(2, lbl, (int)strlen(lbl));
-        g_line_role[g_nlines - 1] = (uint8_t)(t->role == 0 ? 2 : 3);
-        if (t->len > 0) wrap_turn(t, max_px);
+        g_line_role[g_nlines - 1] = (uint8_t)(t->role == 0 ? 2 :
+                                              t->role == 1 ? 3 : 4);
+        if (t->len > 0) wrap_turn(t, max_px, t->role == 2 ? 5 : t->role);
         else if (t->role == 1 && g_busy && i == g_nturns - 1)
             add_line(1, "...", 3);
     }
@@ -1724,6 +2734,14 @@ static void root_paint(struct mui_widget *w, struct mui_surface *s,
     mui_text(s, ax + 60, 38, "HeliumOS Built-in Agent - SmolLM2-135M - local Q8_0",
              MUI3_COL_TEXT3, MUI3_COL_LAYER);
 
+    /* Tools 开关按钮 */
+    int tl_x = W - 198, tl_y = 20, tl_w = 104, tl_h = 26;
+    unsigned int tl_bg = (g_btn_hover == 3) ? MUI3_COL_CARD_HOVER : MUI3_COL_CARD;
+    mui_draw_rrect(s, ax + tl_x, tl_y, tl_w, tl_h, 6, tl_bg);
+    mui_text(s, ax + tl_x + 12, tl_y + 5,
+             g_tools_on ? "Tools: ON" : "Tools: OFF",
+             g_tools_on ? MUI3_COL_OK : MUI3_COL_TEXT3, tl_bg);
+
     /* Clear 按钮 */
     int cl_x = W - 86, cl_y = 20, cl_w = 66, cl_h = 26;
     unsigned int cl_bg = (g_btn_hover == 2) ? MUI3_COL_CARD_HOVER : MUI3_COL_CARD;
@@ -1743,8 +2761,10 @@ static void root_paint(struct mui_widget *w, struct mui_surface *s,
             mui_text(s, ax + 24, y, g_lines[i], MUI3_COL_ACCENT, MUI3_COL_BG);
         } else if (role == 3) {
             mui_text(s, ax + 24, y, g_lines[i], MUI3_COL_OK, MUI3_COL_BG);
+        } else if (role == 4) {
+            mui_text(s, ax + 24, y, g_lines[i], MUI3_COL_WARN, MUI3_COL_BG);
         } else {
-            unsigned int col = (role == 0) ? MUI3_COL_TEXT2 : MUI3_COL_TEXT;
+            unsigned int col = (role == 1) ? MUI3_COL_TEXT : MUI3_COL_TEXT2;
             mui_draw_text_clip(s, ax + 40, y, W - 64, g_lines[i], col,
                                MUI3_COL_BG);
         }
@@ -1756,11 +2776,13 @@ static void root_paint(struct mui_widget *w, struct mui_surface *s,
         mui_text(s, ax + 40, chat_top + 42,
                  "Type below and press Enter. Runs 100% offline on this machine.",
                  MUI3_COL_TEXT3, MUI3_COL_BG);
+        mui_text(s, ax + 40, chat_top + 66,
+                 "Agent tools: type /help, or ask me to read/write files and run commands.",
+                 MUI3_COL_TEXT3, MUI3_COL_BG);
     }
 
     /* status line */
-    unsigned int st_col = g_status_err ? MUI3_COL_ERR :
-                          (g_busy ? MUI3_COL_ACCENT : MUI3_COL_TEXT3);
+    unsigned int st_col = status_color(g_status_err, g_busy);
     mui_draw_text_clip(s, ax + 24, H - 98, W - 48, g_status, st_col,
                        MUI3_COL_BG);
 
@@ -1770,15 +2792,32 @@ static void root_paint(struct mui_widget *w, struct mui_surface *s,
     mui_draw_rframe(s, ax + in_x, in_y, in_w, in_h, MUI3_RADIUS_SM,
                     MUI3_COL_STROKE, in_bg);
     if (g_input_len > 0) {
-        mui_draw_text_clip(s, ax + in_x + 12, in_y + (in_h - 16) / 2,
-                           in_w - 24, g_input, MUI3_COL_TEXT, in_bg);
-        int tw = mui_text_width(g_input);
-        int cxp = ax + in_x + 12 + tw;
-        if (cxp < ax + in_x + in_w - 10)
-            mui_fill(s, cxp, in_y + (in_h - 16) / 2, 2, 16, MUI3_COL_TEXT);
+        int tx = ax + in_x + 12;
+        int ty = in_y + (in_h - 16) / 2;
+        int inner_w = in_w - 24;
+        int clen = g_input_cur;
+        if (clen < 0) clen = 0;
+        if (clen > g_input_len) clen = g_input_len;
+        char pfx[MAX_QUESTION + 1];
+        memcpy(pfx, g_input, (size_t)clen);
+        pfx[clen] = 0;
+        int cur_px = mui_text_width(pfx);
+        int total_w = mui_text_width(g_input);
+        int scroll = 0;
+        if (cur_px > inner_w - 4) scroll = cur_px - (inner_w - 4);
+        if (scroll < 0) scroll = 0;
+        mui_clip_set_rect(s, tx, in_y + 2, tx + inner_w, in_y + in_h - 2);
+        mui_fill(s, tx, ty, inner_w, 16, in_bg);
+        mui_draw_text_clip(s, tx - scroll, ty, inner_w + scroll, g_input,
+                           MUI3_COL_TEXT, in_bg);
+        mui_clip_reset(s);
+        int cxp = tx + cur_px - scroll;
+        if (cxp < tx + inner_w - 2)
+            mui_fill(s, cxp, ty, 2, 16, MUI3_COL_TEXT);
     } else {
         mui_text(s, ax + in_x + 12, in_y + (in_h - 16) / 2,
-                 "Ask in English...  (Enter to send)", MUI3_COL_TEXT3, in_bg);
+                 "Ask in English...  (Enter to send, arrows to move)",
+                 MUI3_COL_TEXT3, in_bg);
     }
 
     /* Send button */
@@ -1815,34 +2854,41 @@ static void ui_on_token(int token, int pos, void *user) {
 
 static void run_ask(void) {
     if (g_busy || g_input_len <= 0) return;
-    if (!g_model_ok) {
-        snprintf(g_status, sizeof(g_status), "Model not ready - cannot answer");
-        g_status_err = 1;
-        ui_refresh();
-        return;
-    }
     char question[MAX_QUESTION + 1];
     memcpy(question, g_input, (size_t)g_input_len);
     question[g_input_len] = 0;
     g_input_len = 0;
     g_input[0] = 0;
+    g_input_cur = 0;
+    g_input_esc = 0;
 
-    if (g_nturns >= MAX_TURNS) {
-        /* 滚动丢弃最早一轮 */
-        memmove(&g_turns[0], &g_turns[1], (size_t)(MAX_TURNS - 1) * sizeof(g_turns[0]));
-        g_nturns = MAX_TURNS - 1;
+    int is_cmd = (question[0] == '/' || question[0] == '!');
+    char tcmd[TOOL_CMD_MAX + 1];
+    int is_nat = (!is_cmd && natural_tool_command(question, tcmd, sizeof(tcmd)));
+    if (!is_cmd && !is_nat && !g_model_ok) {
+        snprintf(g_status, sizeof(g_status), "Model not ready - cannot answer");
+        g_status_err = 1;
+        ui_refresh();
+        return;
     }
-    struct chat_turn *ut = &g_turns[g_nturns++];
-    ut->role = 0;
-    ut->len = (int)strlen(question);
-    if (ut->len > TURN_MAX - 1) ut->len = TURN_MAX - 1;
-    memcpy(ut->text, question, (size_t)ut->len);
-    ut->text[ut->len] = 0;
 
-    struct chat_turn *at = &g_turns[g_nturns++];
-    at->role = 1;
-    at->len = 0;
-    at->text[0] = 0;
+    struct chat_turn *ut = push_turn(0);
+    turn_append(ut, question, (int)strlen(question));
+
+    /* 用户命令：直接执行工具，不经过模型（模型未加载也可用） */
+    if (is_cmd) {
+        run_user_command(question);
+        ui_refresh();
+        return;
+    }
+    /* 自然语言工具请求：直接执行，避免 135M 小模型不遵循动作协议 */
+    if (is_nat) {
+        run_user_command(tcmd);
+        ui_refresh();
+        return;
+    }
+
+    struct chat_turn *at = push_turn(1);
 
     g_busy = 1;
     g_gen_tokens = 0;
@@ -1856,7 +2902,6 @@ static void run_ask(void) {
     cb.user = NULL;
     int n = copilot_generate(question, &cb, KV_PATH, 1);
 
-    g_busy = 0;
     if (n < 0) {
         snprintf(g_status, sizeof(g_status), "Generation failed");
         g_status_err = 1;
@@ -1865,6 +2910,26 @@ static void run_ask(void) {
                  n);
         g_status_err = 0;
     }
+
+    /* Agent 工具：执行模型回答中的动作行（修改文件 / 执行命令） */
+    if (n > 0 && g_tools_on && at->len > 0) {
+        static char act_out[TOOL_OUT_MAX + 64];
+        snprintf(g_status, sizeof(g_status), "Running tools...");
+        ui_refresh();
+        int na = run_model_actions(at->text, at->len, act_out, sizeof(act_out));
+        if (na > 0) {
+            struct chat_turn *tt = push_turn(2);
+            turn_append(tt, act_out, (int)strlen(act_out));
+            snprintf(g_status, sizeof(g_status),
+                     "Ready - %d tokens - %d tool action(s)", n, na);
+            g_status_err = 0;
+        } else {
+            snprintf(g_status, sizeof(g_status),
+                     "Ready - %d tokens - local inference", n);
+            g_status_err = 0;
+        }
+    }
+    g_busy = 0;
     ui_refresh();
 }
 
@@ -1872,18 +2937,89 @@ static void run_ask(void) {
 static void root_key(struct mui_widget *w, int key) {
     (void)w;
     if (g_busy) return;
+    /* 方向键是 ESC [ A/B/C/D 序列（WM 逐字节派发），先解析转义序列 */
+    if (g_input_esc == 1) {
+        g_input_esc = (key == '[') ? 2 : 0;
+        return;
+    }
+    if (g_input_esc == 2) {
+        if (key == 'A') {                    /* 上：光标移到行首 */
+            g_input_cur = 0;
+            g_need_paint = 1;
+            g_input_esc = 0;
+            return;
+        }
+        if (key == 'B') {                    /* 下：光标移到行尾 */
+            g_input_cur = g_input_len;
+            g_need_paint = 1;
+            g_input_esc = 0;
+            return;
+        }
+        if (key == 'C') {                    /* 右 */
+            if (g_input_cur < g_input_len) g_input_cur++;
+            g_need_paint = 1;
+            g_input_esc = 0;
+            return;
+        }
+        if (key == 'D') {                    /* 左 */
+            if (g_input_cur > 0) g_input_cur--;
+            g_need_paint = 1;
+            g_input_esc = 0;
+            return;
+        }
+        if (key == 'H') {
+            g_input_cur = 0;
+            g_need_paint = 1;
+            g_input_esc = 0;
+            return;
+        }
+        if (key == 'F') {
+            g_input_cur = g_input_len;
+            g_need_paint = 1;
+            g_input_esc = 0;
+            return;
+        }
+        if (key == '3') {                    /* Delete: ESC [ 3 ~ */
+            g_input_esc = 3;
+            return;
+        }
+        g_input_esc = 0;
+        return;
+    }
+    if (g_input_esc == 3) {
+        if (key == '~' && g_input_cur < g_input_len) {
+            memmove(g_input + g_input_cur, g_input + g_input_cur + 1,
+                    (size_t)(g_input_len - g_input_cur));
+            g_input_len--;
+            g_need_paint = 1;
+        }
+        g_input_esc = 0;
+        return;
+    }
+    if (key == 27) {
+        g_input_esc = 1;
+        return;
+    }
     if (key == '\r' || key == '\n') {
         run_ask();
         return;
     }
     if (key == '\b' || key == 127) {
-        if (g_input_len > 0) g_input[--g_input_len] = 0;
-        g_need_paint = 1;
+        if (g_input_cur > 0) {
+            memmove(g_input + g_input_cur - 1, g_input + g_input_cur,
+                    (size_t)(g_input_len - g_input_cur + 1));
+            g_input_len--;
+            g_input_cur--;
+            g_need_paint = 1;
+        }
         return;
     }
     if (key >= 32 && key < 127 && g_input_len < MAX_QUESTION) {
-        g_input[g_input_len++] = (char)key;
-        g_input[g_input_len] = 0;
+        memmove(g_input + g_input_cur + 1, g_input + g_input_cur,
+                (size_t)(g_input_len - g_input_cur + 1));
+        g_input[g_input_cur] = (char)key;
+        g_input_len++;
+        g_input_cur++;
         g_need_paint = 1;
     }
 }
@@ -1892,6 +3028,8 @@ static void clear_chat(void) {
     if (g_busy) return;
     g_nturns = 0;
     g_input_len = 0;
+    g_input_cur = 0;
+    g_input_esc = 0;
     g_input[0] = 0;
     snprintf(g_status, sizeof(g_status), "Chat cleared");
     g_status_err = 0;
@@ -1902,6 +3040,7 @@ static void root_mouse_move(struct mui_widget *w, int x, int y) {
     (void)w;
     int sb_x = g_root.w - 106, sb_y = g_root.h - 76;
     int cb_x = g_root.w - 86;
+    int tl_x = g_root.w - 198;
     int h = 0;
     if (x >= sb_x && x < sb_x + 74 &&
         y >= sb_y && y < sb_y + 36)
@@ -1909,6 +3048,9 @@ static void root_mouse_move(struct mui_widget *w, int x, int y) {
     if (x >= cb_x && x < cb_x + 66 &&
         y >= 20 && y < 20 + 26)
         h = 2;
+    if (x >= tl_x && x < tl_x + 104 &&
+        y >= 20 && y < 20 + 26)
+        h = 3;
     if (h != g_btn_hover) {
         g_btn_hover = h;
         g_need_paint = 1;
@@ -1920,6 +3062,7 @@ static void root_mouse_down(struct mui_widget *w, int x, int y, int btn) {
     if (!(btn & 1)) return;
     int sb_x = g_root.w - 106, sb_y = g_root.h - 76;
     int cb_x = g_root.w - 86;
+    int tl_x = g_root.w - 198;
     if (x >= sb_x && x < sb_x + 74 &&
         y >= sb_y && y < sb_y + 36) {
         run_ask();
@@ -1928,6 +3071,16 @@ static void root_mouse_down(struct mui_widget *w, int x, int y, int btn) {
     if (x >= cb_x && x < cb_x + 66 &&
         y >= 20 && y < 20 + 26) {
         clear_chat();
+        return;
+    }
+    if (x >= tl_x && x < tl_x + 104 &&
+        y >= 20 && y < 20 + 26) {
+        g_tools_on = !g_tools_on;
+        snprintf(g_status, sizeof(g_status), "%s",
+                 g_tools_on ? "Agent tools enabled" : "Agent tools disabled");
+        g_status_err = 0;
+        g_need_paint = 1;
+        ui_refresh();
         return;
     }
 }
@@ -1955,8 +3108,7 @@ int main(void) {
 
     snprintf(g_status, sizeof(g_status), "Loading model...");
     g_model_loaded = 1;          /* 之后的 status 刷新立即上屏 */
-    g_root.dirty = 1;
-    mui_context_paint(&g_ctx);
+    ui_refresh();
 
     if (model_load(MODEL_PATH) == 0) {
         g_model_ok = 1;

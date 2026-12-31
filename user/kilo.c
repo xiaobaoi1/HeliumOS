@@ -117,6 +117,8 @@ struct editorConfig {
     char statusmsg[80];
     time_t statusmsg_time;
     struct editorSyntax *syntax;    /* Current syntax highlight, or NULL. */
+    int preview;                    /* 1 = Markdown Preview 视图 */
+    int preview_top;                /* 预览滚动起始行 */
 };
 
 static struct editorConfig E;
@@ -129,6 +131,7 @@ enum KEY_ACTION{
         CTRL_H = 8,         /* Ctrl-h */
         TAB = 9,            /* Tab */
         CTRL_L = 12,        /* Ctrl+l */
+        CTRL_P = 16,        /* Ctrl-p: Markdown Preview 切换 */
         ENTER = 13,         /* Enter */
         CTRL_Q = 17,        /* Ctrl-q */
         CTRL_S = 19,        /* Ctrl-s */
@@ -943,6 +946,394 @@ static int utf8_is_wide(uint32_t cp) {
            (cp >= 0xFFE0 && cp <= 0xFFE6);
 }
 
+/* ========================= Markdown Preview ============================== */
+
+static char **md_lines = NULL;
+static int md_nlines = 0;
+
+struct md_buf { char *s; int len; int cap; };
+
+static void md_buf_append(struct md_buf *b, const char *s, int n) {
+    if (n <= 0) return;
+    if (b->len + n + 1 > b->cap) {
+        int nc = b->cap ? b->cap * 2 : 128;
+        while (nc < b->len + n + 1) nc *= 2;
+        char *ns = realloc(b->s, (size_t)nc);
+        if (!ns) return;
+        b->s = ns;
+        b->cap = nc;
+    }
+    memcpy(b->s + b->len, s, (size_t)n);
+    b->len += n;
+    b->s[b->len] = 0;
+}
+
+static void md_buf_puts(struct md_buf *b, const char *s) {
+    md_buf_append(b, s, (int)strlen(s));
+}
+
+static void md_push_line(struct md_buf *b) {
+    char **nl = realloc(md_lines, sizeof(char*) * (size_t)(md_nlines + 1));
+    if (!nl) return;
+    md_lines = nl;
+    if (!b->s) {
+        b->s = malloc(1);
+        if (b->s) { b->s[0] = 0; b->cap = 1; }
+    }
+    md_lines[md_nlines++] = b->s ? b->s : NULL;
+    b->s = NULL; b->len = 0; b->cap = 0;
+}
+
+static void md_free_preview(void) {
+    for (int i = 0; i < md_nlines; i++) free(md_lines[i]);
+    free(md_lines);
+    md_lines = NULL;
+    md_nlines = 0;
+}
+
+static int md_is_esc(char c) {
+    return strchr("\\`*_{}[]()#+-.!~|>", c) != NULL;
+}
+
+static void md_restore_base(struct md_buf *b, const char *base) {
+    md_buf_puts(b, "\x1b[0m");
+    if (base && base[0]) md_buf_puts(b, base);
+}
+
+static void md_inline(struct md_buf *b, const char *s, int n,
+                      const char *base, int depth) {
+    int i = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\' && i + 1 < n && md_is_esc(s[i+1])) {
+            md_buf_append(b, s + i + 1, 1);
+            i += 2;
+            continue;
+        }
+        if (c == '`') {
+            int ticks = 0;
+            while (i + ticks < n && s[i+ticks] == '`') ticks++;
+            int j = i + ticks, close = -1;
+            while (j < n) {
+                if (s[j] == '`') {
+                    int k = 0;
+                    while (j + k < n && s[j+k] == '`') k++;
+                    if (k == ticks) { close = j; break; }
+                    j += k;
+                } else {
+                    j++;
+                }
+            }
+            if (close >= 0) {
+                md_buf_puts(b, "\x1b[7m");
+                md_buf_append(b, s + i + ticks, close - i - ticks);
+                md_restore_base(b, base);
+                i = close + ticks;
+                continue;
+            }
+        }
+        if (c == '!' && i + 1 < n && s[i+1] == '[') {
+            int j = i + 2;
+            while (j < n && s[j] != ']') j++;
+            if (j + 1 < n && s[j+1] == '(') {
+                int k = j + 2;
+                while (k < n && s[k] != ')') k++;
+                if (k < n) {
+                    md_buf_puts(b, "\x1b[95m[image: ");
+                    md_buf_append(b, s + i + 2, j - (i + 2));
+                    md_buf_puts(b, "]");
+                    md_restore_base(b, base);
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        if (c == '[' && depth < 6) {
+            int j = i + 1;
+            while (j < n && s[j] != ']') j++;
+            if (j + 1 < n && s[j+1] == '(') {
+                int k = j + 2;
+                while (k < n && s[k] != ')') k++;
+                if (k < n) {
+                    md_buf_puts(b, "\x1b[94m");
+                    md_inline(b, s + i + 1, j - (i + 1), "\x1b[94m", depth + 1);
+                    md_restore_base(b, base);
+                    int ulen = k - (j + 2);
+                    int tlen = j - (i + 1);
+                    if (ulen > 0 && !(ulen == tlen &&
+                        memcmp(s + j + 2, s + i + 1, (size_t)ulen) == 0)) {
+                        md_buf_puts(b, "\x1b[90m (");
+                        md_buf_append(b, s + j + 2, ulen);
+                        md_buf_puts(b, ")");
+                        md_restore_base(b, base);
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        if ((c == '*' || c == '_') && depth < 6) {
+            if (i + 1 < n && s[i+1] == c) {
+                int j = i + 2, close = -1;
+                while (j + 1 < n) {
+                    if (s[j] == c && s[j+1] == c) { close = j; break; }
+                    j++;
+                }
+                if (close > i + 2) {
+                    md_buf_puts(b, "\x1b[97m");
+                    md_inline(b, s + i + 2, close - (i + 2), "\x1b[97m", depth + 1);
+                    md_restore_base(b, base);
+                    i = close + 2;
+                    continue;
+                }
+            } else {
+                int j = i + 1, close = -1;
+                while (j < n) {
+                    if (s[j] == c) { close = j; break; }
+                    j++;
+                }
+                if (close > i + 1) {
+                    md_buf_puts(b, "\x1b[36m");
+                    md_inline(b, s + i + 1, close - (i + 1), "\x1b[36m", depth + 1);
+                    md_restore_base(b, base);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if (c == '~' && i + 1 < n && s[i+1] == '~' && depth < 6) {
+            int j = i + 2, close = -1;
+            while (j + 1 < n) {
+                if (s[j] == '~' && s[j+1] == '~') { close = j; break; }
+                j++;
+            }
+            if (close > i + 2) {
+                md_buf_puts(b, "\x1b[90m");
+                md_inline(b, s + i + 2, close - (i + 2), "\x1b[90m", depth + 1);
+                md_restore_base(b, base);
+                i = close + 2;
+                continue;
+            }
+        }
+        md_buf_append(b, s + i, 1);
+        i++;
+    }
+}
+
+static void md_preview_build(void) {
+    md_free_preview();
+    struct md_buf cur = {0};
+    int in_code = 0;
+    char fence_ch = 0;
+
+    if (E.numrows == 0) {
+        md_push_line(&cur);
+        return;
+    }
+
+    for (int i = 0; i < E.numrows; i++) {
+        const char *s = E.row[i].chars;
+        int n = E.row[i].size;
+        int l = 0, r = n;
+        while (l < r && (s[l] == ' ' || s[l] == '\t')) l++;
+        while (r > l && (s[r-1] == ' ' || s[r-1] == '\t' || s[r-1] == '\r')) r--;
+        int tl = r - l;
+
+        if (!in_code && tl >= 3 && (s[l] == '`' || s[l] == '~')) {
+            char fc = s[l];
+            int cnt = 0;
+            while (l + cnt < r && s[l+cnt] == fc) cnt++;
+            if (cnt >= 3) { in_code = 1; fence_ch = fc; continue; }
+        }
+        if (in_code) {
+            if (tl >= 3 && s[l] == fence_ch) {
+                int cnt = 0;
+                while (l + cnt < r && s[l+cnt] == fence_ch) cnt++;
+                if (cnt >= 3) { in_code = 0; fence_ch = 0; continue; }
+            }
+            md_buf_puts(&cur, "\x1b[32m  ");
+            md_buf_append(&cur, E.row[i].render, E.row[i].rsize);
+            md_buf_puts(&cur, "\x1b[0m");
+            md_push_line(&cur);
+            continue;
+        }
+        if (tl <= 0) {
+            md_push_line(&cur);
+            continue;
+        }
+
+        /* Setext headings: 下一行全为 '=' 或 '-' */
+        if (i + 1 < E.numrows) {
+            const char *s2 = E.row[i+1].chars;
+            int n2 = E.row[i+1].size;
+            int l2 = 0, r2 = n2;
+            while (l2 < r2 && (s2[l2] == ' ' || s2[l2] == '\t')) l2++;
+            while (r2 > l2 && (s2[r2-1] == ' ' || s2[r2-1] == '\t' || s2[r2-1] == '\r')) r2--;
+            if (r2 > l2 && (s2[l2] == '=' || s2[l2] == '-')) {
+                char uc = s2[l2];
+                int all = 1;
+                for (int k = l2; k < r2; k++)
+                    if (s2[k] != uc) { all = 0; break; }
+                if (all) {
+                    const char *style = (uc == '=') ? "\x1b[7m" : "\x1b[96m";
+                    md_buf_puts(&cur, style);
+                    if (uc == '=') md_buf_puts(&cur, " ");
+                    md_inline(&cur, s + l, tl, style, 0);
+                    if (uc == '=') md_buf_puts(&cur, " ");
+                    md_buf_puts(&cur, "\x1b[0m");
+                    md_push_line(&cur);
+                    i++;
+                    continue;
+                }
+            }
+        }
+
+        /* ATX headings */
+        if (s[l] == '#') {
+            int level = 0;
+            while (l + level < r && s[l + level] == '#' && level < 6) level++;
+            if (level > 0 && (l + level == r || s[l + level] == ' ' || s[l + level] == '\t')) {
+                int cs = l + level;
+                while (cs < r && (s[cs] == ' ' || s[cs] == '\t')) cs++;
+                int ce = r;
+                int k = ce;
+                while (k > cs && s[k-1] == '#') k--;
+                if (k > cs && (k == cs || s[k-1] == ' ' || s[k-1] == '\t')) {
+                    ce = k;
+                    while (ce > cs && s[ce-1] == ' ') ce--;
+                }
+                const char *style = level == 1 ? "\x1b[7m" :
+                                    level == 2 ? "\x1b[96m" :
+                                    level == 3 ? "\x1b[92m" :
+                                    level == 4 ? "\x1b[93m" :
+                                    level == 5 ? "\x1b[95m" : "\x1b[97m";
+                md_buf_puts(&cur, style);
+                if (level == 1) md_buf_puts(&cur, " ");
+                md_inline(&cur, s + cs, ce - cs, style, 0);
+                if (level == 1) md_buf_puts(&cur, " ");
+                md_buf_puts(&cur, "\x1b[0m");
+                md_push_line(&cur);
+                continue;
+            }
+        }
+
+        /* Horizontal rules */
+        {
+            char hc = 0;
+            int hcnt = 0, only = 1;
+            for (int k = l; k < r; k++) {
+                char ch = s[k];
+                if (ch == ' ' || ch == '\t') continue;
+                if (ch == '-' || ch == '*' || ch == '_') {
+                    if (!hc) hc = ch;
+                    if (ch != hc) { only = 0; break; }
+                    hcnt++;
+                } else {
+                    only = 0;
+                    break;
+                }
+            }
+            if (only && hcnt >= 3) {
+                md_buf_puts(&cur, "\x1b[90m");
+                for (int k = 0; k < 72; k++) md_buf_puts(&cur, "-");
+                md_buf_puts(&cur, "\x1b[0m");
+                md_push_line(&cur);
+                continue;
+            }
+        }
+
+        /* Blockquotes */
+        if (s[l] == '>') {
+            int k = l, q = 0;
+            while (k < r && s[k] == '>') {
+                q++;
+                k++;
+                if (k < r && s[k] == ' ') k++;
+            }
+            md_buf_puts(&cur, "\x1b[90m");
+            for (int z = 0; z < q; z++) md_buf_puts(&cur, "| ");
+            md_buf_puts(&cur, "\x1b[0m\x1b[36m");
+            md_inline(&cur, s + k, r - k, "\x1b[36m", 0);
+            md_buf_puts(&cur, "\x1b[0m");
+            md_push_line(&cur);
+            continue;
+        }
+
+        /* Unordered / ordered / task list items */
+        {
+            int k = l;
+            int mlen = 0;
+            if (k + 1 < r && (s[k] == '-' || s[k] == '*' || s[k] == '+') &&
+                (s[k+1] == ' ' || s[k+1] == '\t'))
+                mlen = 1;
+            else if (s[k] >= '0' && s[k] <= '9') {
+                int d = k;
+                while (d < r && s[d] >= '0' && s[d] <= '9') d++;
+                if (d > k && d < r && (s[d] == '.' || s[d] == ')') &&
+                    d + 1 < r && (s[d+1] == ' ' || s[d+1] == '\t'))
+                    mlen = d - k + 1;
+            }
+            if (mlen > 0) {
+                for (int z = 0; z < l && z < 32; z++) md_buf_append(&cur, " ", 1);
+                md_buf_puts(&cur, "\x1b[93m");
+                if (mlen == 1) md_buf_puts(&cur, "*");
+                else md_buf_append(&cur, s + k, mlen);
+                md_buf_puts(&cur, "\x1b[0m ");
+                int cs = k + mlen;
+                while (cs < r && (s[cs] == ' ' || s[cs] == '\t')) cs++;
+                if (cs + 3 <= r && s[cs] == '[' &&
+                    (s[cs+1] == ' ' || s[cs+1] == 'x' || s[cs+1] == 'X') &&
+                    s[cs+2] == ']' && (cs + 3 == r || s[cs+3] == ' ')) {
+                    if (s[cs+1] == ' ')
+                        md_buf_puts(&cur, "\x1b[90m[ ]\x1b[0m ");
+                    else
+                        md_buf_puts(&cur, "\x1b[92m[x]\x1b[0m ");
+                    cs += 3;
+                    while (cs < r && s[cs] == ' ') cs++;
+                }
+                md_inline(&cur, s + cs, r - cs, "", 0);
+                md_push_line(&cur);
+                continue;
+            }
+        }
+
+        /* Normal paragraph line */
+        md_inline(&cur, s + l, tl, "", 0);
+        md_push_line(&cur);
+    }
+    if (md_nlines == 0) md_push_line(&cur);
+}
+
+static void md_scroll(int delta) {
+    int max = md_nlines > 0 ? md_nlines - 1 : 0;
+    int top = E.preview_top + delta;
+    if (top < 0) top = 0;
+    if (top > max) top = max;
+    E.preview_top = top;
+}
+
+static void abAppendClipped(struct abuf *ab, const char *s, int len, int maxcols) {
+    int i = 0, cols = 0;
+    while (i < len && s[i]) {
+        if (s[i] == '\x1b' && i + 1 < len && s[i+1] == '[') {
+            int j = i + 2;
+            while (j < len && !(s[j] >= '@' && s[j] <= '~')) j++;
+            if (j < len) j++;
+            abAppend(ab, s + i, j - i);
+            i = j;
+            continue;
+        }
+        int n = utf8_len_at((const unsigned char*)s + i, len - i);
+        if (n <= 0) break;
+        uint32_t cp = utf8_cp_at((const unsigned char*)s + i, n);
+        int w = utf8_is_wide(cp) ? 2 : 1;
+        if (cols + w > maxcols) break;
+        abAppend(ab, s + i, n);
+        cols += w;
+        i += n;
+    }
+}
+
 /* This function writes the whole screen using VT100 escape characters
  * starting from the logical state of the editor in the global state 'E'. */
 void editorRefreshScreen(void) {
@@ -953,6 +1344,52 @@ void editorRefreshScreen(void) {
 
     abAppend(&ab,"\x1b[?25l",6); /* Hide cursor. */
     abAppend(&ab,"\x1b[H",3); /* Go home. */
+    if (E.preview) {
+        for (y = 0; y < E.screenrows; y++) {
+            int idx = E.preview_top + y;
+            if (idx < md_nlines && md_lines[idx]) {
+                int l = (int)strlen(md_lines[idx]);
+                abAppendClipped(&ab, md_lines[idx], l, E.screencols);
+            }
+            abAppend(&ab, "\x1b[0m\x1b[0K\r\n", 10);
+        }
+        /* 预览状态栏 */
+        abAppend(&ab, "\x1b[0K\x1b[7m", 8);
+        char status[160], rstatus[32];
+        const char *fn = E.filename ? E.filename : "";
+        int len = snprintf(status, sizeof(status), "Markdown Preview - %.60s", fn);
+        int total = md_nlines > 0 ? md_nlines : 1;
+        int top = E.preview_top + 1;
+        if (top > total) top = total;
+        int rlen = snprintf(rstatus, sizeof(rstatus), "%d/%d", top, total);
+        if (len > E.screencols) len = E.screencols;
+        if (len > 0) abAppend(&ab, status, len);
+        while (len < E.screencols) {
+            if (E.screencols - len == rlen) {
+                abAppend(&ab, rstatus, rlen);
+                break;
+            } else {
+                abAppend(&ab, " ", 1);
+                len++;
+            }
+        }
+        abAppend(&ab, "\x1b[0m\r\n", 6);
+        abAppend(&ab, "\x1b[0K", 4);
+        int msglen = (int)strlen(E.statusmsg);
+        if (msglen && time(NULL) - E.statusmsg_time < 5) {
+            if (msglen > E.screencols) msglen = E.screencols;
+            abAppend(&ab, E.statusmsg, msglen);
+        } else {
+            const char *hint =
+                "Ctrl-P/Esc = edit | Arrows/PgUp/PgDn scroll | Ctrl-Q = quit";
+            int hlen = (int)strlen(hint);
+            if (hlen > E.screencols) hlen = E.screencols;
+            abAppend(&ab, hint, hlen);
+        }
+        write(STDOUT_FILENO, ab.b, ab.len);
+        abFree(&ab);
+        return;
+    }
     for (y = 0; y < E.screenrows; y++) {
         int filerow = E.rowoff+y;
 
@@ -1285,6 +1722,29 @@ void editorProcessKeypress(int fd) {
         return;
     }
 
+    /* Markdown Preview 视图：Ctrl-P/Esc 返回编辑，方向键/PgUp/PgDn 滚动 */
+    if (E.preview) {
+        if (c == CTRL_P || c == ESC) {
+            E.preview = 0;
+            editorSetStatusMessage("Markdown Preview closed");
+            return;
+        }
+        if (c == ARROW_UP) { md_scroll(-1); return; }
+        if (c == ARROW_DOWN) { md_scroll(1); return; }
+        if (c == PAGE_UP) {
+            md_scroll(-(E.screenrows > 1 ? E.screenrows - 1 : 1));
+            return;
+        }
+        if (c == PAGE_DOWN) {
+            md_scroll(E.screenrows > 1 ? E.screenrows - 1 : 1);
+            return;
+        }
+        if (c == HOME_KEY) { E.preview_top = 0; return; }
+        if (c == END_KEY) { md_scroll(md_nlines); return; }
+        if (c != CTRL_Q && c != CTRL_S) return;
+        /* Ctrl-Q / Ctrl-S 走正常处理（退出 / 保存） */
+    }
+
     switch(c) {
     case ENTER:         /* Enter */
         editorInsertNewline();
@@ -1309,6 +1769,12 @@ void editorProcessKeypress(int fd) {
         break;
     case CTRL_F:
         editorFind(fd);
+        break;
+    case CTRL_P:
+        md_preview_build();
+        E.preview = 1;
+        E.preview_top = 0;
+        editorSetStatusMessage("Markdown Preview - Ctrl-P/Esc to edit");
         break;
     case BACKSPACE:     /* Backspace */
     case CTRL_H:        /* Ctrl-h */
@@ -1373,6 +1839,8 @@ void initEditor(void) {
     E.dirty = 0;
     E.filename = NULL;
     E.syntax = NULL;
+    E.preview = 0;
+    E.preview_top = 0;
     updateWindowSize();
     dprintf(2, "screen: %dx%d\n", E.screencols, E.screenrows);
 }
@@ -1388,7 +1856,7 @@ int main(int argc, char **argv) {
     editorOpen(argv[1]);
     enableRawMode(STDIN_FILENO);
     editorSetStatusMessage(
-        "HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find");
+        "HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find | Ctrl-P = MD preview");
     while(1) {
         editorRefreshScreen();
         editorProcessKeypress(STDIN_FILENO);
