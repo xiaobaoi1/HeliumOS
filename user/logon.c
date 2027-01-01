@@ -268,6 +268,13 @@ static int authenticate(unsigned int init_pid,
             continue;
         }
 
+        if (rep.status == AUTH_ST_DISABLED) {
+            write_text("This account has been disabled by an administrator.\r\n");
+            wipe(username, sizeof(username));
+            sys_sleep_ms(backoff_ms(1));
+            continue;
+        }
+
         if (rep.status == AUTH_ST_ERROR) {
             write_text("Authentication service error; refusing login.\r\n");
             goto failed;

@@ -290,7 +290,7 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
                          int redir_in_pty, int redir_out_pty, int redir_err_pty,
                          uint8_t child_class, uint32_t child_caps,
                          const struct task_cred *cred,
-                         uint32_t session_id, struct login_token *token) {
+                         uint32_t session_id) {
     /* 1. 分配所有物理资源，任何一步失败都回滚 */
     uint32_t task_phys = pmm_alloc_page();
     if (!task_phys) {
@@ -407,22 +407,13 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
     }
     task->wait_pipe = NULL;
 
-    /* 登录令牌：在入就绪队列之前安装，保证子进程第一拍就带着令牌。 */
+    /* 登录令牌句柄不随进程创建自动复制：spawn 已把令牌里的
+     * uid/gid/groups 派生到 task_cred，令牌对象只保留在显式持有者
+     * （init/AUTH/LOGON）的句柄表中。这样普通用户进程拿不到可转授的
+     * 令牌句柄，既不能把凭证扩散给其它 PID，也不能反复向 init 灌槽。 */
     for (int i = 0; i < TOKEN_HANDLES_MAX; i++) {
         task->token_handles[i].used = 0;
         task->token_handles[i].token = NULL;
-    }
-    if (token) {
-        if (token_handle_install_at(task, 0, token) < 0) {
-            /* 理论不可达（槽位刚清空）。失败时拒绝创建，
-             * 避免出现“有令牌却未绑定”的半初始化进程。 */
-            pmm_free_page(stack_high);
-            pmm_free_page(stack_low);
-            pmm_free_pages(kernel_stack, KERNEL_STACK_PAGES);
-            proc_unregister(task);
-            pmm_free_page(task_phys);
-            return NULL;
-        }
     }
 
     for (int i = 0; i < PTY_MAX_HANDLES; i++) {

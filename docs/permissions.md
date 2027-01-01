@@ -42,8 +42,17 @@ AUTH 校验用户名/密码
   -> DESKTOP 从 token 派生 uid/gid/groups
 ```
 
-`spawn()` 时子进程默认继承父进程的 token；token 也可以由 AUTH 通过
-`SYS_TOKEN_GRANT` 授予指定进程。
+`spawn()` 时子进程从令牌派生 uid/gid/附加组到自身凭证，但**不会复制令牌
+句柄**：令牌对象只保存在显式持有者（AUTH 签发时临时持有、LOGON 认证成功
+后转交、init 长期保存各会话令牌）手中。普通用户进程没有任何令牌句柄，
+也就无法再次转授或抬高他人凭证。
+
+`SYS_TOKEN_GRANT` 的权限规则：
+
+- `CAP_AUTH_SERVICE` 进程（AUTH）或 root 可以把自持令牌授予目标进程；
+- 其它进程（仅 LOGON）只允许把令牌交给 init（PID 1 且 euid==0）；
+- 非特权调用者对同一令牌的转交是幂等的（已安装返回已有槽位），不能向
+  任意 PID 扩散，也不能反复占用 init 的 8 个令牌槽。
 
 ## 3. 权限模型
 
@@ -97,21 +106,39 @@ VFS 对路径操作按以下顺序检查：
 由 AUTH 独占：
 
 ```text
-SYS:/SYSTEM/CONFIG/USER.DAT  账户表 v3，多账户、HMAC 完整性保护
+SYS:/SYSTEM/CONFIG/USER.DAT  账户表 v4（兼容读取 v3 并迁移），多账户、HMAC 完整性保护
 SYS:/SYSTEM/CONFIG/USER.KEY  HMAC 完整性密钥
 ```
 
 AUTH 是唯一读取/修改账户库的服务。LOGON 以 `nobody` 运行，只收集凭据，
-通过匿名管道交给 AUTH，不接触 `USER.DAT`。
+通过匿名管道交给 AUTH，不接触 `USER.DAT`。SETTINGS 通过另一条匿名管理
+通道提交账户管理请求，同样不接触 `USER.DAT`。
 
 账户表包含：
 
 ```text
 uid, gid, username, salt, PBKDF2-HMAC-SHA256 verifier,
+flags（bit0 = 已禁用）, ngroups, groups[8]（附加组 GID）,
 fail_count, lock_until, record HMAC
 ```
 
-登录失败达到阈值后锁定，锁定时长按指数退避。
+账户表尾部还有分组表（最多 16 个）：
+
+```text
+gid, name, record HMAC
+```
+
+GID 分配从 2000 开始；内置 `admin` 分组固定为 GID 1，不可删除。
+账户的主 GID 等于 uid；附加组保存在账户记录的 `groups[]` 中，登录成功
+后由 AUTH 写入登录令牌（最多 8 个组），内核据此填充进程 `groups[]` 并用于
+VFS 组权限检查。组变更在用户下次登录时生效。
+
+登录失败达到阈值后锁定，锁定时长按指数退避。被禁用账户 `AUTH_OP_CHECK`
+返回 `AUTH_ST_DISABLED`，不能登录。
+
+管理员模型：内核 `euid == 0` 的进程，或属于内置 `admin` 分组且未被禁用的
+账户。首个创建的账户（空账户库首次启动时创建）自动加入 `admin` 组；
+v3 旧库升级时，uid 最小的首个账户自动加入 `admin` 组并写回 v4。
 
 ### 4.2 权限元数据
 
@@ -232,6 +259,37 @@ inode 号。
 - 普通进程即使拥有 `CAP_SPAWN_SYS` 也不能自动获得 `CAP_AUTH_SERVICE`。
 - AUTH 与 LOGON/INIT 之间的通道使用匿名管道和精确句柄继承，不使用可猜名字。
 - 新代码不要自行创建可全局命名的认证 pipe，也不要把密码写入环境变量、日志或共享内存。
+- AUTH 管理通道（句柄槽位 2/3）由 INIT 创建，经 `spawn_params` 精确继承给
+  DESKTOP（槽位 7/8，`auth_proto.h` 中 `AUTH_ADMIN_SESSION_*`），DESKTOP 再
+  同槽位转交 SETTINGS。句柄无名字，只有设置进程持有；AUTH 仍按请求 `pid`
+  的内核 `euid` 重新判定权限，不信任请求自报身份。
+
+### 7.1 账户管理操作（AUTH 协议）
+
+`auth_proto.h` 定义请求/应答结构与操作码：
+
+| 操作 | 权限 | 说明 |
+|---|---|---|
+| `AUTH_OP_CHPASS` | 本人（root 例外） | 改密，需校验旧密码，新密码至少 8 位 |
+| `AUTH_OP_RESET` | 管理员 | 重置指定账户密码并解除锁定 |
+| `AUTH_OP_DELETE` | 管理员 | 删除账户；拒绝删除自身、最后账户、最后启用的管理员 |
+| `AUTH_OP_DISABLE` / `AUTH_OP_ENABLE` | 管理员 | 禁用/启用账户；拒绝禁用自身与最后启用的管理员 |
+| `AUTH_OP_UNLOCK` | 管理员 | 清除 `fail_count` 与 `lock_until` |
+| `AUTH_OP_LIST` | 已登录账户 | 管理员得到全部账户；普通用户只得到自己；分组列表只读可见 |
+| `AUTH_OP_GROUP_CREATE` / `DELETE` | 管理员 | 新建/删除分组；删除时清除成员关系；`admin` 组不可删 |
+| `AUTH_OP_GROUP_ADD` / `REMOVE` | 管理员 | 管理账户附加组；拒绝移除最后一个启用的管理员 |
+
+`AUTH_OP_CREATE` 在账户库为空时允许首次启动创建，否则仅管理员可调用。
+应答状态码扩展：`AUTH_ST_DENIED`、`NOTFOUND`、`INVALID`、`INUSE`、`LIMIT`、
+`WRONGPASS`、`DISABLED`。
+
+### 7.2 设置入口
+
+`SETTINGS` 导航栏的“用户控制”页面是账户管理入口：提供账户/分组查询、
+修改密码、重置密码、新建用户、禁用/启用、解锁、删除、新建/删除分组、
+添加/移除成员。非管理员只能查看自己并修改自己的密码；写操作失败会显示
+AUTH 状态。从桌面开始菜单或“关于”页启动的设置持有管理通道；从其它途经
+（无继承句柄）启动时页面会提示账户服务不可用。
 
 ## 8. 与 Linux/POSIX 的对照
 
@@ -255,7 +313,9 @@ inode 号。
 
 ## 9. 已知限制
 
-- 账户库最多 16 个账户，UID/GID 为 16 位；
+- 账户库最多 16 个账户、16 个分组，每账户最多 8 个附加组；UID/GID 为 16 位；
+- 分组变更在账户下次登录后写入新令牌才对进程可见；已登录会话不会实时刷新；
+- 删除账户不删除其 `SYS:/USERS/<name>` 用户目录；
 - VFS inode 缓存最多 512 项；
 - `PERM.DB` 没有独立的 HMAC/事务日志，当前只适合本地单机模型；
 - FAT32 不提供原生 inode/ACL；`PERM.DB` 是兼容层；

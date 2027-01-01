@@ -644,7 +644,9 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
     if (exec_rc != OK) return exec_rc;
 
     /* 计算子进程凭证：有登录令牌时从令牌派生，否则继承父进程；
-     * 再应用 spawn 覆盖与文件 setuid/setgid 位。 */
+     * 再应用 spawn 覆盖与文件 setuid/setgid 位。
+     * 注意：令牌句柄不会复制给子进程（只有凭证派生），因此默认
+     * req_token=0 在父进程不再持有槽 0 令牌时会回退为继承父进程凭证。 */
     struct task_cred tc;
     memset(&tc, 0, sizeof(tc));
     struct login_token *inherit_token = NULL;
@@ -776,7 +778,7 @@ static int sys_spawn(const char *path, char *const argv[], void *params_user) {
                                      redir_in_pipe, redir_out_pipe, redir_err_pipe,
                                      redir_in_pty, redir_out_pty, redir_err_pty,
                                      (uint8_t)child_class, child_caps, &tc,
-                                     child_session, inherit_token);
+                                     child_session);
     if (!child) {
         vmm_free_process_address_space(pgd_child, NULL);
         ret = ENOMEM;
@@ -959,7 +961,15 @@ static int sys_auth_issue(uint32_t uid, uint32_t gid,
 }
 
 /* 把令牌句柄复制给另一个进程（例如 AUTH -> LOGON，LOGON -> init）。
- * 返回目标进程中的句柄号。 */
+ * 返回目标进程中的句柄号。
+ *
+ * 权限规则：
+ *   - CAP_AUTH_SERVICE（认证服务）或 root 可把自持令牌授予目标进程；
+ *   - 其它进程只允许把令牌交给 init（PID 1 且 euid==0），用于 LOGON
+ *     把刚认证得到的令牌转交给 init 创建会话；
+ *   - 对非特权调用者的同一令牌转交幂等（已安装则返回现有槽位），
+ *     且不能再向任意目标 PID 扩散或反复占用 init 的令牌槽。
+ */
 static int sys_token_grant(int h, uint32_t target_pid) {
     struct task *cur = get_current_task();
     if (!cur) return EINVAL;
@@ -969,6 +979,16 @@ static int sys_token_grant(int h, uint32_t target_pid) {
 
     struct task *target = proc_find_by_pid(target_pid);
     if (!target || target->zombie) return ENOENT;
+
+    int privileged = ((cur->caps & CAP_AUTH_SERVICE) != 0) || cur->euid == 0;
+    if (!privileged) {
+        if (target_pid != 1 || target->euid != 0) return EPERM;
+        for (int i = 0; i < TOKEN_HANDLES_MAX; i++) {
+            if (target->token_handles[i].used &&
+                target->token_handles[i].token == tok)
+                return i;
+        }
+    }
 
     int slot = token_handle_install(target, tok);
     return slot < 0 ? ENOSPC : slot;

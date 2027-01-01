@@ -3,6 +3,7 @@
 #include "syscall.h"
 #include "stdio.h"
 #include "string.h"
+#include "auth_proto.h"
 #include <stdint.h>
 
 #define W 620
@@ -13,7 +14,7 @@ static struct mui_widget  g_root;
 static struct mui_button  g_btn_settings, g_btn_gallery, g_btn_close;
 static struct mui_infobar g_info;
 
-static int spawn_app(const char *path) {
+static int spawn_app(const char *path, int forward_accounts) {
     char *argv[] = { (char *)path, NULL };
     struct spawn_params sp;
     memset(&sp, 0, sizeof(sp));
@@ -25,6 +26,16 @@ static int spawn_app(const char *path) {
     sp.in_pty = -1;  sp.out_pty = -1;  sp.err_pty = -1;
     sp.child_class = CLASS_USER;
     sp.child_caps = 0;
+    if (forward_accounts &&
+        pipe_avail(AUTH_ADMIN_SESSION_REQ_HANDLE) >= 0 &&
+        pipe_avail(AUTH_ADMIN_SESSION_REP_HANDLE) >= 0) {
+        /* 把账户管理通道转交给 SETTINGS（关于页自身也持有该槽位）。 */
+        sp.inherit_count = 2;
+        sp.inherit_from[0] = AUTH_ADMIN_SESSION_REQ_HANDLE;
+        sp.inherit_to[0] = AUTH_ADMIN_SESSION_REQ_HANDLE;
+        sp.inherit_from[1] = AUTH_ADMIN_SESSION_REP_HANDLE;
+        sp.inherit_to[1] = AUTH_ADMIN_SESSION_REP_HANDLE;
+    }
     int h = proc_spawn(path, argv, &sp);
     if (h >= 0) proc_close(h);
     return h;
@@ -32,18 +43,18 @@ static int spawn_app(const char *path) {
 
 static void on_settings(struct mui_button *b) {
     (void)b;
-    int r = spawn_app("SYS:/SYSTEM/BIN/SETTINGS");
+    int r = spawn_app("SYS:/SYSTEM/BIN/SETTINGS", 1);
     mui_infobar_set(&g_info,
                     r >= 0 ? MUI_INFO_SUCCESS : MUI_INFO_ERROR,
                     r >= 0 ? "已打开设置" : "无法打开设置",
-                    r >= 0 ? "可以在个性化页面调整主题与强调色。"
+                    r >= 0 ? "可以在“用户控制”中管理账户，或在“个性化”中调整主题。"
                            : "请确认 SYS:/SYSTEM/BIN/SETTINGS 存在。");
     g_root.dirty = 1;
 }
 
 static void on_gallery(struct mui_button *b) {
     (void)b;
-    int r = spawn_app("SYS:/SYSTEM/BIN/GALLERY");
+    int r = spawn_app("SYS:/SYSTEM/BIN/GALLERY", 0);
     mui_infobar_set(&g_info,
                     r >= 0 ? MUI_INFO_SUCCESS : MUI_INFO_ERROR,
                     r >= 0 ? "已打开控件库" : "无法打开控件库",
