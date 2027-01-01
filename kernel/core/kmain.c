@@ -80,7 +80,7 @@ static struct task *create_task_from_elf(struct fat32_volume *vol,
                                     SPAWN_FD_INHERIT,
                                     -1, -1, -1,
                                     -1, -1, -1,
-                                    class_, caps, NULL, 0, NULL);
+                                    class_, caps, NULL, 0);
 
     if (!task) {
         kprintf("[KERNEL] Failed to create task for %s\n", path);

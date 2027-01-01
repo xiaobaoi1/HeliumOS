@@ -8,11 +8,16 @@
  *
  * 认证服务校验密码成功后，由内核生成一个 login_token 对象，并把它的
  * 句柄授予该进程。令牌是不可伪造的内核对象：用户态只能拿到一个整数
- * 句柄，无法拼出新的令牌；句柄只能通过 SYS_TOKEN_GRANT 或 spawn 继承
- * 传递给其他进程。
+ * 句柄，无法拼出新的令牌；句柄只能通过 SYS_TOKEN_GRANT 或 spawn
+ * 显式传递。
  *
- * 进程创建时如果父进程持有令牌（token_handles[0]），子进程自动继承，
- * 其 uid/gid/附加组从令牌派生，而不是从父进程的 euid 复制。
+ * 进程创建时不会自动复制父进程的令牌句柄：子进程只从令牌派生
+ * uid/gid/附加组到自身凭证。令牌句柄仅由显式持有者保存：
+ *   - AUTH 签发后临时持有，授予 LOGON；
+ *   - LOGON 认证成功后转交 init 并关闭自己的句柄；
+ *   - init 长期持有各会话令牌，用于创建/恢复 desktop。
+ * SYS_TOKEN_GRANT 对非特权调用者只允许向 init（PID 1, root）转交，
+ * 且不能用于向任意 PID 扩散或灌满 init 的令牌槽。
  */
 
 #define LOGIN_TOKEN_MAGIC 0x4E544B4Cu   /* "LTKN" */

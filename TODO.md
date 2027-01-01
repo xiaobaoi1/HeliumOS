@@ -445,3 +445,42 @@
 - [x] T11：Kilo 增加 Markdown Preview 视图（Ctrl-P/Esc 切换，方向键/PgUp/PgDn
       滚动；支持标题、粗体/斜体、行内代码、代码块、列表/任务列表、引用、
       链接/图片、分隔线等渲染）
+- [x] T12：Copilot 接入宿主机 llama-server（10.0.2.2:8080，Qwen2.5-Coder-7B
+      等）：模型自主输出 ```tool JSON 调用工具，工具结果写回对话上下文并继续
+      推理（多轮循环，历史跨轮保留）；移除固定提示词自然语言捷径；服务不可用
+      时回退内置 SmolLM2（工具结果同样回填本地后续生成）
+
+---
+
+## 2027-01-01 用户控制：账户与分组管理
+
+- [x] U1：`auth_proto.h` 扩展账户管理协议：改密 CHPASS、重置 RESET、删除 DELETE、
+      禁用/启用 DISABLE/ENABLE、解锁 UNLOCK、查询 LIST、分组 GROUP_CREATE/
+      DELETE/ADD/REMOVE；应答扩展账户/分组快照与扩展状态码
+- [x] U2：`authd.c` 账户库升级 v4（兼容读取 v3 并自动迁移，首个账户移入 admin 组）：
+      账户记录增加禁用 flags、附加组 groups[8]；内置分组表（admin=GID 1，
+      新分组 GID 从 2000）；登录令牌携带附加组；禁用账户拒绝登录并返回
+      AUTH_ST_DISABLED
+- [x] U3：AUTH 新增匿名管理通道（AUTH 句柄 2/3）：init 创建并精确继承给
+      DESKTOP 槽位 7/8，DESKTOP 转交 SETTINGS；AUTH 按请求 pid 的内核 euid
+      校验管理员（euid 0 或 admin 组成员），修改密码需旧密码，写操作保护
+      自身/最后一个启用管理员不被删除、禁用或降权
+- [x] U4：`settings.c` 新增“用户控制”导航页：账户/分组查询列表、账户详情、
+      修改密码、重置密码、新建用户、禁用/启用、解锁、删除账户、新建/删除
+      分组、添加/移除成员；ContentDialog 顺序输入与状态提示；桌面与“关于”
+      打开的设置继承管理通道，其它入口启动时提示服务不可用
+- [x] U5：`logon.c` 识别禁用账户；`docs/permissions.md` 更新账户库 v4、
+      管理员模型、管理通道与操作权限表
+
+## 2027-01-01 账户管理与令牌安全修复
+
+- [x] F1：`CREATE` 在账户库非空时改为校验管理员（`euid==0` 或 `admin` 组成员），
+      SETTINGS 通过匿名管理通道以已登录管理员身份创建第二名及后续账户，
+      登录界面/切换用户/多会话可用；LOGON 仍只在首次启动（空库）创建首个账户
+- [x] F2：`sys_token_grant` 增加权限检查：只有 `CAP_AUTH_SERVICE` 或 root 可把
+      自持令牌授予任意目标；其它进程（LOGON）只允许转交 init（PID 1, euid 0），
+      同一令牌重复转交幂等返回已有槽位，不能向任意 PID 扩散或灌满 init 令牌槽
+- [x] F3：`task_create` 不再把令牌句柄安装到子进程槽位 0；子进程只在 spawn 时
+      从令牌派生 uid/gid/groups 到 `task_cred`，普通用户进程不持有令牌句柄；
+      init 登录终端显式 `spawn_token=-1`，桌面仍由 init 按会话令牌槽位派生凭证
+- [x] F4：WSL `make` 编译通过（kernel + 全部用户态 + 镜像）

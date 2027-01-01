@@ -233,7 +233,7 @@ struct task *task_create(uint32_t entry_point, uint32_t *pgd,
                          int redir_in_pty, int redir_out_pty, int redir_err_pty,
                          uint8_t child_class, uint32_t child_caps,
                          const struct task_cred *cred,
-                         uint32_t session_id, struct login_token *token);
+                         uint32_t session_id);
 /* 在当前进程的线程组内创建一个线程：共享页目录/凭证/会话，
  * entry 为用户态函数地址，user_stack 为栈顶，arg 为唯一参数。
  * 返回新线程；失败返回 NULL。 */

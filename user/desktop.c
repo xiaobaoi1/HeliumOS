@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "wm_proto.h"
 #include "session_proto.h"
+#include "auth_proto.h"
 #include "wm_font.h"
 #include "shm_layout.h"
 #include "desktop_gfx.h"
@@ -4145,6 +4146,12 @@ static void spawn_about(void) {
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
+        /* 关于页可以打开设置，因此同样转交账户管理通道。 */
+        .inherit_count = 2,
+        .inherit_from = { AUTH_ADMIN_SESSION_REQ_HANDLE,
+                          AUTH_ADMIN_SESSION_REP_HANDLE },
+        .inherit_to = { AUTH_ADMIN_SESSION_REQ_HANDLE,
+                        AUTH_ADMIN_SESSION_REP_HANDLE },
     };
     spawn_and_close("SYS:/APPS/ABOUT", argv, &sp);
 }
@@ -4160,6 +4167,12 @@ static void spawn_settings(void) {
         .in_pty = -1, .out_pty = -1, .err_pty = -1,
         .flags = 0, .envp = 0, .out_pid = 0,
         .child_class = CLASS_USER, .child_caps = 0,
+        /* 把账户管理通道的固定槽位继承给 SETTINGS（只给设置进程）。 */
+        .inherit_count = 2,
+        .inherit_from = { AUTH_ADMIN_SESSION_REQ_HANDLE,
+                          AUTH_ADMIN_SESSION_REP_HANDLE },
+        .inherit_to = { AUTH_ADMIN_SESSION_REQ_HANDLE,
+                        AUTH_ADMIN_SESSION_REP_HANDLE },
     };
     spawn_and_close("SYS:/SYSTEM/BIN/SETTINGS", argv, &sp);
 }

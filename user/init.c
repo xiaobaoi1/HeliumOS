@@ -11,9 +11,11 @@
 #include "auth_proto.h"
 #include "session_proto.h"
 
-/* 认证服务通道（init 保留全部四个端，以便 AUTH/LOGON 重启后继续复用） */
+/* 认证服务通道（init 保留全部端，以便 AUTH/LOGON 重启后继续复用） */
 static int g_auth_req_wr = -1;   /* LOGON -> AUTH 写端 */
 static int g_auth_rep_rd = -1;   /* AUTH -> LOGON 读端 */
+static int g_auth_admin_req_wr = -1;  /* SETTINGS -> AUTH 写端（继承给 DESKTOP） */
+static int g_auth_admin_rep_rd = -1;  /* AUTH -> SETTINGS 读端（继承给 DESKTOP） */
 
 static int spawn_login_window(unsigned int screen_w, unsigned int screen_h,
                               unsigned int generation, int *success_fd,
@@ -66,7 +68,8 @@ static int spawn_login_window(unsigned int screen_w, unsigned int screen_h,
     sp.in_fd = sp.out_fd = sp.err_fd = SPAWN_FD_INHERIT;
     sp.in_pipe = sp.out_pipe = sp.err_pipe = -1;
     sp.in_pty = sp.out_pty = sp.err_pty = -1;
-    /* 登录终端以 nobody 运行：LOGON 不再需要（也不允许）访问账户库。 */
+    /* 登录终端以 nobody 运行：绝不继承 init 的会话令牌（句柄或凭证）。 */
+    sp.spawn_token = -1;
     sp.child_uid = AUTH_NOBODY;
     sp.child_gid = AUTH_NOBODY;
     /* 把匿名管道写端句柄传给 TERM（占用其 stdout slot）。 */
@@ -301,9 +304,14 @@ static int session_start_desktop(struct session *s) {
     sp.child_gid = SPAWN_CRED_INHERIT;
     sp.child_session = s->id;       /* 进程属于该登录会话 */
     sp.spawn_token = s->token_slot; /* 凭证从该会话的登录令牌派生 */
-    sp.inherit_count = 1;
+    sp.inherit_count = 3;
     sp.inherit_from[0] = s->ctl_wr;
     sp.inherit_to[0] = SESSION_CTL_HANDLE;
+    /* 账户管理通道：DESKTOP 只负责把句柄转交给 SETTINGS。 */
+    sp.inherit_from[1] = g_auth_admin_req_wr;
+    sp.inherit_to[1] = AUTH_ADMIN_SESSION_REQ_HANDLE;
+    sp.inherit_from[2] = g_auth_admin_rep_rd;
+    sp.inherit_to[2] = AUTH_ADMIN_SESSION_REP_HANDLE;
 
     int h = proc_spawn("SYS:/SYSTEM/BIN/DESKTOP", desk_argv, &sp);
     s->desk_h = h;
@@ -445,8 +453,10 @@ static void handle_login_success(const char *name, uint16_t uid, uint16_t gid,
 }
 
 /* 启动认证服务：root + CAP_AUTH_SERVICE，独占账户库。
- * 两条匿名管道的固定端以精确句柄继承交给 AUTH（句柄 0/1）。 */
-static int spawn_auth_service(int req_rd, int rep_wr) {
+ * 四条匿名管道的固定端以精确句柄继承交给 AUTH：
+ *   0/1 = 登录请求/应答，2/3 = 账户管理请求/应答。 */
+static int spawn_auth_service(int req_rd, int rep_wr,
+                              int admin_req_rd, int admin_rep_wr) {
     char *auth_argv[] = { "AUTH", NULL };
     struct spawn_params sp;
     memset(&sp, 0, sizeof(sp));
@@ -460,11 +470,15 @@ static int spawn_auth_service(int req_rd, int rep_wr) {
      * 才能读写 0600 的账户库）。 */
     sp.child_session = 0;
     sp.spawn_token = -1;
-    sp.inherit_count = 2;
+    sp.inherit_count = 4;
     sp.inherit_from[0] = req_rd;
     sp.inherit_to[0]   = AUTH_REQ_HANDLE;
     sp.inherit_from[1] = rep_wr;
     sp.inherit_to[1]   = AUTH_REP_HANDLE;
+    sp.inherit_from[2] = admin_req_rd;
+    sp.inherit_to[2]   = AUTH_ADMIN_REQ_HANDLE;
+    sp.inherit_from[3] = admin_rep_wr;
+    sp.inherit_to[3]   = AUTH_ADMIN_REP_HANDLE;
     return proc_spawn("SYS:/SYSTEM/BIN/AUTHD", auth_argv, &sp);
 }
 
@@ -482,18 +496,24 @@ int main(int argc, char **argv) {
     if (screen_w == 0) screen_w = 1024;
     if (screen_h == 0) screen_h = 768;
 
-    /* 认证服务通道：init 持有全部四个端，AUTH / LOGON 只拿到各自
-     * 需要的一端。句柄没有名字，其他进程无法打开或伪造认证消息。 */
+    /* 认证服务通道：init 持有全部端，AUTH / LOGON / SETTINGS 只拿到
+     * 各自需要的一端。句柄没有名字，其他进程无法打开或伪造消息。 */
     int auth_req[2] = { -1, -1 };   /* [0]=AUTH 读, [1]=LOGON 写 */
     int auth_rep[2] = { -1, -1 };   /* [0]=LOGON 读, [1]=AUTH 写 */
+    int auth_admin_req[2] = { -1, -1 }; /* [0]=AUTH 读, [1]=DESKTOP 写 */
+    int auth_admin_rep[2] = { -1, -1 }; /* [0]=DESKTOP 读, [1]=AUTH 写 */
     int auth_h = -1;
-    if (pipe_create(auth_req) < 0 || pipe_create(auth_rep) < 0) {
+    if (pipe_create(auth_req) < 0 || pipe_create(auth_rep) < 0 ||
+        pipe_create(auth_admin_req) < 0 || pipe_create(auth_admin_rep) < 0) {
         dprintf(2, "init: could not create authentication channels\n");
         return 1;
     }
     g_auth_req_wr = auth_req[1];
     g_auth_rep_rd = auth_rep[0];
-    auth_h = spawn_auth_service(auth_req[0], auth_rep[1]);
+    g_auth_admin_req_wr = auth_admin_req[1];
+    g_auth_admin_rep_rd = auth_admin_rep[0];
+    auth_h = spawn_auth_service(auth_req[0], auth_rep[1],
+                                auth_admin_req[0], auth_admin_rep[1]);
     dprintf(2, "init: AUTH service handle=%d\n", auth_h);
 
     int wm_h = -1;
@@ -529,12 +549,14 @@ int main(int argc, char **argv) {
 
         /* 认证服务监督（始终以 root、系统会话重启）。 */
         if (auth_h < 0) {
-            auth_h = spawn_auth_service(auth_req[0], auth_rep[1]);
+            auth_h = spawn_auth_service(auth_req[0], auth_rep[1],
+                                        auth_admin_req[0], auth_admin_rep[1]);
             if (auth_h < 0) sys_sleep_ms(500);
         } else if (proc_wait(auth_h, &status, 5) == OK) {
             proc_close(auth_h);
             dprintf(2, "init: AUTH exited status=%d, restart\n", status);
-            auth_h = spawn_auth_service(auth_req[0], auth_rep[1]);
+            auth_h = spawn_auth_service(auth_req[0], auth_rep[1],
+                                        auth_admin_req[0], auth_admin_rep[1]);
             sys_sleep_ms(100);
         }
 

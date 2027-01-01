@@ -7,25 +7,42 @@
 #include <stddef.h>
 
 /*
- * AUTH —— HeliumOS 认证服务（LSA 雏形）
+ * AUTH —— HeliumOS 认证与账户管理服务（LSA 雏形）
  *
  * 由 init 在启动时以 root + CAP_AUTH_SERVICE 拉起，独占账户数据库
  * SYS:/SYSTEM/CONFIG/USER.DAT 与完整性密钥
  * SYS:/SYSTEM/CONFIG/USER.KEY 的读写。普通进程（包括
- * 登录界面 LOGON）只能通过匿名管道句柄提交用户名/密码，无法接触
- * 账户库；校验通过后由内核签发登录令牌，进程凭证从令牌派生。
+ * 登录界面 LOGON）只能通过匿名管道句柄提交请求，无法接触账户库。
+ *
+ * 服务同时监听两条匿名通道：
+ *   - 登录通道（LOGON）：STATUS / CHECK / 首次启动 CREATE；
+ *   - 管理通道（DESKTOP -> SETTINGS）：改密、重置、删除、禁用/启用、
+ *     解锁、查询与分组管理。管理权限依据请求 pid 的内核 euid 判定：
+ *     euid==0 或属于内置 admin 组。
+ *
+ * 校验通过后由内核签发登录令牌，进程凭证从令牌派生（含附加组）。
  */
 
 #define CREDENTIAL_PATH "SYS:/SYSTEM/CONFIG/USER.DAT"
 #define KEY_PATH        "SYS:/SYSTEM/CONFIG/USER.KEY"
 
-#define DB_MAGIC   0x43434148u   /* "HACC" 账户表 */
-#define DB_VERSION 3u
-#define DB_MAX_ACCOUNTS 16
-#define DB_HEADER_SIZE  48
-#define DB_RECORD_SIZE  132
-#define DB_HMAC_OFFSET  16
-#define DB_MAC_OFFSET   100
+#define DB_MAGIC       0x43434148u   /* "HACC" 账户表 */
+#define DB_VERSION     4u
+#define DB_VERSION_V3  3u
+#define DB_MAX_ACCOUNTS AUTH_ACCOUNT_MAX
+#define DB_MAX_GROUPS   AUTH_GROUP_MAX
+#define DB_HEADER_SIZE   48
+#define DB_HMAC_OFFSET   16
+
+/* v4 账户记录：增加 ngroups / groups[] 附加组，保留 flags 禁用位 */
+#define DB_RECORD_SIZE_V4   144
+#define DB_MAC_OFFSET_V4    112
+#define DB_GROUP_SIZE        68
+#define DB_GROUP_MAC_OFFSET  36
+
+/* v3 旧记录（只读迁移用） */
+#define DB_RECORD_SIZE_V3   132
+#define DB_MAC_OFFSET_V3    100
 
 #define PASSWORD_MIN    8
 #define HASH_ITERATIONS 12000
@@ -38,12 +55,28 @@
 struct db_header {
     uint32_t magic;
     uint32_t version;
-    uint32_t count;
-    uint32_t reserved;
+    uint32_t count;          /* 账户数 */
+    uint32_t reserved;       /* v4: 分组数；v3: 0 */
     uint8_t  hmac[32];       /* HMAC-SHA256(USER.KEY, 前 16 字节) */
 };
 
 struct db_account {
+    uint16_t uid;
+    uint16_t gid;
+    uint8_t  username_len;
+    uint8_t  flags;          /* AUTH_ACCOUNT_* */
+    uint8_t  ngroups;        /* 附加组数量 */
+    uint8_t  reserved;
+    uint8_t  salt[16];
+    uint8_t  verifier[32];
+    char     username[AUTH_NAME_MAX + 1];
+    uint32_t fail_count;
+    uint32_t lock_until;
+    uint16_t groups[AUTH_GROUPS_MAX];
+    uint8_t  mac[32];        /* HMAC-SHA256(USER.KEY, 前 112 字节) */
+};
+
+struct db_account_v3 {
     uint16_t uid;
     uint16_t gid;
     uint8_t  username_len;
@@ -58,15 +91,36 @@ struct db_account {
     uint8_t  mac[32];        /* HMAC-SHA256(USER.KEY, 前 100 字节) */
 };
 
+struct db_group {
+    uint16_t gid;
+    uint8_t  name_len;
+    uint8_t  reserved;
+    char     name[AUTH_NAME_MAX + 1];
+    uint8_t  mac[32];        /* HMAC-SHA256(USER.KEY, 前 36 字节) */
+};
+
+typedef char db_account_size_check[
+    sizeof(struct db_account) == DB_RECORD_SIZE_V4 ? 1 : -1];
+typedef char db_account_v3_size_check[
+    sizeof(struct db_account_v3) == DB_RECORD_SIZE_V3 ? 1 : -1];
+typedef char db_group_size_check[
+    sizeof(struct db_group) == DB_GROUP_SIZE ? 1 : -1];
+
 /* 账户表 + 两个索引：
  *   - accounts[] 始终按 uid 升序保存，uid 索引即数组下标（二分查找）；
  *   - name_index[] 保存按用户名排序的槽位号（二分查找用户名）。
+ * 分组表很小，直接线性查找，不要求按 gid 排序。
  */
 static struct db_account g_accounts[DB_MAX_ACCOUNTS];
 static uint16_t g_name_index[DB_MAX_ACCOUNTS];
 static uint32_t g_count;
+static struct db_group g_groups[DB_MAX_GROUPS];
+static uint32_t g_group_count;
 static int g_db_present;
 static int g_db_broken;
+static int g_upgraded;
+
+static int save_db(void);   /* 旧库迁移时在 load_db 中调用 */
 
 /* ---------- SHA-256 / HMAC / PBKDF2 ---------- */
 
@@ -299,7 +353,17 @@ static int load_or_create_key(uint8_t key[KEY_SIZE]) {
 
 static void account_mac(const struct db_account *acc, const uint8_t key[KEY_SIZE],
                         uint8_t out[32]) {
-    hmac_sha256(key, KEY_SIZE, (const uint8_t*)acc, DB_MAC_OFFSET, out);
+    hmac_sha256(key, KEY_SIZE, (const uint8_t*)acc, DB_MAC_OFFSET_V4, out);
+}
+
+static void account_mac_v3(const struct db_account_v3 *acc,
+                           const uint8_t key[KEY_SIZE], uint8_t out[32]) {
+    hmac_sha256(key, KEY_SIZE, (const uint8_t*)acc, DB_MAC_OFFSET_V3, out);
+}
+
+static void group_mac(const struct db_group *g, const uint8_t key[KEY_SIZE],
+                      uint8_t out[32]) {
+    hmac_sha256(key, KEY_SIZE, (const uint8_t*)g, DB_GROUP_MAC_OFFSET, out);
 }
 
 static void header_mac(const struct db_header *hdr, const uint8_t key[KEY_SIZE],
@@ -307,7 +371,7 @@ static void header_mac(const struct db_header *hdr, const uint8_t key[KEY_SIZE],
     hmac_sha256(key, KEY_SIZE, (const uint8_t*)hdr, DB_HMAC_OFFSET, out);
 }
 
-/* ---------- 索引 ---------- */
+/* ---------- 索引与分组辅助 ---------- */
 
 static int username_cmp(const char *a, const char *b) {
     return strcmp(a, b);
@@ -355,13 +419,98 @@ static int find_by_name(const char *name) {
     return -1;
 }
 
+static int find_group_by_gid(uint16_t gid) {
+    for (uint32_t i = 0; i < g_group_count; i++)
+        if (g_groups[i].gid == gid) return (int)i;
+    return -1;
+}
+
+static int find_group_by_name(const char *name) {
+    for (uint32_t i = 0; i < g_group_count; i++)
+        if (strcmp(g_groups[i].name, name) == 0) return (int)i;
+    return -1;
+}
+
+static int account_in_group(const struct db_account *acc, uint16_t gid) {
+    for (uint32_t i = 0; i < acc->ngroups && i < AUTH_GROUPS_MAX; i++)
+        if (acc->groups[i] == gid) return 1;
+    return 0;
+}
+
+static int account_groups_add(struct db_account *acc, uint16_t gid) {
+    if (account_in_group(acc, gid)) return 0;
+    if (acc->ngroups >= AUTH_GROUPS_MAX) return -1;
+    acc->groups[acc->ngroups++] = gid;
+    return 0;
+}
+
+static void account_groups_remove(struct db_account *acc, uint16_t gid) {
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < acc->ngroups && i < AUTH_GROUPS_MAX; i++) {
+        if (acc->groups[i] != gid) acc->groups[out++] = acc->groups[i];
+    }
+    for (uint32_t i = out; i < acc->ngroups && i < AUTH_GROUPS_MAX; i++)
+        acc->groups[i] = 0;
+    acc->ngroups = (uint8_t)out;
+}
+
+static int account_is_admin(const struct db_account *acc) {
+    return acc && (acc->gid == AUTH_GID_ADMIN ||
+                   account_in_group(acc, AUTH_GID_ADMIN));
+}
+
+static int count_enabled_admins(void) {
+    int n = 0;
+    for (uint32_t i = 0; i < g_count; i++) {
+        if (!(g_accounts[i].flags & AUTH_ACCOUNT_DISABLED) &&
+            account_is_admin(&g_accounts[i]))
+            n++;
+    }
+    return n;
+}
+
+static int valid_name(const char *name, uint32_t len) {
+    if (len == 0 || len > AUTH_NAME_MAX) return 0;
+    for (uint32_t i = 0; i < len; i++) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+/* 确保内置 admin 分组存在（GID=1）。 */
+static void ensure_admin_group(void) {
+    if (find_group_by_gid(AUTH_GID_ADMIN) >= 0) return;
+    if (g_group_count >= DB_MAX_GROUPS) return;
+    if (find_group_by_name(AUTH_GROUP_ADMIN_NAME) >= 0) return;
+    struct db_group *g = &g_groups[g_group_count++];
+    memset(g, 0, sizeof(*g));
+    g->gid = AUTH_GID_ADMIN;
+    g->name_len = (uint8_t)strlen(AUTH_GROUP_ADMIN_NAME);
+    memcpy(g->name, AUTH_GROUP_ADMIN_NAME, g->name_len + 1);
+}
+
 /* ---------- 账户库 ---------- */
+
+/* 校验固定长度用户名字段的填充字节必须为 0。 */
+static int username_field_ok(const char *name, uint8_t len) {
+    if (len == 0 || len > AUTH_NAME_MAX) return 0;
+    if (name[len] != '\0') return 0;
+    if (!valid_name(name, len)) return 0;
+    for (uint32_t j = (uint32_t)len + 1; j < AUTH_NAME_MAX + 1; j++)
+        if (name[j] != '\0') return 0;
+    return 1;
+}
 
 /* 返回：0 成功（g_count 可能为 0），-1 损坏/不可用，1 尚未创建。 */
 static int load_db(void) {
     g_count = 0;
+    g_group_count = 0;
     g_db_present = 0;
     g_db_broken = 0;
+    g_upgraded = 0;
 
     int fd = fs_open(CREDENTIAL_PATH, FS_O_RDONLY);
     if (fd == ENOENT) return 1;
@@ -376,9 +525,34 @@ static int load_db(void) {
 
     struct db_header hdr;
     if (read_full_file(fd, &hdr, sizeof(hdr)) < 0 ||
-        hdr.magic != DB_MAGIC || hdr.version != DB_VERSION ||
-        hdr.reserved != 0 || hdr.count > DB_MAX_ACCOUNTS ||
-        st.size != DB_HEADER_SIZE + hdr.count * DB_RECORD_SIZE) {
+        hdr.magic != DB_MAGIC ||
+        (hdr.version != DB_VERSION && hdr.version != DB_VERSION_V3) ||
+        hdr.count > DB_MAX_ACCOUNTS) {
+        fs_close(fd);
+        g_db_broken = 1;
+        return -1;
+    }
+    int is_v4 = (hdr.version == DB_VERSION);
+    uint32_t expected;
+    if (is_v4) {
+        if (hdr.reserved > DB_MAX_GROUPS) {
+            fs_close(fd);
+            g_db_broken = 1;
+            return -1;
+        }
+        expected = DB_HEADER_SIZE +
+                   hdr.count * (uint32_t)DB_RECORD_SIZE_V4 +
+                   hdr.reserved * (uint32_t)DB_GROUP_SIZE;
+    } else {
+        if (hdr.reserved != 0) {
+            fs_close(fd);
+            g_db_broken = 1;
+            return -1;
+        }
+        expected = DB_HEADER_SIZE +
+                   hdr.count * (uint32_t)DB_RECORD_SIZE_V3;
+    }
+    if (st.size != expected) {
         fs_close(fd);
         g_db_broken = 1;
         return -1;
@@ -400,83 +574,142 @@ static int load_db(void) {
         return -1;
     }
 
-    for (uint32_t i = 0; i < hdr.count; i++) {
-        struct db_account acc;
-        if (read_full_file(fd, &acc, sizeof(acc)) < 0) {
-            wipe(key, sizeof(key));
-            fs_close(fd);
-            g_db_broken = 1;
-            g_count = 0;
-            return -1;
+    uint32_t nread = 0;
+    if (!is_v4) {
+        /* v3 旧库：逐条校验后转换为内存中的 v4 记录。 */
+        for (uint32_t i = 0; i < hdr.count; i++) {
+            struct db_account_v3 old;
+            if (read_full_file(fd, &old, sizeof(old)) < 0) goto corrupt;
+            account_mac_v3(&old, key, mac);
+            if (!ct_equal(mac, old.mac, 32) ||
+                old.reserved != 0 ||
+                (old.flags & ~AUTH_ACCOUNT_DISABLED) != 0 ||
+                !username_field_ok(old.username, old.username_len) ||
+                old.fail_count > MAX_FAIL_COUNT ||
+                (i > 0 && old.uid <= g_accounts[i - 1].uid))
+                goto corrupt;
+            for (uint32_t k = 0; k < nread; k++) {
+                if (strcmp(g_accounts[k].username, old.username) == 0)
+                    goto corrupt;
+            }
+            struct db_account acc;
+            memset(&acc, 0, sizeof(acc));
+            acc.uid = old.uid;
+            acc.gid = old.gid;
+            acc.username_len = old.username_len;
+            acc.flags = old.flags;
+            acc.ngroups = 0;
+            memcpy(acc.salt, old.salt, sizeof(acc.salt));
+            memcpy(acc.verifier, old.verifier, sizeof(acc.verifier));
+            memcpy(acc.username, old.username, sizeof(acc.username));
+            acc.fail_count = old.fail_count;
+            acc.lock_until = old.lock_until;
+            g_accounts[g_count++] = acc;
+            nread++;
+            rebuild_name_index();
         }
-        account_mac(&acc, key, mac);
-        if (!ct_equal(mac, acc.mac, 32) ||
-            acc.username_len == 0 || acc.username_len > AUTH_NAME_MAX ||
-            acc.username[acc.username_len] != '\0' ||
-            acc.fail_count > MAX_FAIL_COUNT ||
-            (i > 0 && acc.uid <= g_accounts[i - 1].uid)) {
-            /* 记录被篡改或未按 uid 排序：整体拒绝，绝不重建。 */
-            wipe(key, sizeof(key));
-            fs_close(fd);
-            g_db_broken = 1;
-            g_count = 0;
-            return -1;
+    } else {
+        for (uint32_t i = 0; i < hdr.count; i++) {
+            struct db_account acc;
+            if (read_full_file(fd, &acc, sizeof(acc)) < 0) goto corrupt;
+            account_mac(&acc, key, mac);
+            if (!ct_equal(mac, acc.mac, 32) ||
+                acc.reserved != 0 ||
+                (acc.flags & ~AUTH_ACCOUNT_DISABLED) != 0 ||
+                acc.ngroups > AUTH_GROUPS_MAX ||
+                !username_field_ok(acc.username, acc.username_len) ||
+                acc.fail_count > MAX_FAIL_COUNT ||
+                (i > 0 && acc.uid <= g_accounts[i - 1].uid))
+                goto corrupt;
+            for (uint32_t k = 0; k < nread; k++) {
+                if (strcmp(g_accounts[k].username, acc.username) == 0)
+                    goto corrupt;
+            }
+            g_accounts[g_count++] = acc;
+            nread++;
+            rebuild_name_index();
         }
-        for (uint32_t j = acc.username_len + 1;
-             j < sizeof(acc.username); j++) {
-            if (acc.username[j] != '\0') {
-                wipe(key, sizeof(key));
-                fs_close(fd);
-                g_db_broken = 1;
-                g_count = 0;
-                return -1;
+        for (uint32_t j = 0; j < hdr.reserved; j++) {
+            struct db_group g;
+            if (read_full_file(fd, &g, sizeof(g)) < 0) goto corrupt;
+            group_mac(&g, key, mac);
+            if (!ct_equal(mac, g.mac, 32) || g.reserved != 0 ||
+                !username_field_ok(g.name, g.name_len))
+                goto corrupt;
+            if ((strcmp(g.name, AUTH_GROUP_ADMIN_NAME) == 0) !=
+                (g.gid == AUTH_GID_ADMIN))
+                goto corrupt;
+            if (find_group_by_gid(g.gid) >= 0 ||
+                find_group_by_name(g.name) >= 0)
+                goto corrupt;
+            g_groups[g_group_count++] = g;
+        }
+        /* 账户的附加组必须指向已存在的分组，且不能重复。 */
+        for (uint32_t i = 0; i < g_count; i++) {
+            struct db_account *acc = &g_accounts[i];
+            for (uint32_t a = 0; a < acc->ngroups; a++) {
+                uint16_t gid = acc->groups[a];
+                if (find_group_by_gid(gid) < 0) goto corrupt;
+                for (uint32_t b = a + 1; b < acc->ngroups; b++)
+                    if (acc->groups[b] == gid) goto corrupt;
             }
         }
-        if (find_by_name(acc.username) >= 0) {
-            wipe(key, sizeof(key));
-            fs_close(fd);
-            g_db_broken = 1;
-            g_count = 0;
-            return -1;
-        }
-        g_accounts[g_count] = acc;
-        /* find_by_name 依赖索引，逐条加入时临时线性检查。 */
-        for (uint32_t k = 0; k < g_count; k++) {
-            if (strcmp(g_accounts[k].username, acc.username) == 0) {
-                wipe(key, sizeof(key));
-                fs_close(fd);
-                g_db_broken = 1;
-                g_count = 0;
-                return -1;
-            }
-        }
-        g_count++;
-        rebuild_name_index();
+        ensure_admin_group();
     }
+
+    if (!is_v4) {
+        /* 旧库迁移：内置 admin 组，并把首个账户（uid 最小/最早创建）
+         * 设为管理员，保证升级后仍有可管理账户的用户。 */
+        ensure_admin_group();
+        if (g_count > 0) {
+            if (account_groups_add(&g_accounts[0], AUTH_GID_ADMIN) == 0)
+                g_upgraded = 1;
+        }
+        g_upgraded = 1;
+    }
+
     fs_close(fd);
     wipe(key, sizeof(key));
     g_db_present = 1;
+
+    if (g_upgraded) {
+        if (save_db() < 0)
+            dprintf(2, "auth: warning: failed to upgrade account db to v4\n");
+    }
     return 0;
+
+corrupt:
+    wipe(key, sizeof(key));
+    fs_close(fd);
+    g_db_broken = 1;
+    g_count = 0;
+    g_group_count = 0;
+    return -1;
 }
 
 static int save_db(void) {
     uint8_t key[KEY_SIZE];
-    if (g_count > 0) {
+    if (g_count > 0 || g_group_count > 0) {
         if (load_or_create_key(key) < 0) return -1;
     } else if (load_key(key) < 0) {
         if (create_key() < 0) return -1;
         if (load_key(key) < 0) return -1;
     }
 
+    if (find_group_by_gid(AUTH_GID_ADMIN) < 0) ensure_admin_group();
+
     struct db_header hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = DB_MAGIC;
     hdr.version = DB_VERSION;
     hdr.count = g_count;
+    hdr.reserved = g_group_count;
     header_mac(&hdr, key, hdr.hmac);
 
     for (uint32_t i = 0; i < g_count; i++)
         account_mac(&g_accounts[i], key, g_accounts[i].mac);
+    for (uint32_t i = 0; i < g_group_count; i++)
+        group_mac(&g_groups[i], key, g_groups[i].mac);
 
     int fd = fs_open(CREDENTIAL_PATH, FS_O_WRONLY | FS_O_CREAT | FS_O_TRUNC);
     if (fd < 0) { wipe(key, sizeof(key)); return -1; }
@@ -485,6 +718,10 @@ static int save_db(void) {
     if (write_full_file(fd, &hdr, sizeof(hdr)) < 0) rc = -1;
     for (uint32_t i = 0; rc == 0 && i < g_count; i++) {
         if (write_full_file(fd, &g_accounts[i], sizeof(g_accounts[i])) < 0)
+            rc = -1;
+    }
+    for (uint32_t i = 0; rc == 0 && i < g_group_count; i++) {
+        if (write_full_file(fd, &g_groups[i], sizeof(g_groups[i])) < 0)
             rc = -1;
     }
     fs_close(fd);
@@ -505,17 +742,6 @@ static int bounded_len(const char *s, uint32_t max) {
         if (s[i] == '\0') return (int)i;
     }
     return -1;
-}
-
-static int valid_username(const char *name, uint32_t len) {
-    if (len == 0 || len > AUTH_NAME_MAX) return 0;
-    for (uint32_t i = 0; i < len; i++) {
-        char c = name[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
-            return 0;
-    }
-    return 1;
 }
 
 static int64_t days_from_civil(int y, int m, int d) {
@@ -592,26 +818,96 @@ static int ensure_user_profile(const char *username, uint16_t uid,
     return 0;
 }
 
-/* 创建账户：仅当账户库为空（首次启动）或请求者是 root 时允许。 */
+/* ---------- 请求者身份与权限 ---------- */
+
+static int requester_euid(const struct auth_request *req, uint16_t *out) {
+    struct proc_info info;
+    memset(&info, 0, sizeof(info));
+    if (proc_query(req->pid, &info) < 0) return -1;
+    if (out) *out = info.euid;
+    return 0;
+}
+
+/* 管理员 = 内核 euid 0，或属于内置 admin 组（且未被禁用）的账户。 */
+static int requester_is_admin(const struct auth_request *req,
+                              uint16_t *out_euid) {
+    uint16_t euid = 0xFFFF;
+    if (requester_euid(req, &euid) < 0) return 0;
+    if (out_euid) *out_euid = euid;
+    if (euid == 0) return 1;
+    int idx = find_by_uid(euid);
+    if (idx < 0) return 0;
+    struct db_account *acc = &g_accounts[idx];
+    if (acc->flags & AUTH_ACCOUNT_DISABLED) return 0;
+    return account_is_admin(acc);
+}
+
+static void reply_init(struct auth_reply *rep) {
+    memset(rep, 0, sizeof(*rep));
+    rep->magic = AUTH_REP_MAGIC;
+    rep->token_handle = -1;
+}
+
+static void fill_account_info(struct auth_account_info *out,
+                              const struct db_account *acc, uint32_t now) {
+    memset(out, 0, sizeof(*out));
+    out->uid = acc->uid;
+    out->gid = acc->gid;
+    out->flags = acc->flags;
+    out->ngroups = acc->ngroups;
+    out->fail_count = acc->fail_count;
+    if (now && acc->lock_until > now)
+        out->lock_seconds = acc->lock_until - now;
+    uint32_t n = acc->username_len;
+    if (n > AUTH_NAME_MAX) n = AUTH_NAME_MAX;
+    memcpy(out->username, acc->username, n);
+    out->username[n] = '\0';
+    for (uint32_t i = 0; i < acc->ngroups && i < AUTH_GROUPS_MAX; i++)
+        out->groups[i] = acc->groups[i];
+}
+
+static uint16_t group_member_count(uint16_t gid) {
+    uint16_t n = 0;
+    for (uint32_t i = 0; i < g_count; i++)
+        if (account_in_group(&g_accounts[i], gid)) n++;
+    return n;
+}
+
+static int valid_new_password(const char *pw) {
+    int len = bounded_len(pw, AUTH_PASS_MAX);
+    return len >= PASSWORD_MIN;
+}
+
+static int set_account_password(struct db_account *acc, const char *pw) {
+    uint8_t salt[16];
+    uint8_t verifier[32];
+    if (secure_random(salt, sizeof(salt)) < 0) return -1;
+    pbkdf2_sha256(pw, salt, verifier);
+    memcpy(acc->salt, salt, sizeof(acc->salt));
+    memcpy(acc->verifier, verifier, sizeof(acc->verifier));
+    wipe(salt, sizeof(salt));
+    wipe(verifier, sizeof(verifier));
+    return 0;
+}
+
+/* ---------- 账户操作实现 ---------- */
+
+/* 创建账户：空账户库（首次启动）或管理员可创建。 */
 static uint32_t handle_create(const struct auth_request *req,
                               struct auth_reply *rep) {
     if (g_db_broken) return AUTH_ST_ERROR;
     int name_len = bounded_len(req->username, AUTH_NAME_MAX);
     int pass_len = bounded_len(req->password, AUTH_PASS_MAX);
     if (name_len < 0 || pass_len < 0) return AUTH_ST_ERROR;
-    if (!valid_username(req->username, (uint32_t)name_len))
-        return AUTH_ST_ERROR;
-    if (pass_len < PASSWORD_MIN) return AUTH_ST_ERROR;
+    if (!valid_name(req->username, (uint32_t)name_len))
+        return AUTH_ST_INVALID;
+    if (pass_len < PASSWORD_MIN) return AUTH_ST_INVALID;
     if (find_by_name(req->username) >= 0) return AUTH_ST_EXISTS;
 
     if (g_count > 0) {
-        struct proc_info info;
-        memset(&info, 0, sizeof(info));
-        if (proc_query(req->pid, &info) < 0 || info.euid != 0)
-            return AUTH_ST_ERROR;
+        if (!requester_is_admin(req, NULL)) return AUTH_ST_DENIED;
     }
-
-    if (g_count >= DB_MAX_ACCOUNTS) return AUTH_ST_ERROR;
+    if (g_count >= DB_MAX_ACCOUNTS) return AUTH_ST_LIMIT;
 
     uint16_t uid = FIRST_UID;
     if (g_count > 0) {
@@ -620,15 +916,16 @@ static uint32_t handle_create(const struct auth_request *req,
         uid = (uint16_t)next;
     }
 
+    ensure_admin_group();
+
     struct db_account *acc = &g_accounts[g_count];
     memset(acc, 0, sizeof(*acc));
     acc->uid = uid;
     acc->gid = uid;
     acc->username_len = (uint8_t)strlen(req->username);
     memcpy(acc->username, req->username, acc->username_len + 1);
-    if (secure_random(acc->salt, sizeof(acc->salt)) < 0)
-        return AUTH_ST_ERROR;
-    pbkdf2_sha256(req->password, acc->salt, acc->verifier);
+    if (set_account_password(acc, req->password) < 0) return AUTH_ST_ERROR;
+    if (g_count == 0) account_groups_add(acc, AUTH_GID_ADMIN);
 
     g_count++;
     rebuild_name_index();
@@ -643,17 +940,23 @@ static uint32_t handle_create(const struct auth_request *req,
 
     rep->uid = acc->uid;
     rep->gid = acc->gid;
+    rep->flags = acc->flags;
     return AUTH_ST_OK;
 }
 
 static uint32_t handle_check(const struct auth_request *req,
                              struct auth_reply *rep) {
     if (g_db_broken) return AUTH_ST_ERROR;
+    if (bounded_len(req->username, AUTH_NAME_MAX) < 0 ||
+        bounded_len(req->password, AUTH_PASS_MAX) < 0)
+        return AUTH_ST_ERROR;
 
     int idx = find_by_name(req->username);
     if (idx < 0) return AUTH_ST_FAIL;
 
     struct db_account *acc = &g_accounts[idx];
+    if (acc->flags & AUTH_ACCOUNT_DISABLED) return AUTH_ST_DISABLED;
+
     uint32_t now = now_seconds();
     if (now && acc->lock_until && acc->lock_until > now) {
         rep->fail_count = acc->fail_count;
@@ -680,9 +983,19 @@ static uint32_t handle_check(const struct auth_request *req,
             dprintf(2, "auth: warning: profile setup failed for %s\n",
                     acc->username);
 
-        /* 令牌由内核对象承载；AUTH 只把它授予请求进程（LOGON）。 */
-        uint16_t groups[1] = { acc->gid };
-        int th = sys_auth_issue(acc->uid, acc->gid, groups, 1);
+        /* 令牌由内核对象承载；AUTH 只把它授予请求进程（LOGON）。
+         * 令牌包含主 GID 与账户的全部附加组（最多 8 个）。 */
+        uint16_t groups[8];
+        uint32_t ng = 0;
+        groups[ng++] = acc->gid;
+        for (uint32_t i = 0; i < acc->ngroups && ng < 8; i++) {
+            uint16_t gid = acc->groups[i];
+            int dup = 0;
+            for (uint32_t k = 0; k < ng; k++)
+                if (groups[k] == gid) dup = 1;
+            if (!dup) groups[ng++] = gid;
+        }
+        int th = sys_auth_issue(acc->uid, acc->gid, groups, ng);
         if (th < 0) return AUTH_ST_ERROR;
         int target_h = sys_token_grant(th, req->pid);
         sys_token_close(th);
@@ -690,6 +1003,7 @@ static uint32_t handle_check(const struct auth_request *req,
 
         rep->uid = acc->uid;
         rep->gid = acc->gid;
+        rep->flags = acc->flags;
         rep->token_handle = target_h;
         return AUTH_ST_OK;
     }
@@ -710,11 +1024,289 @@ static uint32_t handle_check(const struct auth_request *req,
     return AUTH_ST_FAIL;
 }
 
+/* 修改自己的密码：需要旧密码（root 除外）。 */
+static uint32_t handle_chpass(const struct auth_request *req,
+                              struct auth_reply *rep) {
+    if (g_db_broken) return AUTH_ST_ERROR;
+    uint16_t euid = 0xFFFF;
+    if (requester_euid(req, &euid) < 0) return AUTH_ST_ERROR;
+
+    int idx;
+    if (req->username[0]) {
+        if (bounded_len(req->username, AUTH_NAME_MAX) < 0)
+            return AUTH_ST_INVALID;
+        idx = find_by_name(req->username);
+        if (idx < 0) return AUTH_ST_NOTFOUND;
+        if (euid != 0 && g_accounts[idx].uid != euid) return AUTH_ST_DENIED;
+    } else {
+        idx = find_by_uid(euid);
+        if (idx < 0) return AUTH_ST_NOTFOUND;
+    }
+    struct db_account *acc = &g_accounts[idx];
+    if (acc->flags & AUTH_ACCOUNT_DISABLED) return AUTH_ST_DENIED;
+    if (!valid_new_password(req->new_password)) return AUTH_ST_INVALID;
+
+    if (euid != 0) {
+        if (bounded_len(req->password, AUTH_PASS_MAX) < 0)
+            return AUTH_ST_INVALID;
+        uint8_t candidate[32];
+        pbkdf2_sha256(req->password, acc->salt, candidate);
+        int ok = ct_equal(candidate, acc->verifier, 32);
+        wipe(candidate, sizeof(candidate));
+        if (!ok) return AUTH_ST_WRONGPASS;
+    }
+
+    if (set_account_password(acc, req->new_password) < 0)
+        return AUTH_ST_ERROR;
+    acc->fail_count = 0;
+    acc->lock_until = 0;
+    if (save_db() < 0) return AUTH_ST_ERROR;
+    rep->uid = acc->uid;
+    rep->gid = acc->gid;
+    rep->flags = acc->flags;
+    return AUTH_ST_OK;
+}
+
+/* 管理员重置密码：无需旧密码，同时清除锁定状态。 */
+static uint32_t handle_reset(const struct auth_request *req,
+                             struct auth_reply *rep) {
+    if (g_db_broken) return AUTH_ST_ERROR;
+    if (!requester_is_admin(req, NULL)) return AUTH_ST_DENIED;
+    if (bounded_len(req->username, AUTH_NAME_MAX) < 0) return AUTH_ST_INVALID;
+    int idx = find_by_name(req->username);
+    if (idx < 0) return AUTH_ST_NOTFOUND;
+    if (!valid_new_password(req->new_password)) return AUTH_ST_INVALID;
+
+    struct db_account *acc = &g_accounts[idx];
+    if (set_account_password(acc, req->new_password) < 0)
+        return AUTH_ST_ERROR;
+    acc->fail_count = 0;
+    acc->lock_until = 0;
+    if (save_db() < 0) return AUTH_ST_ERROR;
+    rep->uid = acc->uid;
+    rep->gid = acc->gid;
+    rep->flags = acc->flags;
+    return AUTH_ST_OK;
+}
+
+static uint32_t handle_delete(const struct auth_request *req,
+                              struct auth_reply *rep) {
+    (void)rep;
+    if (g_db_broken) return AUTH_ST_ERROR;
+    uint16_t euid = 0xFFFF;
+    if (!requester_is_admin(req, &euid)) return AUTH_ST_DENIED;
+    if (bounded_len(req->username, AUTH_NAME_MAX) < 0) return AUTH_ST_INVALID;
+    int idx = find_by_name(req->username);
+    if (idx < 0) return AUTH_ST_NOTFOUND;
+
+    struct db_account *acc = &g_accounts[idx];
+    if (g_count <= 1) return AUTH_ST_INUSE;
+    if (euid != 0 && acc->uid == euid) return AUTH_ST_INUSE;
+    if (!(acc->flags & AUTH_ACCOUNT_DISABLED) && account_is_admin(acc) &&
+        count_enabled_admins() <= 1)
+        return AUTH_ST_INUSE;
+
+    for (uint32_t i = (uint32_t)idx; i + 1 < g_count; i++)
+        g_accounts[i] = g_accounts[i + 1];
+    g_count--;
+    memset(&g_accounts[g_count], 0, sizeof(g_accounts[g_count]));
+    rebuild_name_index();
+    if (save_db() < 0) return AUTH_ST_ERROR;
+    return AUTH_ST_OK;
+}
+
+static uint32_t handle_set_disabled(const struct auth_request *req,
+                                    struct auth_reply *rep, int disable) {
+    if (g_db_broken) return AUTH_ST_ERROR;
+    uint16_t euid = 0xFFFF;
+    if (!requester_is_admin(req, &euid)) return AUTH_ST_DENIED;
+    if (bounded_len(req->username, AUTH_NAME_MAX) < 0) return AUTH_ST_INVALID;
+    int idx = find_by_name(req->username);
+    if (idx < 0) return AUTH_ST_NOTFOUND;
+
+    struct db_account *acc = &g_accounts[idx];
+    if (disable) {
+        if (euid != 0 && acc->uid == euid) return AUTH_ST_INUSE;
+        if (!(acc->flags & AUTH_ACCOUNT_DISABLED) && account_is_admin(acc) &&
+            count_enabled_admins() <= 1)
+            return AUTH_ST_INUSE;
+        acc->flags |= AUTH_ACCOUNT_DISABLED;
+    } else {
+        acc->flags &= (uint8_t)~AUTH_ACCOUNT_DISABLED;
+    }
+    if (save_db() < 0) return AUTH_ST_ERROR;
+    rep->uid = acc->uid;
+    rep->gid = acc->gid;
+    rep->flags = acc->flags;
+    return AUTH_ST_OK;
+}
+
+static uint32_t handle_unlock(const struct auth_request *req,
+                              struct auth_reply *rep) {
+    if (g_db_broken) return AUTH_ST_ERROR;
+    if (!requester_is_admin(req, NULL)) return AUTH_ST_DENIED;
+    if (bounded_len(req->username, AUTH_NAME_MAX) < 0) return AUTH_ST_INVALID;
+    int idx = find_by_name(req->username);
+    if (idx < 0) return AUTH_ST_NOTFOUND;
+
+    struct db_account *acc = &g_accounts[idx];
+    acc->fail_count = 0;
+    acc->lock_until = 0;
+    if (save_db() < 0) return AUTH_ST_ERROR;
+    rep->uid = acc->uid;
+    rep->gid = acc->gid;
+    rep->flags = acc->flags;
+    return AUTH_ST_OK;
+}
+
+/* 查询：管理员得到全部账户；普通用户只得到自己的账户；分组表只读可见。 */
+static uint32_t handle_list(const struct auth_request *req,
+                            struct auth_reply *rep) {
+    if (g_db_broken) return AUTH_ST_ERROR;
+    uint16_t euid = 0xFFFF;
+    int admin = requester_is_admin(req, &euid);
+    rep->is_admin = admin ? 1 : 0;
+    uint32_t now = now_seconds();
+
+    rep->count = 0;
+    if (admin) {
+        for (uint32_t i = 0; i < g_count && rep->count < AUTH_ACCOUNT_MAX; i++)
+            fill_account_info(&rep->accounts[rep->count++], &g_accounts[i], now);
+    } else {
+        int idx = find_by_uid(euid);
+        if (idx >= 0)
+            fill_account_info(&rep->accounts[rep->count++], &g_accounts[idx],
+                              now);
+    }
+
+    rep->group_count = 0;
+    for (uint32_t i = 0;
+         i < g_group_count && rep->group_count < AUTH_GROUP_MAX; i++) {
+        struct auth_group_info *gi = &rep->groups[rep->group_count++];
+        memset(gi, 0, sizeof(*gi));
+        gi->gid = g_groups[i].gid;
+        gi->member_count = group_member_count(g_groups[i].gid);
+        uint32_t n = g_groups[i].name_len;
+        if (n > AUTH_NAME_MAX) n = AUTH_NAME_MAX;
+        memcpy(gi->name, g_groups[i].name, n);
+        gi->name[n] = '\0';
+    }
+    return AUTH_ST_OK;
+}
+
+/* ---------- 分组管理 ---------- */
+
+static uint32_t alloc_gid(uint16_t *out) {
+    for (uint32_t gid = AUTH_GID_FIRST; gid <= 0xFFFEu; gid++) {
+        if (find_group_by_gid((uint16_t)gid) < 0) {
+            *out = (uint16_t)gid;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t handle_group_create(const struct auth_request *req,
+                                    struct auth_reply *rep) {
+    (void)rep;
+    if (g_db_broken) return AUTH_ST_ERROR;
+    if (!requester_is_admin(req, NULL)) return AUTH_ST_DENIED;
+    int len = bounded_len(req->group, AUTH_NAME_MAX);
+    if (len <= 0) return AUTH_ST_INVALID;
+    if (!valid_name(req->group, (uint32_t)len)) return AUTH_ST_INVALID;
+    if (find_group_by_name(req->group) >= 0) return AUTH_ST_EXISTS;
+    if (g_group_count >= DB_MAX_GROUPS) return AUTH_ST_LIMIT;
+
+    uint16_t gid;
+    if (!alloc_gid(&gid)) return AUTH_ST_LIMIT;
+
+    struct db_group *g = &g_groups[g_group_count];
+    memset(g, 0, sizeof(*g));
+    g->gid = gid;
+    g->name_len = (uint8_t)len;
+    memcpy(g->name, req->group, (size_t)len + 1);
+    g_group_count++;
+    if (save_db() < 0) {
+        g_group_count--;
+        return AUTH_ST_ERROR;
+    }
+    return AUTH_ST_OK;
+}
+
+static uint32_t handle_group_delete(const struct auth_request *req,
+                                    struct auth_reply *rep) {
+    (void)rep;
+    if (g_db_broken) return AUTH_ST_ERROR;
+    if (!requester_is_admin(req, NULL)) return AUTH_ST_DENIED;
+    int len = bounded_len(req->group, AUTH_NAME_MAX);
+    if (len <= 0) return AUTH_ST_INVALID;
+    int gidx = find_group_by_name(req->group);
+    if (gidx < 0) return AUTH_ST_NOTFOUND;
+    uint16_t gid = g_groups[gidx].gid;
+    if (gid == AUTH_GID_ADMIN) return AUTH_ST_INUSE;
+
+    for (uint32_t i = 0; i < g_count; i++)
+        account_groups_remove(&g_accounts[i], gid);
+    for (uint32_t i = (uint32_t)gidx; i + 1 < g_group_count; i++)
+        g_groups[i] = g_groups[i + 1];
+    g_group_count--;
+    memset(&g_groups[g_group_count], 0, sizeof(g_groups[g_group_count]));
+    if (save_db() < 0) return AUTH_ST_ERROR;
+    return AUTH_ST_OK;
+}
+
+static uint32_t handle_group_add(const struct auth_request *req,
+                                 struct auth_reply *rep) {
+    (void)rep;
+    if (g_db_broken) return AUTH_ST_ERROR;
+    if (!requester_is_admin(req, NULL)) return AUTH_ST_DENIED;
+    if (bounded_len(req->username, AUTH_NAME_MAX) < 0 ||
+        bounded_len(req->group, AUTH_NAME_MAX) < 0)
+        return AUTH_ST_INVALID;
+    int aidx = find_by_name(req->username);
+    if (aidx < 0) return AUTH_ST_NOTFOUND;
+    int gidx = find_group_by_name(req->group);
+    if (gidx < 0) return AUTH_ST_NOTFOUND;
+
+    struct db_account *acc = &g_accounts[aidx];
+    uint16_t gid = g_groups[gidx].gid;
+    if (account_in_group(acc, gid)) return AUTH_ST_OK;  /* 幂等 */
+    if (account_groups_add(acc, gid) < 0) return AUTH_ST_LIMIT;
+    if (save_db() < 0) {
+        account_groups_remove(acc, gid);
+        return AUTH_ST_ERROR;
+    }
+    return AUTH_ST_OK;
+}
+
+static uint32_t handle_group_remove(const struct auth_request *req,
+                                    struct auth_reply *rep) {
+    (void)rep;
+    if (g_db_broken) return AUTH_ST_ERROR;
+    if (!requester_is_admin(req, NULL)) return AUTH_ST_DENIED;
+    if (bounded_len(req->username, AUTH_NAME_MAX) < 0 ||
+        bounded_len(req->group, AUTH_NAME_MAX) < 0)
+        return AUTH_ST_INVALID;
+    int aidx = find_by_name(req->username);
+    if (aidx < 0) return AUTH_ST_NOTFOUND;
+    int gidx = find_group_by_name(req->group);
+    if (gidx < 0) return AUTH_ST_NOTFOUND;
+
+    struct db_account *acc = &g_accounts[aidx];
+    uint16_t gid = g_groups[gidx].gid;
+    if (!account_in_group(acc, gid)) return AUTH_ST_NOTFOUND;
+    if (gid == AUTH_GID_ADMIN && account_is_admin(acc) &&
+        !(acc->flags & AUTH_ACCOUNT_DISABLED) && count_enabled_admins() <= 1)
+        return AUTH_ST_INUSE;
+    account_groups_remove(acc, gid);
+    if (save_db() < 0)
+        return AUTH_ST_ERROR;
+    return AUTH_ST_OK;
+}
+
 static void handle_request(const struct auth_request *req,
                            struct auth_reply *rep) {
-    memset(rep, 0, sizeof(*rep));
-    rep->magic = AUTH_REP_MAGIC;
-    rep->token_handle = -1;
+    reply_init(rep);
 
     if (req->magic != AUTH_REQ_MAGIC) {
         rep->status = AUTH_ST_ERROR;
@@ -733,10 +1325,55 @@ static void handle_request(const struct auth_request *req,
         case AUTH_OP_CREATE:
             rep->status = handle_create(req, rep);
             break;
+        case AUTH_OP_CHPASS:
+            rep->status = handle_chpass(req, rep);
+            break;
+        case AUTH_OP_RESET:
+            rep->status = handle_reset(req, rep);
+            break;
+        case AUTH_OP_DELETE:
+            rep->status = handle_delete(req, rep);
+            break;
+        case AUTH_OP_DISABLE:
+            rep->status = handle_set_disabled(req, rep, 1);
+            break;
+        case AUTH_OP_ENABLE:
+            rep->status = handle_set_disabled(req, rep, 0);
+            break;
+        case AUTH_OP_UNLOCK:
+            rep->status = handle_unlock(req, rep);
+            break;
+        case AUTH_OP_LIST:
+            rep->status = handle_list(req, rep);
+            break;
+        case AUTH_OP_GROUP_CREATE:
+            rep->status = handle_group_create(req, rep);
+            break;
+        case AUTH_OP_GROUP_DELETE:
+            rep->status = handle_group_delete(req, rep);
+            break;
+        case AUTH_OP_GROUP_ADD:
+            rep->status = handle_group_add(req, rep);
+            break;
+        case AUTH_OP_GROUP_REMOVE:
+            rep->status = handle_group_remove(req, rep);
+            break;
         default:
             rep->status = AUTH_ST_ERROR;
             break;
     }
+}
+
+static void serve_one(int req_handle, int rep_handle) {
+    if (pipe_avail(req_handle) < (int)sizeof(struct auth_request)) return;
+    struct auth_request req;
+    int n = pipe_read(req_handle, &req, (int)sizeof(req));
+    if (n != (int)sizeof(req)) return;
+
+    struct auth_reply rep;
+    handle_request(&req, &rep);
+    wipe(&req, sizeof(req));
+    pipe_write(rep_handle, &rep, sizeof(rep));
 }
 
 int main(int argc, char **argv) {
@@ -748,20 +1385,17 @@ int main(int argc, char **argv) {
         dprintf(2, "auth: account database is corrupted; refusing service\n");
 
     for (;;) {
-        struct auth_request req;
-        int n = pipe_read(AUTH_REQ_HANDLE, &req, sizeof(req));
-        if (n <= 0) {
-            /* 所有写端暂时关闭（登录窗口重启中）或句柄异常：
-             * 不要忙等，稍后重试。 */
-            sys_sleep_ms(50);
-            continue;
+        int any = 0;
+        if (pipe_avail(AUTH_REQ_HANDLE) >= (int)sizeof(struct auth_request)) {
+            serve_one(AUTH_REQ_HANDLE, AUTH_REP_HANDLE);
+            any = 1;
         }
-        if (n != (int)sizeof(req)) continue;
-
-        struct auth_reply rep;
-        handle_request(&req, &rep);
-        wipe(&req, sizeof(req));
-        pipe_write(AUTH_REP_HANDLE, &rep, sizeof(rep));
+        if (pipe_avail(AUTH_ADMIN_REQ_HANDLE) >=
+            (int)sizeof(struct auth_request)) {
+            serve_one(AUTH_ADMIN_REQ_HANDLE, AUTH_ADMIN_REP_HANDLE);
+            any = 1;
+        }
+        if (!any) sys_sleep_ms(5);
     }
     return 0;
 }
