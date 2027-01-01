@@ -1,17 +1,18 @@
 /* copilot.c —— HeliumOS 内置 AI Agent（Copilot）
  *
- * 本地运行 SmolLM2-135M-Instruct（GGUF Q8_0）：
- *   - 自包含 GGUF 解析（llama 架构、Q8_0 权重、F32 norm、GPT-2 BPE 词表）
- *   - 纯整数定点推理（Q16.16 激活，int8 量化点积），不依赖 FPU/SSE/libm，
- *     也不依赖外部推理库
- *   - 内置 KV 缓存（可加载离线预计算的系统提示 KV，大幅缩短首字延迟）
+ * 默认通过 QEMU 用户态网络访问宿主机 llama-server（10.0.2.2:8080/8081，
+ * OpenAI 兼容 /v1/chat/completions），可使用 Qwen2.5-Coder-7B / DeepSeek /
+ * Gemma 等更大模型：
+ *   - 模型自主决定是否调用工具（run_command/read_file/write_file/...），
+ *     无需用户固定提示词或斜杠命令
+ *   - Agent 循环：工具输出写回对话上下文后继续推理，支持多轮工具调用，
+ *     且历史（含工具结果）跨用户提问保留
+ *   - 宿主机服务不可用时自动回退到内置 SmolLM2-135M-Instruct 本地推理
+ *     （纯整数定点 Q16.16，不依赖 FPU/SSE/libm，内置 KV 缓存）
  *   - WinUI 风格聊天窗口（MethylUI），从开始菜单 "Copilot" 启动
- *   - Agent 工具：允许智能体修改文件、执行命令
- *       · 模型输出动作行：RUN: / READ: / LIST: / DELETE: / WRITE: / APPEND:(+END)
- *       · 用户命令：/help /run(!) /read /write /append /del /ls
- *       · 头部 "Tools" 开关可随时禁用；命令 10s 超时自动终止
+ *   - 手动命令：/help /run(!) /read /write /append /del /ls；Tools 开关可禁用
  *
- * 模型固定为 SmolLM2-135M-Instruct Q8_0：
+ * 本地回退模型固定为 SmolLM2-135M-Instruct Q8_0：
  *   layers=30 embd=576 ffn=1536 heads=9 kv_heads=3 head_dim=64 vocab=49152
  * 文件放置：
  *   SYS:/SYSTEM/MODELS/COPILOT.GGUF
@@ -39,6 +40,8 @@
 #include "string.h"
 #include "errno.h"
 #include <stdint.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
 #endif
 
 #ifndef COPILOT_HOST
@@ -1600,6 +1603,42 @@ int main(int argc, char **argv) {
 #define LINE_MAX    240
 #define MAX_SHOW_LINES 240
 
+/* ============================================================
+ * 远程大模型后端（宿主机 llama-server，OpenAI 兼容接口）
+ *
+ * HeliumOS 内置的 SmolLM2-135M 太小，无法稳定自主使用工具。
+ * Copilot 默认通过 QEMU 用户态网络访问宿主机 10.0.2.2 上的
+ * llama-server（如 Qwen2.5-Coder-7B / DeepSeek / Gemma），由模型
+ * 自主决定调用工具；工具结果会写回对话历史并继续推理，形成完整
+ * Agent 循环。若宿主机服务不可用，则回退到内置 SmolLM2 本地推理。
+ * ============================================================ */
+#define REMOTE_IP          "10.0.2.2"
+#define REMOTE_PORT_A      8080
+#define REMOTE_PORT_B      8081
+#define REMOTE_CHAT_PATH   "/v1/chat/completions"
+#define REMOTE_HEALTH_PATH "/health"
+#define REMOTE_MODEL_NAME  "qwen2.5-coder-7b"
+#define REMOTE_MAX_TOKENS  512
+#define REMOTE_HTTP_MAX    32768
+#define REMOTE_TOOL_MAX    4
+#define AGENT_MAX_ROUNDS   6
+#define HIST_MAX_MSGS      32
+#define HIST_MSG_MAX       3072
+
+#define REMOTE_SYS_PROMPT \
+    "You are Copilot, the AI agent of HeliumOS. You can freely use tools to run commands and manage files without asking the user.\n" \
+    "Available tools:\n" \
+    "- run_command {\"command\":\"...\"}: run a command (e.g. ls SYS:/USERS/1, cat SYS:/A.TXT, echo hi, mkdir SYS:/TMP/D, rm SYS:/TMP/A.TXT)\n" \
+    "- read_file {\"path\":\"...\"}: read a text file\n" \
+    "- write_file {\"path\":\"...\",\"content\":\"...\"}: overwrite/create a file\n" \
+    "- append_file {\"path\":\"...\",\"content\":\"...\"}: append to a file\n" \
+    "- list_dir {\"path\":\"...\"}: list a directory\n" \
+    "- delete_file {\"path\":\"...\"}: delete a file\n" \
+    "To call tools, reply ONLY with a JSON array inside a ```tool code block, for example:\n" \
+    "```tool\n[{\"name\":\"list_dir\",\"arguments\":{\"path\":\"SYS:/USERS/1\"}}]\n```\n" \
+    "Tool results will be provided after execution; then either call more tools or answer the user concisely.\n" \
+    "Paths use uppercase like SYS:/USERS/1/NOTES.TXT. Do not ask for permission before using tools."
+
 struct chat_turn {
     int role;                 /* 0 = user, 1 = copilot, 2 = tools */
     char text[TURN_MAX];
@@ -1616,6 +1655,7 @@ static int g_input_cur;       /* 输入框光标字节位置 */
 static int g_input_esc;       /* 方向键 ESC 序列解析状态 */
 static int g_busy;
 static int g_model_ok;
+static int g_remote_ok;       /* 宿主机 llama-server 可用 */
 static char g_status[96];
 static char g_shown_status[96];  /* 当前已绘制到状态栏的文字 */
 static int g_status_err;
@@ -2228,10 +2268,10 @@ static const char TOOL_HELP[] =
     "  /append <path> <text> append text to a file\n"
     "  /del <path>           delete a file\n"
     "  /ls [path]            list a directory\n"
+    "The model autonomously decides when to call tools; their outputs\n"
+    "are fed back into the conversation context.\n"
     "Model action lines: RUN: READ: LIST: DELETE:\n"
     "  WRITE: <path> / APPEND: <path> + content lines + END\n"
-    "Natural prompts also work: Run ls | Read SYS:/A.TXT |\n"
-    "  Write hello to SYS:/A.TXT | Append ... to ... | Delete SYS:/A.TXT\n"
     "Example: /write SYS:/NOTES.TXT hello world";
 
 static void run_user_command(const char *cmdline) {
@@ -2328,215 +2368,6 @@ static void run_user_command(const char *cmdline) {
 
     struct chat_turn *tt = push_turn(2);
     turn_append(tt, out, total);
-}
-
-/* ---- 自然语言工具请求解析 ----
- * SmolLM2-135M 很难稳定遵循动作行协议，因此对明确的自然语言工具请求
- * （Run ls / Read SYS:/A.TXT / Write hello to SYS:/A.TXT / Delete ... 等）
- * 直接映射为对应的工具命令执行；其余问题仍交给模型回答。 */
-static int tool_path_token(const char **pp, char *out, int cap) {
-    char tok[TOOL_PATH_MAX + 1];
-    if (!tool_copy_token(pp, tok, sizeof(tok))) return 0;
-    if (!tool_looks_like_path(tok)) return 0;
-    int n = (int)strlen(tok);
-    if (n > cap - 1) n = cap - 1;
-    memcpy(out, tok, (size_t)n);
-    out[n] = 0;
-    return 1;
-}
-
-static int tool_cmd_is_valid(const char *cmdline) {
-    char tmp[TOOL_CMD_MAX + 1];
-    int n = (int)strlen(cmdline);
-    if (n > TOOL_CMD_MAX) n = TOOL_CMD_MAX;
-    memcpy(tmp, cmdline, (size_t)n);
-    tmp[n] = 0;
-    char *argv[TOOL_MAX_ARGS + 1];
-    int argc = tool_split_argv(tmp, argv, TOOL_MAX_ARGS);
-    if (argc <= 0) return 0;
-    const char *base = argv[0];
-    for (const char *q = argv[0]; *q; q++)
-        if (*q == '/' || *q == '\\') base = q + 1;
-    static const char *const builtins[] = {
-        "ls", "dir", "gci", "pwd", "rm", "del", "erase", "mkdir", "touch", NULL
-    };
-    for (int i = 0; builtins[i]; i++)
-        if (tool_ci_eq(base, builtins[i])) return 1;
-    const char *rp = tool_resolve_cmd(argv[0]);
-    int fd = fs_open(rp, FS_O_RDONLY);
-    if (fd >= 0) { fs_close(fd); return 1; }
-    return 0;
-}
-
-static int natural_tool_command(const char *question, char *out, int cap) {
-    if (!question || !question[0]) return 0;
-    const char *s = question;
-
-    /* 去掉 please / can you / copilot 等礼貌前缀 */
-    for (;;) {
-        while (*s == ' ' || *s == '\t') s++;
-        static const char *const polite[] = {
-            "please", "can you", "could you", "would you", "will you",
-            "copilot", "hey copilot", "help me", NULL
-        };
-        int matched = 0;
-        for (int i = 0; polite[i]; i++) {
-            if (tool_ci_prefix(s, polite[i])) {
-                const char *p = s + strlen(polite[i]);
-                if (*p == 0 || *p == ' ' || *p == '\t' || *p == ',' || *p == ':') {
-                    s = p;
-                    matched = 1;
-                    break;
-                }
-            }
-        }
-        if (!matched) break;
-    }
-    while (*s == ',' || *s == ':' || *s == ' ' || *s == '\t') s++;
-
-    /* 1) 执行命令：Run / Execute / Exec */
-    {
-        const char *p = NULL;
-        if (tool_word(s, "run")) p = s + 3;
-        else if (tool_word(s, "execute")) p = s + 7;
-        else if (tool_word(s, "exec")) p = s + 4;
-        if (p) {
-            for (;;) {
-                while (*p == ' ' || *p == '\t') p++;
-                if (tool_word(p, "the")) { p += 3; continue; }
-                if (tool_word(p, "command")) { p += 7; if (*p == ':') p++; continue; }
-                if (tool_word(p, "cmd")) { p += 3; if (*p == ':') p++; continue; }
-                if (tool_word(p, "shell")) { p += 5; if (*p == ':') p++; continue; }
-                break;
-            }
-            char cmd[TOOL_CMD_MAX + 1];
-            tool_copy_trim(cmd, sizeof(cmd), p, (int)strlen(p));
-            if (!cmd[0] || !tool_cmd_is_valid(cmd)) return 0;
-            snprintf(out, (size_t)cap, "/run %s", cmd);
-            return 1;
-        }
-    }
-
-    /* 2) 列目录：List / Ls */
-    {
-        const char *p = NULL;
-        if (tool_word(s, "ls")) p = s + 2;
-        else if (tool_word(s, "list")) p = s + 4;
-        if (p) {
-            static const char *const skip[] = {
-                "all", "the", "files", "file", "directory", "dir", "folder",
-                "contents", "of", "in", "from", "path", NULL
-            };
-            p = tool_skip_words(p, skip, 12);
-            char path[TOOL_PATH_MAX + 1];
-            if (*p) {
-                if (!tool_path_token(&p, path, sizeof(path))) return 0;
-                snprintf(out, (size_t)cap, "/ls %s", path);
-            } else {
-                snprintf(out, (size_t)cap, "/ls");
-            }
-            return 1;
-        }
-    }
-
-    /* 3) 读取文件：Read / Cat / Show / Open / View */
-    {
-        const char *p = NULL;
-        if (tool_word(s, "read")) p = s + 4;
-        else if (tool_word(s, "cat")) p = s + 3;
-        else if (tool_word(s, "show")) p = s + 4;
-        else if (tool_word(s, "open")) p = s + 4;
-        else if (tool_word(s, "view")) p = s + 4;
-        if (p) {
-            static const char *const skip[] = {
-                "me", "the", "file", "contents", "content", "of", "text", NULL
-            };
-            p = tool_skip_words(p, skip, 7);
-            char path[TOOL_PATH_MAX + 1];
-            if (!tool_path_token(&p, path, sizeof(path))) return 0;
-            snprintf(out, (size_t)cap, "/read %s", path);
-            return 1;
-        }
-    }
-
-    /* 4) 删除文件：Delete / Remove / Del / Rm / Erase */
-    {
-        const char *p = NULL;
-        if (tool_word(s, "delete")) p = s + 6;
-        else if (tool_word(s, "remove")) p = s + 6;
-        else if (tool_word(s, "del")) p = s + 3;
-        else if (tool_word(s, "rm")) p = s + 2;
-        else if (tool_word(s, "erase")) p = s + 5;
-        if (p) {
-            static const char *const skip[] = {"the", "file", "a", NULL};
-            p = tool_skip_words(p, skip, 3);
-            char path[TOOL_PATH_MAX + 1];
-            if (!tool_path_token(&p, path, sizeof(path))) return 0;
-            snprintf(out, (size_t)cap, "/del %s", path);
-            return 1;
-        }
-    }
-
-    /* 5) 写/追加/创建文件：Write / Append / Create / Save */
-    {
-        const char *p = NULL;
-        int is_append = 0, is_create = 0;
-        if (tool_word(s, "write")) p = s + 5;
-        else if (tool_word(s, "append")) { p = s + 6; is_append = 1; }
-        else if (tool_word(s, "create")) { p = s + 6; is_create = 1; }
-        else if (tool_word(s, "save")) p = s + 4;
-        if (p) {
-            while (*p == ' ' || *p == '\t') p++;
-            char path[TOOL_PATH_MAX + 1];
-            char text[TOOL_CMD_MAX + 1];
-            path[0] = 0;
-            text[0] = 0;
-            if (is_create) {
-                static const char *const skip[] = {
-                    "a", "an", "new", "the", "file", "text", "md",
-                    "markdown", "document", "named", "called", NULL
-                };
-                p = tool_skip_words(p, skip, 11);
-                if (!tool_path_token(&p, path, sizeof(path))) return 0;
-                static const char *const sep[] = {
-                    "with", "containing", "contains", "content", "text", NULL
-                };
-                p = tool_skip_words(p, sep, 5);
-                tool_copy_trim(text, sizeof(text), p, (int)strlen(p));
-            } else {
-                const char *q = p;
-                char tok[TOOL_PATH_MAX + 1];
-                if (tool_copy_token(&q, tok, sizeof(tok)) &&
-                    tool_looks_like_path(tok)) {
-                    snprintf(path, sizeof(path), "%s", tok);
-                    const char *r = q;
-                    while (*r == ' ' || *r == '\t') r++;
-                    static const char *const sep[] = {
-                        "with", "containing", "contains", NULL
-                    };
-                    r = tool_skip_words(r, sep, 3);
-                    tool_copy_trim(text, sizeof(text), r, (int)strlen(r));
-                } else {
-                    const char *to = tool_find_ci_last(p, " to ");
-                    int tlen = 4;
-                    const char *into = tool_find_ci_last(p, " into ");
-                    if (into && (!to || into > to)) { to = into; tlen = 6; }
-                    if (!to) return 0;
-                    const char *pathp = to + tlen;
-                    while (*pathp == ' ' || *pathp == '\t') pathp++;
-                    if (!tool_path_token(&pathp, path, sizeof(path))) return 0;
-                    tool_copy_trim(text, sizeof(text), p, (int)(to - p));
-                }
-            }
-            if (!path[0]) return 0;
-            if (is_append)
-                snprintf(out, (size_t)cap, "/append %s %s", path, text);
-            else
-                snprintf(out, (size_t)cap, "/write %s %s", path, text);
-            return 1;
-        }
-    }
-    return 0;
 }
 
 /* ---- 状态回调（引擎调用，可能发生在加载/生成过程中） ---- */
@@ -2731,7 +2562,9 @@ static void root_paint(struct mui_widget *w, struct mui_surface *s,
     mui_draw_circle(s, ax + 32, 32, 18, 0x2B3A46);
     mui_draw_icon(s, ax + 22, 22, 20, MUI3_COL_ACCENT, MUI_ICON_STAR);
     mui_draw_text_2x(s, ax + 60, 12, "Copilot", MUI3_COL_TEXT, MUI3_COL_LAYER);
-    mui_text(s, ax + 60, 38, "HeliumOS Built-in Agent - SmolLM2-135M - local Q8_0",
+    mui_text(s, ax + 60, 38,
+             g_remote_ok ? "HeliumOS Agent - Qwen2.5-Coder-7B (llama-server)"
+                         : "HeliumOS Agent - SmolLM2-135M (local fallback)",
              MUI3_COL_TEXT3, MUI3_COL_LAYER);
 
     /* Tools 开关按钮 */
@@ -2771,13 +2604,13 @@ static void root_paint(struct mui_widget *w, struct mui_surface *s,
     }
     if (g_nturns == 0) {
         mui_text(s, ax + 40, chat_top + 18,
-                 "Hi! I'm Copilot, your local assistant. Ask me anything in English.",
+                 "Hi! I'm Copilot, your AI agent. Ask me anything in English.",
                  MUI3_COL_TEXT3, MUI3_COL_BG);
         mui_text(s, ax + 40, chat_top + 42,
-                 "Type below and press Enter. Runs 100% offline on this machine.",
+                 "I can run commands and read/write files on my own when needed.",
                  MUI3_COL_TEXT3, MUI3_COL_BG);
         mui_text(s, ax + 40, chat_top + 66,
-                 "Agent tools: type /help, or ask me to read/write files and run commands.",
+                 "Tool outputs stay in context. Type /help for manual tool commands.",
                  MUI3_COL_TEXT3, MUI3_COL_BG);
     }
 
@@ -2816,7 +2649,7 @@ static void root_paint(struct mui_widget *w, struct mui_surface *s,
             mui_fill(s, cxp, ty, 2, 16, MUI3_COL_TEXT);
     } else {
         mui_text(s, ax + in_x + 12, in_y + (in_h - 16) / 2,
-                 "Ask in English...  (Enter to send, arrows to move)",
+                 "Ask anything...  (Enter to send, arrows to move)",
                  MUI3_COL_TEXT3, in_bg);
     }
 
@@ -2852,6 +2685,857 @@ static void ui_on_token(int token, int pos, void *user) {
     g_status_err = 0;
 }
 
+/* ============================================================
+ * 远程模型后端：HTTP 客户端 + JSON + Agent 工具循环
+ * ============================================================ */
+
+struct agent_msg {
+    int role;                 /* 1=user 2=assistant 3=tool result */
+    char text[HIST_MSG_MAX];
+};
+
+struct tool_call {
+    char name[32];
+    char arg1[TOOL_CMD_MAX + 1];   /* command 或 path */
+    char arg2[TOOL_OUT_MAX];       /* write/append 内容 */
+};
+
+static struct agent_msg g_hist[HIST_MAX_MSGS];
+static int g_nhist;
+static char g_http_raw[REMOTE_HTTP_MAX];
+static char g_remote_resp[REMOTE_HTTP_MAX];
+static char g_remote_content[8192];
+static char g_remote_tool_hist[HIST_MSG_MAX];
+static struct tool_call g_tool_calls[REMOTE_TOOL_MAX];
+
+static void hist_reset(void) { g_nhist = 0; }
+static void hist_pop_last(void) { if (g_nhist > 0) g_nhist--; }
+static void hist_add(int role, const char *text) {
+    if (g_nhist >= HIST_MAX_MSGS) {
+        memmove(&g_hist[0], &g_hist[1],
+                (size_t)(HIST_MAX_MSGS - 1) * sizeof(g_hist[0]));
+        g_nhist = HIST_MAX_MSGS - 1;
+    }
+    struct agent_msg *m = &g_hist[g_nhist++];
+    m->role = role;
+    int n = text ? (int)strlen(text) : 0;
+    if (n > HIST_MSG_MAX - 1) n = HIST_MSG_MAX - 1;
+    if (n > 0) memcpy(m->text, text, (size_t)n);
+    m->text[n] = 0;
+}
+
+/* ---- 可增长字符串缓冲 ---- */
+struct sbuf { char *p; int len, cap; };
+static void sb_need(struct sbuf *b, int extra) {
+    if (b->len + extra + 1 <= b->cap) return;
+    int nc = b->cap ? b->cap * 2 : 1024;
+    while (nc < b->len + extra + 1) nc *= 2;
+    char *np = (char*)realloc(b->p, (size_t)nc);
+    if (!np) return;
+    b->p = np;
+    b->cap = nc;
+}
+static void sb_putn(struct sbuf *b, const char *s, int n) {
+    if (n <= 0) return;
+    sb_need(b, n);
+    if (b->len + n + 1 > b->cap) return;
+    memcpy(b->p + b->len, s, (size_t)n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+static void sb_puts(struct sbuf *b, const char *s) {
+    sb_putn(b, s, (int)strlen(s));
+}
+static void sb_putc(struct sbuf *b, char c) {
+    sb_putn(b, &c, 1);
+}
+static void sb_json_str(struct sbuf *b, const char *s) {
+    sb_putc(b, '"');
+    for (const unsigned char *p = (const unsigned char*)s; *p; p++) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') { sb_putc(b, '\\'); sb_putc(b, (char)c); }
+        else if (c == '\n') sb_puts(b, "\\n");
+        else if (c == '\r') sb_puts(b, "\\r");
+        else if (c == '\t') sb_puts(b, "\\t");
+        else if (c == '\b') sb_puts(b, "\\b");
+        else if (c == '\f') sb_puts(b, "\\f");
+        else if (c < 0x20) {
+            char tmp[8];
+            snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+            sb_puts(b, tmp);
+        } else {
+            sb_putc(b, (char)c);
+        }
+    }
+    sb_putc(b, '"');
+}
+
+/* ---- 最小 JSON 解析（工具调用与响应 content 提取） ---- */
+static int json_ws(const char *s, int n, int i) {
+    while (i < n && (s[i] == ' ' || s[i] == '\t' ||
+                     s[i] == '\r' || s[i] == '\n')) i++;
+    return i;
+}
+static int json_hex4(const char *s, int n, int i) {
+    if (i + 4 > n) return -1;
+    int v = 0;
+    for (int k = 0; k < 4; k++) {
+        char c = s[i + k];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v += c - '0';
+        else if (c >= 'a' && c <= 'f') v += c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v += c - 'A' + 10;
+        else return -1;
+    }
+    return v;
+}
+static int json_utf8(uint32_t cp, char *out, int cap) {
+    if (cp < 0x80) {
+        if (cap > 0) out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        if (cap > 1) {
+            out[0] = (char)(0xC0 | (cp >> 6));
+            out[1] = (char)(0x80 | (cp & 0x3F));
+        }
+        return 2;
+    }
+    if (cp < 0x10000) {
+        if (cap > 2) {
+            out[0] = (char)(0xE0 | (cp >> 12));
+            out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[2] = (char)(0x80 | (cp & 0x3F));
+        }
+        return 3;
+    }
+    if (cap > 3) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+    }
+    return 4;
+}
+static int json_parse_string(const char *s, int n, int *ip, char *out, int cap) {
+    int i = json_ws(s, n, *ip);
+    if (i >= n || s[i] != '"') return -1;
+    i++;
+    int o = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i++];
+        if (c == '"') {
+            if (out) {
+                if (o > cap - 1) o = cap - 1;
+                if (cap > 0) out[o] = 0;
+            }
+            *ip = i;
+            return o;
+        }
+        if (c == '\\') {
+            if (i >= n) return -1;
+            char e = s[i++];
+            if (e == 'n') c = '\n';
+            else if (e == 'r') c = '\r';
+            else if (e == 't') c = '\t';
+            else if (e == 'b') c = '\b';
+            else if (e == 'f') c = '\f';
+            else if (e == '"' || e == '\\' || e == '/') c = (unsigned char)e;
+            else if (e == 'u') {
+                int v = json_hex4(s, n, i);
+                if (v < 0) return -1;
+                i += 4;
+                if (v >= 0xD800 && v <= 0xDBFF && i + 6 <= n &&
+                    s[i] == '\\' && s[i+1] == 'u') {
+                    int v2 = json_hex4(s, n, i + 2);
+                    if (v2 >= 0xDC00 && v2 <= 0xDFFF) {
+                        v = 0x10000 + ((v - 0xD800) << 10) + (v2 - 0xDC00);
+                        i += 6;
+                    }
+                }
+                char ub[4];
+                int un = json_utf8((uint32_t)v, ub, sizeof(ub));
+                for (int k = 0; k < un; k++)
+                    if (out && o < cap - 1) out[o++] = ub[k];
+                continue;
+            } else {
+                c = (unsigned char)e;
+            }
+        }
+        if (out && o < cap - 1) out[o++] = (char)c;
+    }
+    return -1;
+}
+static int json_skip_value(const char *s, int n, int i) {
+    i = json_ws(s, n, i);
+    if (i >= n) return -1;
+    char c = s[i];
+    if (c == '"') {
+        int p = i;
+        return json_parse_string(s, n, &p, NULL, 0) < 0 ? -1 : p;
+    }
+    if (c == '{') {
+        i++;
+        for (;;) {
+            i = json_ws(s, n, i);
+            if (i >= n) return -1;
+            if (s[i] == '}') return i + 1;
+            int p = i;
+            if (json_parse_string(s, n, &p, NULL, 0) < 0) return -1;
+            i = json_ws(s, n, p);
+            if (i >= n || s[i] != ':') return -1;
+            i = json_skip_value(s, n, i + 1);
+            if (i < 0) return -1;
+            i = json_ws(s, n, i);
+            if (i >= n) return -1;
+            if (s[i] == ',') { i++; continue; }
+            if (s[i] == '}') return i + 1;
+            return -1;
+        }
+    }
+    if (c == '[') {
+        i++;
+        for (;;) {
+            i = json_ws(s, n, i);
+            if (i >= n) return -1;
+            if (s[i] == ']') return i + 1;
+            i = json_skip_value(s, n, i);
+            if (i < 0) return -1;
+            i = json_ws(s, n, i);
+            if (i >= n) return -1;
+            if (s[i] == ',') { i++; continue; }
+            if (s[i] == ']') return i + 1;
+            return -1;
+        }
+    }
+    while (i < n && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+           s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') i++;
+    return i;
+}
+static void call_set_arg(struct tool_call *c, const char *key, const char *val) {
+    if (tool_ci_eq(key, "command") || tool_ci_eq(key, "cmd")) {
+        snprintf(c->arg1, sizeof(c->arg1), "%s", val);
+    } else if (tool_ci_eq(key, "path") || tool_ci_eq(key, "file") ||
+               tool_ci_eq(key, "filename") || tool_ci_eq(key, "filepath")) {
+        snprintf(c->arg1, sizeof(c->arg1), "%s", val);
+    } else if (tool_ci_eq(key, "content") || tool_ci_eq(key, "text") ||
+               tool_ci_eq(key, "data") || tool_ci_eq(key, "body")) {
+        snprintf(c->arg2, sizeof(c->arg2), "%s", val);
+    }
+}
+static int json_parse_args_object(const char *s, int n, int *ip, struct tool_call *c) {
+    int i = json_ws(s, n, *ip);
+    if (i >= n || s[i] != '{') return -1;
+    i++;
+    char key[64], val[TOOL_OUT_MAX];
+    for (;;) {
+        i = json_ws(s, n, i);
+        if (i >= n) return -1;
+        if (s[i] == '}') { *ip = i + 1; return 0; }
+        int p = i;
+        if (json_parse_string(s, n, &p, key, sizeof(key)) < 0) return -1;
+        i = json_ws(s, n, p);
+        if (i >= n || s[i] != ':') return -1;
+        i = json_ws(s, n, i + 1);
+        if (i < n && s[i] == '"') {
+            int q = i;
+            if (json_parse_string(s, n, &q, val, sizeof(val)) < 0) return -1;
+            call_set_arg(c, key, val);
+            i = q;
+        } else {
+            int q = json_skip_value(s, n, i);
+            if (q < 0) return -1;
+            i = q;
+        }
+        i = json_ws(s, n, i);
+        if (i >= n) return -1;
+        if (s[i] == ',') { i++; continue; }
+        if (s[i] == '}') { *ip = i + 1; return 0; }
+        return -1;
+    }
+}
+static int json_parse_call_object(const char *s, int n, int *ip, struct tool_call *c) {
+    int i = json_ws(s, n, *ip);
+    if (i >= n || s[i] != '{') return -1;
+    i++;
+    char key[64], val[TOOL_OUT_MAX];
+    for (;;) {
+        i = json_ws(s, n, i);
+        if (i >= n) return -1;
+        if (s[i] == '}') { *ip = i + 1; return c->name[0] ? 0 : -1; }
+        int p = i;
+        if (json_parse_string(s, n, &p, key, sizeof(key)) < 0) return -1;
+        i = json_ws(s, n, p);
+        if (i >= n || s[i] != ':') return -1;
+        i = json_ws(s, n, i + 1);
+        if (tool_ci_eq(key, "name") || tool_ci_eq(key, "tool") ||
+            tool_ci_eq(key, "tool_name")) {
+            if (i < n && s[i] == '"') {
+                int q = i;
+                if (json_parse_string(s, n, &q, c->name, sizeof(c->name)) < 0) return -1;
+                i = q;
+            } else {
+                int q = json_skip_value(s, n, i);
+                if (q < 0) return -1;
+                i = q;
+            }
+        } else if (tool_ci_eq(key, "arguments") || tool_ci_eq(key, "args") ||
+                   tool_ci_eq(key, "parameters") || tool_ci_eq(key, "input")) {
+            if (i < n && s[i] == '{') {
+                int q = i;
+                if (json_parse_args_object(s, n, &q, c) < 0) return -1;
+                i = q;
+            } else if (i < n && s[i] == '"') {
+                int q = i;
+                if (json_parse_string(s, n, &q, val, sizeof(val)) < 0) return -1;
+                int vp = 0;
+                json_parse_args_object(val, (int)strlen(val), &vp, c);
+                i = q;
+            } else {
+                int q = json_skip_value(s, n, i);
+                if (q < 0) return -1;
+                i = q;
+            }
+        } else {
+            int q = json_skip_value(s, n, i);
+            if (q < 0) return -1;
+            i = q;
+        }
+        i = json_ws(s, n, i);
+        if (i >= n) return -1;
+        if (s[i] == ',') { i++; continue; }
+        if (s[i] == '}') { *ip = i + 1; return c->name[0] ? 0 : -1; }
+        return -1;
+    }
+}
+static int json_parse_calls(const char *s, int n, struct tool_call *calls, int max) {
+    int i = json_ws(s, n, 0);
+    int nc = 0;
+    if (i < n && s[i] == '[') {
+        i++;
+        for (;;) {
+            i = json_ws(s, n, i);
+            if (i >= n) return -1;
+            if (s[i] == ']') return nc;
+            if (s[i] == ',') { i++; continue; }
+            if (s[i] == '{' && nc < max) {
+                memset(&calls[nc], 0, sizeof(calls[nc]));
+                if (json_parse_call_object(s, n, &i, &calls[nc]) == 0) {
+                    nc++;
+                } else {
+                    int q = json_skip_value(s, n, i);
+                    if (q < 0) return -1;
+                    i = q;
+                }
+            } else {
+                int q = json_skip_value(s, n, i);
+                if (q < 0) return -1;
+                i = q;
+            }
+        }
+    }
+    if (i < n && s[i] == '{') {
+        memset(&calls[0], 0, sizeof(calls[0]));
+        if (json_parse_call_object(s, n, &i, &calls[0]) == 0) return 1;
+    }
+    return -1;
+}
+
+/* 从模型输出中解析工具调用：```tool JSON 块 / 裸 JSON / 旧式动作行 */
+static int parse_tool_calls(const char *text, int len, struct tool_call *calls, int max) {
+    for (int i = 0; i + 3 < len; i++) {
+        if (text[i] == '`' && text[i+1] == '`' && text[i+2] == '`') {
+            int p = i + 3;
+            while (p < len && text[p] != '\n') p++;
+            if (p < len) p++;
+            int start = p, end = -1;
+            for (int q = start; q + 3 <= len; q++) {
+                if (text[q] == '`' && text[q+1] == '`' && text[q+2] == '`') {
+                    end = q;
+                    break;
+                }
+            }
+            if (end < 0) end = len;
+            int nc = json_parse_calls(text + start, end - start, calls, max);
+            if (nc > 0) return nc;
+            i = end;
+        }
+    }
+    for (int i = 0; i < len; i++) {
+        if (text[i] == '[' || text[i] == '{') {
+            int nc = json_parse_calls(text + i, len - i, calls, max);
+            if (nc > 0) return nc;
+        }
+    }
+    /* 旧式动作行兼容：RUN: / READ: / LIST: / DELETE: / WRITE: / APPEND: */
+    int nc = 0;
+    int i = 0;
+    while (i < len && nc < max) {
+        int ls = i;
+        while (i < len && text[i] != '\n') i++;
+        int le = i;
+        if (i < len) i++;
+        while (ls < le && (text[ls] == ' ' || text[ls] == '\t' || text[ls] == '\r' ||
+                           text[ls] == '*' || text[ls] == '-' || text[ls] == '`')) ls++;
+        while (le > ls && (text[le-1] == '\r' || text[le-1] == ' ' || text[le-1] == '\t')) le--;
+        int ll = le - ls;
+        if (ll <= 4) continue;
+        const char *line = text + ls;
+        const char *name = NULL, *arg = NULL;
+        if (tool_ci_starts(line, ll, "RUN:"))          { name = "run_command"; arg = line + 4; }
+        else if (tool_ci_starts(line, ll, "READ:"))    { name = "read_file"; arg = line + 5; }
+        else if (tool_ci_starts(line, ll, "LIST:"))    { name = "list_dir"; arg = line + 5; }
+        else if (tool_ci_starts(line, ll, "DELETE:"))  { name = "delete_file"; arg = line + 7; }
+        else if (tool_ci_starts(line, ll, "WRITE:"))   { name = "write_file"; arg = line + 6; }
+        else if (tool_ci_starts(line, ll, "APPEND:"))  { name = "append_file"; arg = line + 7; }
+        if (!name) continue;
+        while (*arg == ' ' || *arg == '\t') arg++;
+        int alen = ll - (int)(arg - line);
+        if (alen <= 0) continue;
+        struct tool_call *c = &calls[nc];
+        memset(c, 0, sizeof(*c));
+        snprintf(c->name, sizeof(c->name), "%s", name);
+        if (alen > TOOL_CMD_MAX) alen = TOOL_CMD_MAX;
+        memcpy(c->arg1, arg, (size_t)alen);
+        c->arg1[alen] = 0;
+        if (tool_ci_eq(name, "write_file") || tool_ci_eq(name, "append_file")) {
+            int clen = 0;
+            while (i < len && clen < (int)sizeof(c->arg2) - 1) {
+                int cs = i;
+                while (i < len && text[i] != '\n') i++;
+                int ce = i;
+                if (i < len) i++;
+                if (ce > cs && text[ce-1] == '\r') ce--;
+                int ts = cs, te = ce;
+                while (ts < te && (text[ts] == ' ' || text[ts] == '\t')) ts++;
+                while (te > ts && (text[te-1] == ' ' || text[te-1] == '\t')) te--;
+                if (te - ts == 3 && tool_ci_starts(text + ts, 3, "END")) break;
+                if (clen > 0) c->arg2[clen++] = '\n';
+                int take = ce - cs;
+                if (take > (int)sizeof(c->arg2) - 1 - clen)
+                    take = (int)sizeof(c->arg2) - 1 - clen;
+                if (take > 0) {
+                    memcpy(c->arg2 + clen, text + cs, (size_t)take);
+                    clen += take;
+                }
+            }
+            c->arg2[clen] = 0;
+        }
+        nc++;
+    }
+    return nc;
+}
+
+static int execute_tool_call(const struct tool_call *c, char *out, int cap) {
+    out[0] = 0;
+    const char *n = c->name;
+    if (tool_ci_eq(n, "run_command") || tool_ci_eq(n, "run") ||
+        tool_ci_eq(n, "exec") || tool_ci_eq(n, "execute") ||
+        tool_ci_eq(n, "shell") || tool_ci_eq(n, "bash")) {
+        if (!c->arg1[0]) return snprintf(out, (size_t)cap, "missing command");
+        return tool_run_cmd(c->arg1, out, cap);
+    }
+    if (tool_ci_eq(n, "read_file") || tool_ci_eq(n, "read") ||
+        tool_ci_eq(n, "cat") || tool_ci_eq(n, "view_file")) {
+        if (!c->arg1[0]) return snprintf(out, (size_t)cap, "missing path");
+        return tool_read_file(c->arg1, out, cap);
+    }
+    if (tool_ci_eq(n, "list_dir") || tool_ci_eq(n, "list") ||
+        tool_ci_eq(n, "ls") || tool_ci_eq(n, "dir") ||
+        tool_ci_eq(n, "list_files")) {
+        if (!c->arg1[0]) return snprintf(out, (size_t)cap, "missing path");
+        return tool_list_dir(c->arg1, out, cap);
+    }
+    if (tool_ci_eq(n, "delete_file") || tool_ci_eq(n, "delete") ||
+        tool_ci_eq(n, "del") || tool_ci_eq(n, "remove") ||
+        tool_ci_eq(n, "rm") || tool_ci_eq(n, "unlink")) {
+        if (!c->arg1[0]) return snprintf(out, (size_t)cap, "missing path");
+        char pbuf[TOOL_PATH_MAX + 1];
+        int rc = fs_unlink(tool_norm_path(c->arg1, pbuf, sizeof(pbuf)));
+        if (rc == 0) return snprintf(out, (size_t)cap, "deleted %s", c->arg1);
+        return snprintf(out, (size_t)cap, "delete failed (%d)", rc);
+    }
+    if (tool_ci_eq(n, "write_file") || tool_ci_eq(n, "write") ||
+        tool_ci_eq(n, "create_file") || tool_ci_eq(n, "append_file") ||
+        tool_ci_eq(n, "append")) {
+        int append = (tool_ci_eq(n, "append_file") || tool_ci_eq(n, "append"));
+        if (!c->arg1[0]) return snprintf(out, (size_t)cap, "missing path");
+        int len = (int)strlen(c->arg2);
+        int rc = tool_write_file(c->arg1, c->arg2, len, append);
+        if (rc == 0)
+            return snprintf(out, (size_t)cap, "%s %d bytes to %s",
+                            append ? "appended" : "wrote", len, c->arg1);
+        return snprintf(out, (size_t)cap, "write failed (%d)", rc);
+    }
+    if (tool_ci_eq(n, "mkdir") || tool_ci_eq(n, "make_dir") ||
+        tool_ci_eq(n, "create_dir")) {
+        if (!c->arg1[0]) return snprintf(out, (size_t)cap, "missing path");
+        char pbuf[TOOL_PATH_MAX + 1];
+        int rc = fs_mkdir(tool_norm_path(c->arg1, pbuf, sizeof(pbuf)));
+        if (rc == 0) return snprintf(out, (size_t)cap, "created directory %s", c->arg1);
+        return snprintf(out, (size_t)cap, "mkdir failed (%d)", rc);
+    }
+    return snprintf(out, (size_t)cap, "unknown tool '%s'", c->name);
+}
+
+/* ---- 极简 HTTP/1.1 客户端（连接宿主机 llama-server） ---- */
+static int remote_http(const char *method, const char *path,
+                       const char *body, int blen,
+                       char *resp, int rcap, int timeout_ms) {
+    uint32_t ip = inet_addr(REMOTE_IP);
+    if (ip == 0) return -1;
+    int ports[2] = { REMOTE_PORT_A, REMOTE_PORT_B };
+    int s = -1, port = 0;
+    static int lport = 43220;
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr = ip;
+    for (int pi = 0; pi < 2 && s < 0; pi++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        struct sockaddr_in local;
+        memset(&local, 0, sizeof(local));
+        local.sin_family = AF_INET;
+        int bound = 0;
+        for (int t = 0; t < 8; t++) {
+            int lp = lport++;
+            if (lport > 43999) lport = 43220;
+            local.sin_port = htons((unsigned short)lp);
+            if (bind(fd, (struct sockaddr*)&local, sizeof(local)) == 0) {
+                bound = 1;
+                break;
+            }
+        }
+        if (!bound) { sockclose(fd); continue; }
+        port = ports[pi];
+        dst.sin_port = htons((unsigned short)port);
+        if (connect(fd, (struct sockaddr*)&dst, sizeof(dst)) == 0)
+            s = fd;
+        else
+            sockclose(fd);
+    }
+    if (s < 0) return -1;
+
+    char hdr[512];
+    int hlen;
+    if (blen > 0) {
+        hlen = snprintf(hdr, sizeof(hdr),
+            "%s %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/json\r\n"
+            "Content-Length: %d\r\nConnection: close\r\n\r\n",
+            method, path, REMOTE_IP, port, blen);
+    } else {
+        hlen = snprintf(hdr, sizeof(hdr),
+            "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+            method, path, REMOTE_IP, port);
+    }
+    int off = 0;
+    int send_wait = 0;
+    while (off < hlen) {
+        int chunk = hlen - off;
+        if (chunk > 1400) chunk = 1400;   /* 内核单次 TCP sendto 上限 1472 */
+        int n = sendto(s, hdr + off, (unsigned int)chunk,
+                       (struct sockaddr*)&dst, sizeof(dst));
+        if (n > 0) { off += n; send_wait = 0; continue; }
+        if (n == EAGAIN && send_wait < 5000) {
+            sys_sleep_ms(5);
+            send_wait += 5;
+            continue;
+        }
+        sockclose(s);
+        return -2;
+    }
+    off = 0;
+    send_wait = 0;
+    while (off < blen) {
+        int chunk = blen - off;
+        if (chunk > 1400) chunk = 1400;   /* 内核单次 TCP sendto 上限 1472 */
+        int n = sendto(s, body + off, (unsigned int)chunk,
+                       (struct sockaddr*)&dst, sizeof(dst));
+        if (n > 0) { off += n; send_wait = 0; continue; }
+        if (n == EAGAIN && send_wait < 5000) {
+            sys_sleep_ms(5);
+            send_wait += 5;
+            continue;
+        }
+        sockclose(s);
+        return -2;
+    }
+
+    int total = 0, idle = 0;
+    int hdr_end = -1, content_len = -1, chunked = 0;
+    for (;;) {
+        if (total >= REMOTE_HTTP_MAX - 1) break;
+        int n = recvfrom(s, g_http_raw + total,
+                         (unsigned int)(REMOTE_HTTP_MAX - 1 - total), NULL, NULL);
+        if (n > 0) {
+            total += n;
+            g_http_raw[total] = 0;
+            idle = 0;
+            if (hdr_end < 0) {
+                for (int k = 0; k + 3 < total; k++) {
+                    if (g_http_raw[k] == '\r' && g_http_raw[k+1] == '\n' &&
+                        g_http_raw[k+2] == '\r' && g_http_raw[k+3] == '\n') {
+                        hdr_end = k + 4;
+                        break;
+                    }
+                }
+                if (hdr_end > 0) {
+                    for (int k = 0; k + 15 < hdr_end; k++) {
+                        if (tool_ci_starts(g_http_raw + k, hdr_end - k,
+                                           "Content-Length:")) {
+                            int v = 0, j = k + 15;
+                            while (j < hdr_end &&
+                                   (g_http_raw[j] == ' ' || g_http_raw[j] == '\t')) j++;
+                            while (j < hdr_end && g_http_raw[j] >= '0' &&
+                                   g_http_raw[j] <= '9') {
+                                v = v * 10 + (g_http_raw[j] - '0');
+                                j++;
+                            }
+                            content_len = v;
+                            break;
+                        }
+                    }
+                    for (int k = 0; k + 18 < hdr_end; k++) {
+                        if (tool_ci_starts(g_http_raw + k, hdr_end - k,
+                                           "Transfer-Encoding:") &&
+                            tool_ci_starts(g_http_raw + k + 18,
+                                           hdr_end - k - 18, " chunked")) {
+                            chunked = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hdr_end > 0 && content_len >= 0 &&
+                total >= hdr_end + content_len) break;
+        } else if (n == 0) {
+            break;
+        } else if (n == EAGAIN) {
+            sys_sleep_ms(10);
+            idle += 10;
+            if (idle >= timeout_ms) break;
+            if ((idle % 200) == 0) ui_refresh();
+        } else {
+            break;
+        }
+    }
+    sockclose(s);
+    if (total <= 0) return -2;
+    g_http_raw[total] = 0;
+    if (hdr_end < 0) return -3;
+    int status = 0;
+    for (int k = 0; k < hdr_end && k < 16; k++) {
+        if (g_http_raw[k] == ' ') {
+            int j = k + 1;
+            while (j < hdr_end && g_http_raw[j] >= '0' && g_http_raw[j] <= '9') {
+                status = status * 10 + (g_http_raw[j] - '0');
+                j++;
+            }
+            break;
+        }
+    }
+    const char *bodyp = g_http_raw + hdr_end;
+    int body_len = total - hdr_end;
+    int out_len = 0;
+    if (chunked) {
+        int i = 0;
+        while (i < body_len && out_len < rcap - 1) {
+            int sz = 0, digits = 0;
+            while (i < body_len) {
+                char c = bodyp[i];
+                int v = -1;
+                if (c >= '0' && c <= '9') v = c - '0';
+                else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+                if (v < 0) break;
+                sz = sz * 16 + v;
+                digits++;
+                i++;
+            }
+            if (!digits || sz <= 0) break;
+            while (i < body_len && bodyp[i] != '\n') i++;
+            if (i < body_len) i++;
+            if (sz > body_len - i) sz = body_len - i;
+            int take = sz;
+            if (take > rcap - 1 - out_len) take = rcap - 1 - out_len;
+            memcpy(resp + out_len, bodyp + i, (size_t)take);
+            out_len += take;
+            i += sz;
+            while (i < body_len && (bodyp[i] == '\r' || bodyp[i] == '\n')) i++;
+        }
+    } else {
+        out_len = body_len;
+        if (out_len > rcap - 1) out_len = rcap - 1;
+        if (out_len > 0) memcpy(resp, bodyp, (size_t)out_len);
+    }
+    resp[out_len] = 0;
+    if (status != 200) return -4;
+    return out_len;
+}
+
+static int remote_probe(void) {
+    int r = remote_http("GET", REMOTE_HEALTH_PATH, NULL, 0,
+                        g_remote_resp, REMOTE_HTTP_MAX, 1500);
+    return (r > 0 && strstr(g_remote_resp, "\"ok\"") != NULL);
+}
+
+static int remote_build_request(struct sbuf *b) {
+    sb_puts(b, "{\"model\":\"" REMOTE_MODEL_NAME "\",\"max_tokens\":");
+    char num[16];
+    snprintf(num, sizeof(num), "%d", REMOTE_MAX_TOKENS);
+    sb_puts(b, num);
+    sb_puts(b, ",\"temperature\":0.2,\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":");
+    sb_json_str(b, REMOTE_SYS_PROMPT);
+    sb_puts(b, "}");
+    int budget = 11000;
+    int start = g_nhist;
+    int used = 0;
+    for (int i = g_nhist - 1; i >= 0; i--) {
+        int l = (int)strlen(g_hist[i].text) + 64;
+        if (used + l > budget && start < g_nhist) break;
+        used += l;
+        start = i;
+    }
+    for (int i = start; i < g_nhist; i++) {
+        sb_puts(b, ",{\"role\":\"");
+        if (g_hist[i].role == 2) sb_puts(b, "assistant");
+        else sb_puts(b, "user");
+        sb_puts(b, "\",\"content\":");
+        sb_json_str(b, g_hist[i].text);
+        sb_puts(b, "}");
+    }
+    sb_puts(b, "]}");
+    return b->len;
+}
+
+static int remote_parse_content(const char *json, char *out, int cap) {
+    out[0] = 0;
+    const char *m = strstr(json, "\"message\"");
+    if (!m) m = json;
+    const char *c = strstr(m, "\"content\"");
+    if (!c) {
+        const char *e = strstr(json, "\"error\"");
+        if (e) {
+            const char *msg = strstr(e, "\"message\"");
+            if (msg) {
+                const char *q = strchr(msg + 9, '"');
+                if (q) {
+                    int pos = (int)(q - json);
+                    int len = (int)strlen(json);
+                    int r = json_parse_string(json, len, &pos, out, cap);
+                    if (r >= 0) return r;
+                }
+            }
+        }
+        return -1;
+    }
+    int len = (int)strlen(json);
+    int pos = (int)(c - json) + 9;
+    pos = json_ws(json, len, pos);
+    if (pos >= len || json[pos] != ':') return -1;
+    pos = json_ws(json, len, pos + 1);
+    if (pos < len && json[pos] == 'n') {
+        out[0] = 0;
+        return 0;
+    }
+    if (pos >= len || json[pos] != '"') return -1;
+    return json_parse_string(json, len, &pos, out, cap);
+}
+
+/* 返回 0 成功，-1 表示远程不可用/失败（调用方回退本地模型） */
+static int remote_agent_loop(const char *question) {
+    int hist_start = g_nhist;
+    hist_add(1, question);
+    static char res[TOOL_OUT_MAX + 64];
+    static char display[TOOL_OUT_MAX + 256];
+
+    for (int round = 0; round < AGENT_MAX_ROUNDS; round++) {
+        snprintf(g_status, sizeof(g_status),
+                 round == 0 ? "Thinking... (Qwen2.5-Coder-7B)"
+                            : "Using tool results...");
+        g_status_err = 0;
+        ui_status_refresh();
+
+        struct sbuf req = {0};
+        remote_build_request(&req);
+        int r = remote_http("POST", REMOTE_CHAT_PATH, req.p, req.len,
+                            g_remote_resp, REMOTE_HTTP_MAX, 120000);
+        free(req.p);
+        if (r < 0) {
+            g_nhist = hist_start;
+            snprintf(g_status, sizeof(g_status),
+                     "Remote model unavailable (%d) - local fallback", r);
+            g_status_err = 1;
+            return -1;
+        }
+        int clen = remote_parse_content(g_remote_resp, g_remote_content,
+                                        sizeof(g_remote_content));
+        if (clen < 0) {
+            g_nhist = hist_start;
+            snprintf(g_status, sizeof(g_status),
+                     "Remote model response parse failed");
+            g_status_err = 1;
+            return -1;
+        }
+        int nc = parse_tool_calls(g_remote_content, clen,
+                                  g_tool_calls, REMOTE_TOOL_MAX);
+        if (nc > 0) {
+            /* 模型决定调用工具：记录 assistant 工具调用，执行并回填上下文 */
+            hist_add(2, g_remote_content);
+            struct chat_turn *tt = push_turn(2);
+            int htot = 0;
+            g_remote_tool_hist[0] = 0;
+            tool_printf(g_remote_tool_hist, sizeof(g_remote_tool_hist), &htot,
+                        "[Tool results]\n");
+            for (int k = 0; k < nc; k++) {
+                struct tool_call *c = &g_tool_calls[k];
+                if (!g_tools_on) {
+                    snprintf(res, sizeof(res),
+                             "Tools are disabled - click the Tools button to enable.");
+                } else {
+                    execute_tool_call(c, res, sizeof(res));
+                }
+                int dtot = 0;
+                display[0] = 0;
+                if (c->arg1[0])
+                    tool_printf(display, sizeof(display), &dtot,
+                                "$ %s %s\n", c->name, c->arg1);
+                else
+                    tool_printf(display, sizeof(display), &dtot,
+                                "$ %s\n", c->name);
+                tool_printf(display, sizeof(display), &dtot, "%s\n", res);
+                turn_append(tt, display, dtot);
+                tool_printf(g_remote_tool_hist, sizeof(g_remote_tool_hist), &htot,
+                            "Tool %s", c->name);
+                if (c->arg1[0])
+                    tool_printf(g_remote_tool_hist, sizeof(g_remote_tool_hist),
+                                &htot, " (%s)", c->arg1);
+                tool_printf(g_remote_tool_hist, sizeof(g_remote_tool_hist), &htot,
+                            ":\n%s\n", res);
+            }
+            hist_add(3, g_remote_tool_hist);
+            g_need_paint = 1;
+            ui_refresh();
+            continue;
+        }
+        /* 最终回答 */
+        hist_add(2, g_remote_content);
+        struct chat_turn *at = push_turn(1);
+        turn_append(at, g_remote_content, clen);
+        snprintf(g_status, sizeof(g_status),
+                 "Ready - Qwen2.5-Coder-7B - remote agent");
+        g_status_err = 0;
+        g_need_paint = 1;
+        ui_refresh();
+        return 0;
+    }
+    struct chat_turn *at = push_turn(1);
+    const char *msg = "(agent stopped: too many tool rounds)";
+    turn_append(at, msg, (int)strlen(msg));
+    return 0;
+}
+
 static void run_ask(void) {
     if (g_busy || g_input_len <= 0) return;
     char question[MAX_QUESTION + 1];
@@ -2863,32 +3547,15 @@ static void run_ask(void) {
     g_input_esc = 0;
 
     int is_cmd = (question[0] == '/' || question[0] == '!');
-    char tcmd[TOOL_CMD_MAX + 1];
-    int is_nat = (!is_cmd && natural_tool_command(question, tcmd, sizeof(tcmd)));
-    if (!is_cmd && !is_nat && !g_model_ok) {
-        snprintf(g_status, sizeof(g_status), "Model not ready - cannot answer");
-        g_status_err = 1;
-        ui_refresh();
-        return;
-    }
-
     struct chat_turn *ut = push_turn(0);
     turn_append(ut, question, (int)strlen(question));
 
-    /* 用户命令：直接执行工具，不经过模型（模型未加载也可用） */
+    /* 手动工具命令（/run /read /write ...）仍保留作为快捷方式 */
     if (is_cmd) {
         run_user_command(question);
         ui_refresh();
         return;
     }
-    /* 自然语言工具请求：直接执行，避免 135M 小模型不遵循动作协议 */
-    if (is_nat) {
-        run_user_command(tcmd);
-        ui_refresh();
-        return;
-    }
-
-    struct chat_turn *at = push_turn(1);
 
     g_busy = 1;
     g_gen_tokens = 0;
@@ -2896,37 +3563,88 @@ static void run_ask(void) {
     g_status_err = 0;
     ui_refresh();
 
-    struct gen_cb cb;
-    cb.on_text = ui_on_text;
-    cb.on_token = ui_on_token;
-    cb.user = NULL;
-    int n = copilot_generate(question, &cb, KV_PATH, 1);
-
-    if (n < 0) {
-        snprintf(g_status, sizeof(g_status), "Generation failed");
-        g_status_err = 1;
+    /* 1) 优先使用宿主机 llama-server（Qwen2.5-Coder-7B 等）自主 Agent 循环：
+     *    模型自由决定调用工具，工具结果回填上下文后继续推理。 */
+    int done = 0;
+    if (remote_agent_loop(question) == 0) {
+        g_remote_ok = 1;
+        done = 1;
     } else {
-        snprintf(g_status, sizeof(g_status), "Ready - %d tokens - local inference",
-                 n);
-        g_status_err = 0;
+        g_remote_ok = 0;
     }
 
-    /* Agent 工具：执行模型回答中的动作行（修改文件 / 执行命令） */
-    if (n > 0 && g_tools_on && at->len > 0) {
-        static char act_out[TOOL_OUT_MAX + 64];
-        snprintf(g_status, sizeof(g_status), "Running tools...");
-        ui_refresh();
-        int na = run_model_actions(at->text, at->len, act_out, sizeof(act_out));
-        if (na > 0) {
-            struct chat_turn *tt = push_turn(2);
-            turn_append(tt, act_out, (int)strlen(act_out));
-            snprintf(g_status, sizeof(g_status),
-                     "Ready - %d tokens - %d tool action(s)", n, na);
+    /* 2) 远程不可用：回退到内置 SmolLM2 本地推理 */
+    if (!done) {
+        if (!g_model_ok) {
+            snprintf(g_status, sizeof(g_status), "Loading local fallback model...");
             g_status_err = 0;
+            ui_refresh();
+            if (model_load(MODEL_PATH) == 0)
+                g_model_ok = 1;
+            else
+                g_model_ok = 0;
+        }
+        if (!g_model_ok) {
+            struct chat_turn *at = push_turn(1);
+            const char *err =
+                "Remote model unavailable and local fallback failed to load. "
+                "Start llama-server on host (A:\\llama\\vulkan.bat server).";
+            turn_append(at, err, (int)strlen(err));
+            snprintf(g_status, sizeof(g_status), "Model not ready");
+            g_status_err = 1;
+            g_busy = 0;
+            ui_refresh();
+            return;
+        }
+
+        hist_add(1, question);
+        struct chat_turn *at = push_turn(1);
+        struct gen_cb cb;
+        cb.on_text = ui_on_text;
+        cb.on_token = ui_on_token;
+        cb.user = NULL;
+        snprintf(g_status, sizeof(g_status), "Thinking... (local SmolLM2)");
+        g_status_err = 0;
+        int n = copilot_generate(question, &cb, KV_PATH, 1);
+        if (n < 0) {
+            snprintf(g_status, sizeof(g_status), "Generation failed");
+            g_status_err = 1;
         } else {
             snprintf(g_status, sizeof(g_status),
-                     "Ready - %d tokens - local inference", n);
+                     "Ready - %d tokens - local fallback", n);
             g_status_err = 0;
+        }
+        hist_add(2, at->text);
+
+        if (n > 0 && g_tools_on && at->len > 0) {
+            static char act_out[TOOL_OUT_MAX + 64];
+            snprintf(g_status, sizeof(g_status), "Running tools...");
+            ui_refresh();
+            int na = run_model_actions(at->text, at->len, act_out, sizeof(act_out));
+            if (na > 0) {
+                struct chat_turn *tt = push_turn(2);
+                turn_append(tt, act_out, (int)strlen(act_out));
+                hist_add(3, act_out);
+                /* 工具结果回填上下文后再生成一次 */
+                char fq[MAX_QUESTION + 1];
+                snprintf(fq, sizeof(fq),
+                         "Tool output: %.90s\nUser: %.40s\nAnswer:",
+                         act_out, question);
+                struct chat_turn *at2 = push_turn(1);
+                snprintf(g_status, sizeof(g_status),
+                         "Thinking... (using tool result)");
+                g_status_err = 0;
+                ui_refresh();
+                int n2 = copilot_generate(fq, &cb, KV_PATH, 1);
+                if (n2 >= 0) hist_add(2, at2->text);
+                snprintf(g_status, sizeof(g_status),
+                         "Ready - %d tool action(s) - local fallback", na);
+                g_status_err = 0;
+            } else {
+                snprintf(g_status, sizeof(g_status),
+                         "Ready - %d tokens - local fallback", n);
+                g_status_err = 0;
+            }
         }
     }
     g_busy = 0;
@@ -3027,6 +3745,7 @@ static void root_key(struct mui_widget *w, int key) {
 static void clear_chat(void) {
     if (g_busy) return;
     g_nturns = 0;
+    hist_reset();
     g_input_len = 0;
     g_input_cur = 0;
     g_input_esc = 0;
@@ -3106,20 +3825,32 @@ int main(void) {
     g_ctx.focus = &g_root;
     g_root.focused = 1;
 
-    snprintf(g_status, sizeof(g_status), "Loading model...");
+    snprintf(g_status, sizeof(g_status), "Connecting to host model...");
     g_model_loaded = 1;          /* 之后的 status 刷新立即上屏 */
     ui_refresh();
 
-    if (model_load(MODEL_PATH) == 0) {
-        g_model_ok = 1;
+    /* 优先探测宿主机 llama-server（Qwen2.5-Coder-7B / DeepSeek / Gemma）；
+     * 可用时无需加载 144MB 本地模型，启动更快。 */
+    g_remote_ok = remote_probe();
+    if (g_remote_ok) {
         snprintf(g_status, sizeof(g_status),
-                 "Ready - SmolLM2-135M Q8_0 - ask in English");
+                 "Ready - Qwen2.5-Coder-7B (llama-server) - autonomous agent");
         g_status_err = 0;
     } else {
-        g_model_ok = 0;
-        g_status_err = 1;
-        if (!g_status[0])
-            snprintf(g_status, sizeof(g_status), "Model load failed");
+        snprintf(g_status, sizeof(g_status), "Loading local fallback model...");
+        g_status_err = 0;
+        ui_refresh();
+        if (model_load(MODEL_PATH) == 0) {
+            g_model_ok = 1;
+            snprintf(g_status, sizeof(g_status),
+                     "Ready - SmolLM2-135M (local fallback) - start host server for Qwen");
+            g_status_err = 0;
+        } else {
+            g_model_ok = 0;
+            g_status_err = 1;
+            if (!g_status[0])
+                snprintf(g_status, sizeof(g_status), "Model load failed");
+        }
     }
     ui_refresh();
 
